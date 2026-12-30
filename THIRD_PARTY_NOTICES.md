@@ -27,9 +27,9 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `scripts/workstream-eval.mjs`, `scripts/workstream-eval/**` (real-CLI Orchestrator benchmark: stand-in host that records the agent's calls, resumed multi-turn threads with scripted wakes, outcome grading checks, infrastructure-failure separation, held-out scenarios, the Wilson interval and the report layout, adapted from Orca `9632b2a32d1` `src/cli/bot-orchestration-eval/**` and `src/cli/bot-automation-eval/bot-automation-eval-host.ts`)
   - `src/lib/document-theme.ts` (root `data-appearance` application and system-theme binding adapted from `src/renderer/src/lib/document-theme.ts`)
   - `src/styles/tokens.css` (token layering, scrollbar recipes, and theme-transition lock adapted into plain CSS from `src/renderer/src/assets/main.css` and `docs/styleguide/**`)
-  - `src/components/TerminalBrandIcons.tsx` (adapted SVG brand icon components)
+  - `src/components/TerminalBrandIcons.tsx` (adapted SVG brand icon components: `OpenAIIcon`, `ClaudeIcon`, `OpenCodeIcon`, `PiIcon`, `GrokIcon`)
   - `src/components/launcher/AgentLaunchPicker.tsx` (one-row-per-agent launch list with search, keyboard navigation, terminal action and default star adapted from `src/renderer/src/components/agent/AgentLaunchPicker.tsx` and `launch-menu/*`), `src/components/launcher/WorkspaceLanding.tsx` (empty-workspace landing layout adapted from `onboarding/landing/Landing.tsx` and `landing-layout.tsx`), `src/components/launcher/QuickJumpPalette.tsx` (cmdk jump palette grouping and row anatomy adapted from `worktree-jump/WorktreeJumpPalette.tsx`), and `src/components/launcher/launcher.css` (their visuals, rewritten as plain CSS on AhaStudio tokens)
-  - `src/assets/cli-icons/antigravity.png`, `src/assets/cli-icons/grok.png`, `src/assets/cli-icons/qoder.png`
+  - `src/assets/cli-icons/antigravity.png`, `src/assets/cli-icons/qoder.png`
   - `electron/agent-drivers/jsonl-rpc.ts` (JSON-lines framing and call correlation adapted from `src/main/jsonl-rpc/peer.ts`, `peer-reply.ts`, and `src/main/acp/transport/acp-json-rpc-peer.ts`)
   - `electron/agent-drivers/acp/acp-session-driver.ts`, `acp-dialects.ts`, `acp-form-elicitation.ts` (ACP session setup, permission answering, timeline translation, the Antigravity / Grok / OpenCode dialects and launch specs, and form elicitation adapted from `src/main/acp/**`, `src/main/antigravity/antigravity-acp-launch-spec.ts`)
   - `electron/agent-drivers/pi/pi-session-driver.ts` (`pi --mode rpc` protocol, message/tool mapping, extension dialogs, and launch arguments adapted from `src/main/pi/rpc/**`)
@@ -59,7 +59,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
 
 - **License:** CC0 1.0 Universal
 - **Used in:**
-  - `src/components/TerminalBrandIcons.tsx` (`OpenCodeIcon`, `QwenIcon`, `PiIcon`, `GeminiIcon` SVG paths)
+  - `src/components/TerminalBrandIcons.tsx` (`QwenIcon` SVG path)
 
 ## 4. Bundled Voice Activity Detection (VAD) Assets (`public/vad/`)
 

@@ -1,3 +1,15 @@
+import type React from 'react';
+import {
+  CLI_RASTER_ICONS,
+  ClaudeIcon,
+  GeminiIcon,
+  GrokIcon,
+  OpenAIIcon,
+  OpenCodeIcon,
+  PiIcon,
+  QwenIcon,
+} from './TerminalBrandIcons';
+
 interface BackendAvatarProps {
   iconId: string;
   size?: number;
@@ -6,76 +18,149 @@ interface BackendAvatarProps {
   className?: string;
 }
 
-/** Map of iconId to bundled default icon path (resolved at build time via Vite). */
-const DEFAULT_ICONS: Record<string, string> = {
-  antigravity: new URL('../assets/cli-icons/antigravity.png', import.meta.url).href,
-  claude: new URL('../assets/cli-icons/Claude.gif', import.meta.url).href,
-  codex: new URL('../assets/cli-icons/codex.jpeg', import.meta.url).href,
-  grok: new URL('../assets/cli-icons/grok.png', import.meta.url).href,
-  kimi: new URL('../assets/cli-icons/kimi.jpeg', import.meta.url).href,
-  qoder: new URL('../assets/cli-icons/qoder.png', import.meta.url).href,
-};
+type TileSurface = 'light' | 'dark' | 'brand' | 'neutral';
 
-/** Per-backend avatar rendered at talker size. Falls back to a generic orb. */
-export function BackendAvatar({ iconId, size = 56, speaking, customAvatar, className }: BackendAvatarProps) {
-  // Custom avatar override (uploaded image)
-  if (customAvatar) {
-    return (
-      <img
-        className={`backend-avatar-img ${speaking ? 'backend-avatar-speaking' : ''} ${className ?? ''}`}
-        src={customAvatar}
-        width={size}
-        height={size}
-        alt={iconId}
-        draggable={false}
-      />
-    );
-  }
-
-  // Bundled default icon
-  const defaultIcon = DEFAULT_ICONS[iconId];
-  if (defaultIcon) {
-    return (
-      <img
-        className={`backend-avatar-img ${speaking ? 'backend-avatar-speaking' : ''} ${className ?? ''}`}
-        src={defaultIcon}
-        width={size}
-        height={size}
-        alt={iconId}
-        draggable={false}
-      />
-    );
-  }
-
-  // Fallback: generic orb with initial
-  return <GenericAvatar size={size} speaking={speaking} className={className} label={iconId} />;
+interface VectorTileSpec {
+  kind: 'vector';
+  surface: TileSurface;
+  /** Fraction of tile width occupied by the vector glyph. */
+  glyphScale: number;
+  render: (glyphSize: number) => React.JSX.Element;
 }
 
-/* ── Generic fallback ───────────────────────────────────────────────── */
+interface RasterTileSpec {
+  kind: 'raster';
+  surface: TileSurface;
+  src: string;
+  /** Full-bleed app icon artwork fills the tile; padded transparent marks sit inside a clean backdrop. */
+  fit: 'cover' | 'contain';
+}
 
-function GenericAvatar({ size, speaking, className, label }: { size: number; speaking?: boolean; className?: string; label: string }) {
-  const initial = label.trim().charAt(0).toUpperCase() || '?';
+type TileSpec = VectorTileSpec | RasterTileSpec;
+
+const TILE_SPECS: Readonly<Record<string, TileSpec>> = {
+  codex: {
+    kind: 'vector',
+    surface: 'light',
+    glyphScale: 0.66,
+    render: (glyphSize) => <OpenAIIcon size={glyphSize} />,
+  },
+  claude: {
+    kind: 'vector',
+    surface: 'brand',
+    glyphScale: 0.68,
+    render: (glyphSize) => <ClaudeIcon size={glyphSize} monochrome />,
+  },
+  opencode: {
+    kind: 'vector',
+    surface: 'dark',
+    glyphScale: 0.68,
+    render: (glyphSize) => <OpenCodeIcon size={glyphSize} />,
+  },
+  qoder: {
+    kind: 'raster',
+    surface: 'dark',
+    src: CLI_RASTER_ICONS.qoder,
+    fit: 'cover',
+  },
+  kimi: {
+    kind: 'raster',
+    surface: 'dark',
+    src: CLI_RASTER_ICONS.kimi,
+    fit: 'cover',
+  },
+  qwen: {
+    kind: 'vector',
+    surface: 'brand',
+    glyphScale: 0.64,
+    render: (glyphSize) => <QwenIcon size={glyphSize} monochrome />,
+  },
+  pi: {
+    kind: 'vector',
+    surface: 'dark',
+    glyphScale: 0.64,
+    render: (glyphSize) => <PiIcon size={glyphSize} />,
+  },
+  antigravity: {
+    kind: 'raster',
+    surface: 'light',
+    src: CLI_RASTER_ICONS.antigravity,
+    fit: 'contain',
+  },
+  grok: {
+    kind: 'vector',
+    surface: 'dark',
+    glyphScale: 0.7,
+    render: (glyphSize) => <GrokIcon size={glyphSize} />,
+  },
+  gemini: {
+    kind: 'vector',
+    surface: 'light',
+    glyphScale: 0.72,
+    render: (glyphSize) => <GeminiIcon size={glyphSize} />,
+  },
+};
+
+/** Per-CLI rounded-square app icon tile for settings, hooks, and quick start lists. */
+export function BackendAvatar({ iconId, size = 32, speaking, customAvatar, className }: BackendAvatarProps) {
+  const tileClass = `backend-avatar-tile ${speaking ? 'backend-avatar-speaking' : ''} ${className ?? ''}`.trim();
+  const boxStyle = { width: size, height: size };
+
+  if (customAvatar) {
+    return (
+      <span className={tileClass} data-surface="neutral" style={boxStyle} aria-hidden="true">
+        <img className="backend-avatar-media is-cover" src={customAvatar} alt={iconId} draggable={false} />
+      </span>
+    );
+  }
+
+  const spec = TILE_SPECS[iconId];
+  if (spec?.kind === 'vector') {
+    const glyphSize = Math.round(size * spec.glyphScale);
+    return (
+      <span
+        className={tileClass}
+        data-cli={iconId}
+        data-surface={spec.surface}
+        style={boxStyle}
+        role="img"
+        aria-label={iconId}
+      >
+        {spec.render(glyphSize)}
+      </span>
+    );
+  }
+
+  if (spec?.kind === 'raster') {
+    return (
+      <span
+        className={tileClass}
+        data-cli={iconId}
+        data-surface={spec.surface}
+        style={boxStyle}
+        role="img"
+        aria-label={iconId}
+      >
+        <img
+          className={`backend-avatar-media ${spec.fit === 'cover' ? 'is-cover' : 'is-contain'}`}
+          src={spec.src}
+          alt=""
+          draggable={false}
+        />
+      </span>
+    );
+  }
+
+  const initial = iconId.trim().charAt(0).toUpperCase() || '?';
   return (
-    <svg
-      className={`backend-avatar-svg ${speaking ? 'backend-avatar-speaking' : ''} ${className ?? ''}`}
-      width={size}
-      height={size}
-      viewBox="0 0 100 100"
+    <span
+      className={tileClass}
+      data-surface="neutral"
+      style={{ ...boxStyle, fontSize: Math.round(size * 0.44) }}
       role="img"
-      aria-label={label}
+      aria-label={iconId}
     >
-      <defs>
-        <radialGradient id="ba-generic-orb" cx="38%" cy="34%" r="78%">
-          <stop offset="0%" stopColor="#e2e8f0" />
-          <stop offset="50%" stopColor="#94a3b8" />
-          <stop offset="100%" stopColor="#334155" />
-        </radialGradient>
-      </defs>
-      <circle cx="50" cy="50" r="46" fill="rgba(100,116,139,0.15)" />
-      <circle cx="50" cy="50" r="40" fill="url(#ba-generic-orb)" />
-      <text x="50" y="58" textAnchor="middle" fontSize="36" fontWeight="600" fill="white" fontFamily="system-ui, sans-serif">
-        {initial}
-      </text>
-    </svg>
+      <span className="backend-avatar-initial">{initial}</span>
+    </span>
   );
 }

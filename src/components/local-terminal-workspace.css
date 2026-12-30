@@ -239,10 +239,15 @@
 .terminal-profile-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .terminal-profile-icon > svg { display: block; transform-origin: center; }
 .terminal-profile-icon .openai-icon { transform: scale(1.05); }
-.terminal-profile-icon .claude-icon { transform: scale(1.15); }
-.terminal-profile-icon .opencode-icon { transform: scale(0.85); }
-.terminal-profile-icon .pi-icon { transform: scale(0.9); }
-.terminal-profile-icon img { display: block; border-radius: 3px; object-fit: contain; box-shadow: none; }
+.terminal-profile-icon .claude-icon { transform: scale(1.12); }
+.terminal-profile-icon .opencode-icon { transform: scale(1.02); }
+.terminal-profile-icon .pi-icon { transform: scale(0.96); }
+.terminal-profile-icon .grok-icon { transform: scale(1.04); }
+.terminal-profile-icon.is-raster { overflow: hidden; border-radius: 22%; }
+.terminal-profile-icon.raster-antigravity { overflow: visible; border-radius: 0; }
+.terminal-profile-icon img { display: block; width: 100%; height: 100%; object-fit: contain; box-shadow: none; }
+.terminal-profile-icon.raster-kimi img { object-fit: cover; transform: scale(1.08); }
+.terminal-profile-icon.raster-qoder img { object-fit: cover; }
 .terminal-profile-icon.profile-pwsh, .terminal-profile-icon.profile-powershell { color: var(--status-info-ink); }
 .terminal-profile-icon.profile-git-bash { color: var(--git-conflict); }
 .local-terminal-workspace .local-terminal-body { position: relative; grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px 0; background: var(--terminal-canvas); border: 0; border-radius: 0; box-shadow: none; overflow: hidden; }
