@@ -112,6 +112,8 @@ export interface WorkstreamServiceDeps {
   agentModels?: WorkstreamAgentModels;
   /** The person's objectives; without it a Workstream has none and is never pushed on. */
   objectives?: WorkstreamObjectives;
+  /** `WorkstreamGitHost.mergedPullRequest`; without it only ancestry proves that work was merged. */
+  mergedPullRequest?: import('./workstream-git-delivery.js').WorkstreamGitHost['mergedPullRequest'];
   /** Keeps which template a Workstream was created from (null: forget it). */
   saveTemplate?: (input: { workstreamId: string; template: { id: string; version: number } | null }) => Promise<unknown>;
   /** How long everything must be quiet before an unfinished objective is pushed on (default 2 min; tests shorten it). */
@@ -546,6 +548,7 @@ export class WorkstreamService {
         return ws ? resolveAgentTier(ws.autonomy, agent) : null;
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      ...(deps.mergedPullRequest ? { mergedPullRequest: deps.mergedPullRequest } : {}),
       changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
       notifyAgent: (workstreamId, agentId, text) => this.deliverGitApprovalNotice(workstreamId, agentId, text),
       notifyOrchestrator: (workstreamId, text) => this.notifyOrchestrator(workstreamId, { priority: 'P0', kind: 'agent-message', text }),
@@ -785,6 +788,25 @@ export class WorkstreamService {
       items.push({ kind: 'deliver', id: `deliver:${record.headOid}`, text: ws.title, note: null, at: record.updatedAt });
     }
     return items;
+  }
+
+  /**
+   * Keeps the `pr` links of tasks at the pull request's state. `submitted` adds it to the tasks whose branches are
+   * in the integration it was opened from.
+   */
+  notePullRequest(workstreamId: string, pr: { url: string; title: string; state: 'open' | 'merged' | 'closed' }, submitted = false): void {
+    const ws = this.store.getWorkstream(workstreamId);
+    if (!ws || this.store.isWorkstreamReadOnly(workstreamId)) return;
+    const taskIds = new Set(submitted ? ws.gitIntegration?.sources.map((source) => this.store.getAgent(workstreamId, source.agentId)?.taskId) : []);
+    for (const task of this.tasks.listTasks(workstreamId)) {
+      const known = task.links.find((link) => link.kind === 'pr' && link.prUrl === pr.url);
+      if (known ? known.kind === 'pr' && known.state === pr.state && known.title === pr.title : !taskIds.has(task.id)) continue;
+      try {
+        this.tasks.updateTask(workstreamId, task.id, { addLinks: [{ kind: 'pr', prUrl: pr.url, title: pr.title.slice(0, 300), state: pr.state }] });
+      } catch (error) {
+        console.warn('[workstream] could not link a pull request to a task:', error);
+      }
+    }
   }
 
   /** The person turns the sub-agents' network on or off (IPC only), for an Orchestrator CLI without its own switch. */

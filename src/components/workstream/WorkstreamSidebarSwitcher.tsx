@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, ListFilter, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useForgeLinks } from '../../hooks/useForgeLinks';
 import { useSharedNow } from '../../hooks/useSharedNow';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
@@ -27,6 +28,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../ui';
+import { PullRequestChip, PullRequestMenuItems } from '../forge/LinkedPullRequest';
 import { requestWorkstreamLifecycle, restoreWorkstream } from './WorkstreamLifecycleDialogs';
 import './workstream.css';
 
@@ -66,6 +68,7 @@ export function WorkstreamMenuItems({ kit, workstreamId, actions }: { kit: 'drop
         <Archive size={14} aria-hidden="true" />
         归档
       </Item>
+      <PullRequestMenuItems owner={`workstream:${workstreamId}`} Item={Item} Separator={Separator} />
       <Separator />
       <Item variant="destructive" disabled={!actions.canDelete} onSelect={() => requestWorkstreamLifecycle('delete', workstreamId)}>
         <Trash2 size={14} aria-hidden="true" />
@@ -123,6 +126,7 @@ export function WorkstreamSidebarSwitcher({
 }) {
   const state = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
+  const { links } = useForgeLinks();
   const [busyId, setBusyId] = useState<string | null>(null);
   const now = useSharedNow(AGE_TICK_MS) || Date.now();
   const [filter, setFilter] = useState<'all' | 'attention' | 'live'>('all');
@@ -227,6 +231,7 @@ export function WorkstreamSidebarSwitcher({
                 >
                   <WorkstreamGlyph live={row.live} />
                   <span className="ws-row-title">{row.title}</span>
+                  {links[`workstream:${row.id}`] && <PullRequestChip link={links[`workstream:${row.id}`]} />}
                   {row.attention > 0 && (
                     <span className="ws-badge is-attention" aria-label={`${row.attention} 项待你拍板或处理`}>{row.attention}</span>
                   )}

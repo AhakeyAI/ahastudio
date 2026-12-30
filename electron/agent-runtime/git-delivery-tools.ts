@@ -20,7 +20,7 @@ import {
   unmergedPaths,
   type MergeStrategy,
 } from '../git/git-merge.js';
-import { pushPinnedCommit, readRemoteIdentity, remoteBranchOid, type RemoteIdentity } from '../git/git-push.js';
+import { pushPinnedCommit, readRemoteIdentity, remoteBranchOid, type PinnedPushResult, type RemoteIdentity } from '../git/git-push.js';
 import {
   evaluateGitDeliveryAccess,
   isGitDeliveryCeiling,
@@ -38,7 +38,7 @@ import { noteHostCommit } from '../git/worker-git.js';
 import { activeGitHooks, type ActiveGitHooks } from '../git/git-hooks.js';
 import { hookTrustScope, personTrust } from '../shared/person-trust.js';
 import type { AgentToolDef } from './tool-defs.js';
-import { cleanupAgentWorktree } from './worktree.js';
+import { cleanupAgentWorktree, type MergedPullRequest } from './worktree.js';
 
 /**
  * D7.1 managed Git delivery tools shared by the Workstream and Swarm planes (docs/adr-d7-1-managed-git-delivery.md):
@@ -178,6 +178,10 @@ export interface GitIntegrationRecord {
   conflictFiles: string[];
   verifiedIntegrationOid: string | null;
   finalizedOid: string | null;
+  /** The branch name on the remote a pull request was submitted from. */
+  remoteBranch?: string;
+  /** Merged on the host through a pull request. Never a finalized OID: the target holds other commits after a squash. */
+  deliveredByPr?: { url: string; number: number; headOid: string; at: string };
   paused: boolean;
   takenOverByPerson: boolean;
   pauseReason: string | null;
@@ -256,6 +260,8 @@ export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | n
     conflictFiles: Array.isArray(r.conflictFiles) ? r.conflictFiles.filter((f): f is string => typeof f === 'string') : [],
     verifiedIntegrationOid: oid(r.verifiedIntegrationOid),
     finalizedOid: oid(r.finalizedOid),
+    ...(shortBranchName(str(r.remoteBranch)) ? { remoteBranch: shortBranchName(str(r.remoteBranch))! } : {}),
+    ...(deliveredByPrOf(r.deliveredByPr) ? { deliveredByPr: deliveredByPrOf(r.deliveredByPr)! } : {}),
     paused: r.paused === true,
     takenOverByPerson: r.takenOverByPerson === true,
     pauseReason: str(r.pauseReason),
@@ -264,6 +270,14 @@ export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | n
     updatedAt: str(r.updatedAt) ?? '',
     ...(recoveryErrorOf(r.recoveryError) ? { recoveryError: recoveryErrorOf(r.recoveryError) } : {}),
   };
+}
+
+function deliveredByPrOf(raw: unknown): GitIntegrationRecord['deliveredByPr'] | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  const url = str(v.url);
+  const headOid = oid(v.headOid);
+  return url && headOid && Number.isInteger(v.number) ? { url, number: Number(v.number), headOid, at: str(v.at) ?? '' } : null;
 }
 
 function recoveryErrorOf(raw: unknown): GitIntegrationRecord['recoveryError'] {
@@ -349,6 +363,8 @@ export interface GitDeliveryPorts {
   isWorktreeBusy(path: string): Promise<boolean>;
   /** GitCleanup of one agent's worktree through `cleanupAgentWorktree` (host knows ownership and activity). */
   cleanupAgent(ref: string): Promise<Record<string, unknown>>;
+  /** Asks the host now whether the pull request of this integration was merged; null when it was not or cannot be told. */
+  mergedPullRequest?(repoRootPath: string): Promise<MergedPullRequest | null>;
   /**
    * Integration scope every managed Git step serializes on: the Workstream (shared by its nested
    * Swarms) or a standalone Swarm. Default: the bound repository.
@@ -813,7 +829,11 @@ export async function resumeGitIntegration(record: GitIntegrationRecord, at: str
   const head = await resolveCommitOid(cwd, 'HEAD');
   const mergeHead = await mergeHeadOf(cwd);
   if (!head || mergeHead === undefined) return null;
-  if (head !== next.headOid) next.verifiedIntegrationOid = null;
+  if (head !== next.headOid) {
+    next.verifiedIntegrationOid = null;
+    // The person added work to what the pull request delivered: that is waiting again.
+    delete next.deliveredByPr;
+  }
   next.headOid = head;
   if (mergeHead) {
     const pending = next.pendingAction;
@@ -1040,6 +1060,63 @@ export class GitDeliveryEngine {
       this.mutable(scope, '合入目标分支');
       return this.finalize(scope, args, null);
     });
+  }
+
+  /**
+   * The push behind a pull request the person asked for in this turn. Their request stands in for the ceiling and
+   * the remote allowlist, never for a protected branch, the integration HEAD or a branch that is not this integration's.
+   */
+  async pushForPullRequest(args: { sourceOid: string; remote: string; branch: string }): Promise<PinnedPushResult> {
+    return withGitScopeLock(this.scopeKey(), async () => {
+      const scope = this.ports.scope();
+      this.mutable(scope, '推送整合分支');
+      const record = this.activeIntegration(scope);
+      if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+      this.assertNotDelivered(record);
+      this.assertNoIntegrationWriter(record);
+      const sourceOid = requireOid(args.sourceOid, 'sourceOid');
+      const cwd = record.repoRootPath;
+      const tip = (await resolveBranchRefOid(cwd, record.integrationBranch))?.toLowerCase() ?? null;
+      if (sourceOid !== record.headOid || sourceOid !== tip) refuse('operation_rejected', '整合分支已变化，请重新检查。', { reason: 'stale_oid' });
+      const branch = shortBranchName(args.branch);
+      const identity = await readRemoteIdentity(cwd, args.remote);
+      if (!branch || !identity) refuse('operation_rejected', '远程不存在、有多个推送地址，或分支名无效。', { reason: 'remote_unconfirmed' });
+      const defaultBranch = shortBranchName(await resolveRemoteDefaultBranch(cwd, identity.name));
+      if ([shortBranchName(record.targetRef), defaultBranch, ...scope.config?.protectedBranches ?? [], ...scope.config?.allowedTargetBranches ?? []].includes(branch)) {
+        refuse('permission_denied', `不能推送到 ${branch}：它是默认分支、受保护分支或交付目标。`, { reason: 'protected_destination' });
+      }
+      const destinationRef = `refs/heads/${branch}`;
+      if (branch !== record.integrationBranch && branch !== record.remoteBranch) {
+        const existing = await remoteBranchOid(cwd, identity.name, destinationRef);
+        if (existing === undefined) refuse('operation_rejected', '无法读取远程分支，没有推送。', { reason: 'remote_unconfirmed' });
+        if (existing && existing !== sourceOid) refuse('operation_rejected', `远程已有分支 ${branch}，请换一个名字。`, { reason: 'branch_taken' });
+      }
+      const pending: GitPendingAction = {
+        operationId: this.newId(), kind: 'push', expectedSourceOid: sourceOid, expectedTargetOid: null, headOid: sourceOid,
+        mergeHeadOid: null, startedAt: this.now(), remote: identity.name, destinationRef, branch: record.integrationBranch, remoteUrl: identity.url,
+      };
+      const staged = await this.stageIntegration((next) => {
+        if (next.pendingAction || next.headOid !== sourceOid) refuse('operation_rejected', '整合状态在检查期间变化了，请重新调用。', { reason: 'stale_integration' });
+        next.remoteIdentity = identity;
+        next.remoteBranch = branch;
+        next.pendingAction = pending;
+      });
+      const result = await pushPinnedCommit({ cwd, remote: identity.name, sourceOid, destinationRef });
+      const unknown = !result.ok && result.status === 'unknown';
+      await this.settleIntegration(staged, (next) => { if (!unknown) next.pendingAction = null; }, unknown);
+      const actor = this.ports.actor();
+      if (result.ok) {
+        this.ports.clearIssues?.({ kind: 'auth_failed', actorId: actor.agentId });
+        this.ports.recordActivity?.({ kind: 'push', actorId: actor.agentId, label: actor.label, branch: record.integrationBranch, oid: sourceOid, destinationRef, at: this.now() });
+      }
+      return result;
+    });
+  }
+
+  private assertNotDelivered(record: GitIntegrationRecord): void {
+    if (record.deliveredByPr) {
+      refuse('operation_rejected', `这次整合已通过 PR #${record.deliveredByPr.number} 合入。先 GitCleanup(target="integration")，新的工作再 GitMerge(action="prepare") 新建整合。`, { reason: 'delivered_by_pull_request' });
+    }
   }
 
   private mutable(scope: GitDeliveryScope, tool: string): void {
@@ -1425,7 +1502,7 @@ export class GitDeliveryEngine {
     const existing = scope.integration;
     if (existing && (existing.paused || existing.takenOverByPerson)) this.activeIntegration(scope);
     if (existing?.pendingAction) refuse('operation_rejected', `整合有未完成的 ${existing.pendingAction.kind}，先完成或中止。`);
-    const reuse = existing && !existing.finalizedOid ? existing : null;
+    const reuse = existing && !existing.finalizedOid && !existing.deliveredByPr ? existing : null;
     const targetRef = shortBranchName(arg(args, 'targetRef') ?? reuse?.targetRef ?? scope.deliveryTarget);
     if (!targetRef) refuse('invalid_argument', '需要 targetRef（没有配置交付目标）。');
     if (reuse && shortBranchName(reuse.targetRef) !== targetRef) refuse('operation_rejected', `已有面向 ${reuse.targetRef} 的整合；先 finalize 或清理后再换目标。`);
@@ -1479,6 +1556,7 @@ export class GitDeliveryEngine {
   private async mergeSource(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
     const record = this.activeIntegration(scope);
     if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}（冲突需 continue 或 abort）。`, { reason: 'merge_in_progress', conflictFiles: record.conflictFiles });
+    this.assertNotDelivered(record);
     if (!record.headOid) refuse('operation_rejected', '整合 HEAD 未知，请重新 prepare。');
     const ref = arg(args, 'source');
     const target = shortBranchName(record.targetRef);
@@ -1599,6 +1677,7 @@ export class GitDeliveryEngine {
   private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess | null): Promise<Record<string, unknown>> {
     const record = this.activeIntegration(scope);
     if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+    this.assertNotDelivered(record);
     this.assertNoIntegrationWriter(record);
     const verifiedOid = requireOid(args.verifiedOid, 'verifiedOid');
     if (!record.headOid || verifiedOid !== record.headOid) refuse('operation_rejected', 'verifiedOid 不是整合分支当前 HEAD；请在当前 HEAD 上重新验证。', { reason: 'not_verified_head', headOid: record.headOid });
@@ -1657,12 +1736,15 @@ export class GitDeliveryEngine {
     const result = await cleanupAgentWorktree({
       repoPath: record.repoRootPath, expectedRepoIdentity: record.repoIdentity || null, worktreePath: record.worktreePath!,
       branch: record.integrationBranch, ownsWorktree: true, ownsBranch: true, deliveryTarget: { ref: record.targetRef },
+      mergedPullRequest: await this.ports.mergedPullRequest?.(record.repoRootPath).catch(() => null) ?? null,
       activity: { users: busy, terminals: busy, setup: false, gitWrite: false, paused: false },
     });
     if (!result.ok) return { ...result, integrationId: record.id };
     if (result.worktreeRemoved) {
       const latest = this.ports.scope().integration ?? record;
-      const done = result.branchDeleted && !!latest.finalizedOid && !latest.paused && !latest.takenOverByPerson;
+      const { proof } = result.evaluation.branch;
+      const mergedByPr = proof?.proven === true && proof.via === 'merged-pull-request';
+      const done = result.branchDeleted && (!!latest.finalizedOid || !!latest.deliveredByPr || mergedByPr) && !latest.paused && !latest.takenOverByPerson;
       await this.persist(() => this.ports.saveIntegration(done ? null : { ...latest, worktreePath: null, updatedAt: this.now() }));
     }
     return {

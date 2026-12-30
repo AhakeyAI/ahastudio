@@ -137,6 +137,40 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   await page.getByRole('menuitem', { name: '取消关联 PR #7' }).click();
   await waitFor('the chip is gone', async () => (await chip().count()) === 0);
 
+  // A Workstream carries its pull request the same way. What its integration holds is made up here; the real thing
+  // is covered by tests/forge-m2b-workstream-delivery.test.mjs.
+  const workstreamId = await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    const id = snapshot.workstreams[0].id;
+    const linked = await window.vibeMeet.forge.link({ owner: `workstream:${id}`, repo: 'octo/demo', number: 8 });
+    if (!linked.ok) throw new Error(linked.failure.message);
+    return id;
+  });
+  const workstream = page.locator('.ws-row-wrap').first();
+  await workstream.locator('.forge-chip', { hasText: '#8' }).waitFor();
+  const deliver = (value) => launch.electronApp.evaluate(({ ipcMain, BrowserWindow }, [reply, id]) => {
+    ipcMain.removeHandler('workstream:delivery-review');
+    ipcMain.handle('workstream:delivery-review', () => ({ ok: true, deliveries: [], review: null, ...reply }));
+    for (const win of BrowserWindow.getAllWindows()) win.webContents.send('workstream:changed', { workstreamId: id, reasons: ['workstream:git-delivery'] });
+  }, [value, workstreamId]);
+  await deliver({ review: {
+    integrationId: 'i', branch: 'aha/integration/i', targetBranch: 'main', headOid: 'a'.repeat(40), targetOid: 'b'.repeat(40), sources: ['dev'], commits: ['feat: x'], commitCount: 1,
+    files: [{ status: 'A', path: 'x.txt' }], fileCount: 1, blocked: 'main 是受保护分支，不能在这里合入。可以对协调者说「提交 PR」，或用你平时的流程。', blockedCode: 'protected', needsUpdate: false,
+  } });
+  await workstream.locator('.ws-row').click();
+  await page.getByRole('tab', { name: /设置/ }).first().click();
+  const section = page.getByRole('region', { name: '合入' });
+  await section.getByText('PR #8 Work in its own tree').waitFor();
+  await section.scrollIntoViewIfNeeded();
+  await shot(page, '04-workstream-open');
+  await section.getByRole('button', { name: '审查并合入' }).click();
+  await page.getByText('可以对协调者说「提交 PR」').waitFor();
+  assert.equal(await page.getByRole('button', { name: '合入 main' }).count(), 0);
+  await page.keyboard.press('Escape');
+  await deliver({ mergedPullRequest: { url: 'https://github.com/octo/demo/pull/8', number: 8, at: '2026-01-02T03:04:00.000Z', targetBranch: 'main' } });
+  await section.getByText('要先拉取才包含这次改动').waitFor();
+  await shot(page, '05-workstream-merged');
+
   await quitApp(launch);
   await leakCheck(ctx);
 });

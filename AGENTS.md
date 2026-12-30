@@ -295,12 +295,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   never replaced by another account), `forge-http.ts` (one host per credential, ETag, rate limits), `github-adapter.ts` + `github-reviews.ts`
   (GraphQL reads and their mapping), `forge-service.ts`. Creating a pull request (`forge-create.ts`): look for an open one, push with `syncRemote`, wait until
   GitHub shows the commit, then one POST that is never repeated: an unclear answer is settled by looking, and stays `unknown` when GitHub cannot be asked.
-  `forge-mcp.ts`: `PullRequestCheck` / `PullRequestCreate` for the person's plain conversations (`brain` and `swarm` planes; never Orchestrators, sub-agents or Swarm
-  members). The agent writes the text and nobody confirms it, so the host only creates in a turn whose own message by the person names a pull request (not a system
+  `forge-mcp.ts`: `PullRequestCheck` / `PullRequestCreate` for the person's plain conversations (`brain` and `swarm` planes) and, from its integration branch, for a Workstream's
+  Orchestrator; never sub-agents or Swarm members. The agent writes the text and nobody confirms it, so the host only creates in a turn whose own message by the person names a pull request (not a system
   turn, a widget message or a read-only conversation), for the commit that was checked; a draft by default. There is no dialog.
   `forge-watch.ts` keeps which pull request a conversation or Workstream has (`app-state.db` `state_documents`, domain `forge:link:<session|workstream>:<id>`: the reference only, or
   `off` once the person took it away) and reads it every 25s (viewed, checks running), 90s (viewed) or 3 min, only with focus and network, never after it merged or closed. An explicit link
-  (created here or linked by the person) wins; a branch links only a plain conversation that is alone in a linked worktree. `useForgeLinkSync` is mounted once and reports what is on screen. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
+  (created here or linked by the person) wins; a branch links only a plain conversation that is alone in a linked worktree. `useForgeLinkSync` is mounted once and reports what is on screen.
+  A Workstream delivers through a pull request with `WorkstreamGitDelivery.pullRequestSource` (its `blockedCode`: a protected or moved target does not stop one) and
+  `GitDeliveryEngine.pushForPullRequest` (WAL, never a default / protected / target branch or someone else's; the person's request stands in for the ceiling). Merged on GitHub, the
+  integration gets `deliveredByPr`, never `finalizedOid`: nobody may push or finalize the target because of it, and the next `prepare` starts a new one. Squash and rebase merges are
+  proven by `merged-pull-request` in `git-merge-proof.ts`: read live, same repository and target, branch tip equal to the merged head. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
   `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows), `src/lib/{forge,code-review}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
   `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links}.spec.mjs`.

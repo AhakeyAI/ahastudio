@@ -42,7 +42,8 @@ import {
   type GitDeliveryRole,
   type GitDeliveryTargetConfig,
 } from '../agent-runtime/git-delivery-policy.js';
-import { cleanupAgentWorktree, type SafeCleanupResult } from '../agent-runtime/worktree.js';
+import { cleanupAgentWorktree, type MergedPullRequest, type SafeCleanupResult } from '../agent-runtime/worktree.js';
+import { resolveBranchRefOid } from '../git/git-exec.js';
 import { captureWorktreeBaseline, type WorktreeBaseline } from '../git/git-controlled-commit.js';
 import type { WorkstreamCaller } from './workstream-permissions.js';
 import type { WorkstreamStore } from './workstream-store.js';
@@ -72,6 +73,8 @@ export interface WorkstreamGitHost {
   notifyOrchestrator?(workstreamId: string, text: string): void;
   /** The Workstream's approval queue or trust changed: nested Swarms that show it refresh too. */
   approvalsChanged?(workstreamId: string): void;
+  /** The merged pull request linked to the Workstream, read from its host right now; null when there is none or it cannot be told. */
+  mergedPullRequest?(workstreamId: string, repoRootPath: string): Promise<MergedPullRequest | null>;
   now?(): string;
 }
 
@@ -145,6 +148,20 @@ export async function cleanupWorkstreamAgent(input: {
   });
 }
 
+/** What keeps the person from merging here. `protected` and `target_moved` still allow a pull request. */
+export type DeliveryBlock = 'unreadable' | 'read_only' | 'paused' | 'unfinished' | 'protected' | 'mismatch' | 'target_moved';
+
+/** What a pull request from the integration would be made of, or why there cannot be one now. */
+export type PullRequestSource = { problem: string } | {
+  cwd: string;
+  /** Its name on the remote unless the Orchestrator names it; `fixed` once it was pushed under one. */
+  branch: string;
+  fixed: boolean;
+  base: string;
+  note: string | null;
+  push(input: { sourceOid: string; remote: string; branch: string }): Promise<{ ok: true } | { ok: false; error: string }>;
+};
+
 export interface WorkstreamDeliveryReview {
   integrationId: string;
   branch: string;
@@ -157,6 +174,7 @@ export interface WorkstreamDeliveryReview {
   files: { status: string; path: string }[];
   fileCount: number;
   blocked: string | null;
+  blockedCode: DeliveryBlock | null;
   /** Only the target's newer commits are in the way: the Orchestrator can bring them in. */
   needsUpdate: boolean;
 }
@@ -301,6 +319,7 @@ export class WorkstreamGitDelivery {
       integrationWritersLive: (id) => this.integrationWritersLive(workstreamId, id),
       isWorktreeBusy: async (path) => this.busyAt(this.requireWorkstream(workstreamId), path),
       cleanupAgent: (ref) => this.cleanupByCoordinator(workstreamId, ref),
+      mergedPullRequest: async (repoRootPath) => await this.host.mergedPullRequest?.(workstreamId, repoRootPath) ?? null,
       scopeKey: () => gitScopeKey('workstream', workstreamId),
       now: () => this.now(),
       ...this.issueSink(workstreamId),
@@ -441,40 +460,105 @@ export class WorkstreamGitDelivery {
   /** The integration holds finished work that is not in the target yet and nothing is in its way (no Git read). */
   readyToDeliver(ws: Workstream): boolean {
     const record = ws.gitIntegration;
-    return Boolean(record?.worktreePath && record.headOid && record.headOid !== record.targetOid && record.finalizedOid !== record.headOid
+    return Boolean(record?.worktreePath && record.headOid && record.headOid !== record.targetOid && record.finalizedOid !== record.headOid && !record.deliveredByPr
       && !record.pendingAction && !record.paused && !record.takenOverByPerson && record.sources.some((s) => s.status === 'in_integration')
       && !this.integrationWritersLive(ws.id, record.id));
   }
 
   /** What the person would merge into the target now; `blocked` says why they cannot yet. */
-  async deliveryReview(workstreamId: string): Promise<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }> {
+  async deliveryReview(workstreamId: string): Promise<{
+    review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: { url: string; number: number; at: string; targetBranch: string };
+  }> {
     const ws = this.requireWorkstream(workstreamId);
     const deliveries = this.deliveries.list(ws.id);
     const record = ws.gitIntegration;
     const target = shortBranchName(record?.targetRef);
+    if (record?.deliveredByPr) {
+      const { url, number, at } = record.deliveredByPr;
+      return { review: null, deliveries, mergedPullRequest: { url, number, at, targetBranch: target ?? record.targetRef } };
+    }
     if (!record?.worktreePath || !record.headOid || !target || record.finalizedOid === record.headOid) return { review: null, deliveries };
     const base = {
       integrationId: record.id, branch: record.integrationBranch, targetBranch: target, headOid: record.headOid,
       sources: record.sources.map((s) => s.label),
     };
     const compared = await compareBranches({ cwd: record.repoRootPath, sourceRef: record.integrationBranch, targetRef: target });
-    if (!compared.ok) return { review: { ...base, targetOid: record.targetOid, commits: [], commitCount: 0, files: [], fileCount: 0, blocked: compared.error, needsUpdate: false }, deliveries };
+    if (!compared.ok) return { review: { ...base, targetOid: record.targetOid, commits: [], commitCount: 0, files: [], fileCount: 0, blocked: compared.error, blockedCode: 'unreadable', needsUpdate: false }, deliveries };
     if (!compared.uniqueCommits.length) return { review: null, deliveries };
     const needsUpdate = compared.mergeBase !== compared.targetOid;
-    const blocked = this.store.isWorkstreamReadOnly(ws.id) ? '这个 Workstream 当前只读。'
-      : record.paused || record.takenOverByPerson ? '整合已暂停或由你接管，恢复后才能合入。'
-        : record.pendingAction || this.integrationWritersLive(ws.id, record.id) ? '整合还没有结束，等它完成后再合入。'
-          : ws.gitDeliveryConfig?.protectedBranches.includes(target) ? `${target} 是受保护分支，请用你平时的流程合入。`
-            : compared.sourceOid !== record.headOid ? '整合分支和记录不一致，请先让协调者重新核对。'
-              : needsUpdate ? `${target} 上有整合之后的新提交，需要先合进整合结果并重新检查。` : null;
+    const blockedCode: DeliveryBlock | null = this.store.isWorkstreamReadOnly(ws.id) ? 'read_only'
+      : record.paused || record.takenOverByPerson ? 'paused'
+        : record.pendingAction || this.integrationWritersLive(ws.id, record.id) ? 'unfinished'
+          : compared.sourceOid !== record.headOid ? 'mismatch'
+            : ws.gitDeliveryConfig?.protectedBranches.includes(target) ? 'protected'
+              : needsUpdate ? 'target_moved' : null;
+    const blocked = blockedCode && {
+      unreadable: '', read_only: '这个 Workstream 当前只读。', paused: '整合已暂停或由你接管，恢复后才能合入。', unfinished: '整合还没有结束，等它完成后再合入。',
+      mismatch: '整合分支和记录不一致，请先让协调者重新核对。', protected: `${target} 是受保护分支，不能在这里合入。可以对协调者说「提交 PR」，或用你平时的流程。`,
+      target_moved: `${target} 上有整合之后的新提交，需要先合进整合结果并重新检查。`,
+    }[blockedCode];
     return {
       review: {
-        ...base, targetOid: compared.targetOid, blocked, needsUpdate: needsUpdate && !record.paused && !record.takenOverByPerson,
+        ...base, targetOid: compared.targetOid, blocked, blockedCode, needsUpdate: needsUpdate && !record.paused && !record.takenOverByPerson,
         commits: compared.uniqueCommits.slice(0, 20).map((c) => c.subject), commitCount: compared.uniqueCommits.length,
         files: compared.outcomeFiles.slice(0, 100).map((f) => ({ status: f.status, path: f.path })), fileCount: compared.outcomeFiles.length,
       },
       deliveries,
     };
+  }
+
+  /** The integration as the source of a pull request into the delivery target; the caller checks that the person asked. */
+  async pullRequestSource(workstreamId: string): Promise<PullRequestSource> {
+    const ws = this.requireWorkstream(workstreamId);
+    if (ws.status === 'archived') return { problem: 'Workstream 已归档。' };
+    const { review, mergedPullRequest } = await this.deliveryReview(ws.id);
+    if (mergedPullRequest) return { problem: `这次整合已通过 PR #${mergedPullRequest.number} 合入。新的工作先 GitMerge(action="prepare") 新建整合。` };
+    const record = ws.gitIntegration;
+    if (!review || !record?.worktreePath) return { problem: '没有等待交付的整合结果。先用 GitMerge 把要提交的分支合进整合工作树。' };
+    if (review.blocked && review.blockedCode !== 'protected' && review.blockedCode !== 'target_moved') return { problem: review.blocked };
+    const caller = { workstreamId: ws.id, role: 'orchestrator', handle: ORCHESTRATOR_HANDLE, agentId: ws.orchestratorAgentId, sessionId: null, swarmId: null } as WorkstreamCaller;
+    return {
+      cwd: record.worktreePath, branch: record.remoteBranch ?? record.integrationBranch, fixed: Boolean(record.remoteBranch), base: review.targetBranch,
+      note: review.needsUpdate ? `${review.targetBranch} has newer commits than the integration; the pull request may conflict.` : null,
+      push: async (input) => {
+        try {
+          return await new GitDeliveryEngine(this.ports(ws.id, caller)).pushForPullRequest(input);
+        } catch (error) {
+          if (error instanceof GitDeliveryRefusal) return { ok: false, error: error.message };
+          throw error;
+        }
+      },
+    };
+  }
+
+  /**
+   * Marks the integration as delivered once its linked pull request is merged with exactly what the branch holds.
+   * The local target branch does not move and this is no licence to push it.
+   */
+  async settleMergedPullRequest(workstreamId: string): Promise<boolean> {
+    const open = (): GitIntegrationRecord | null => {
+      const ws = this.store.getWorkstream(workstreamId);
+      const record = ws?.gitIntegration;
+      return record?.headOid && !record.deliveredByPr && !record.pendingAction && record.finalizedOid !== record.headOid && !this.store.isWorkstreamReadOnly(workstreamId) ? record : null;
+    };
+    const record = open();
+    const merged = record ? await this.host.mergedPullRequest?.(workstreamId, record.repoRootPath) : null;
+    if (!record || !merged || merged.baseBranch !== shortBranchName(record.targetRef)) return false;
+    return withGitScopeLock(gitScopeKey('workstream', workstreamId), async () => {
+      const latest = open();
+      const headOid = merged.headOid.toLowerCase();
+      const tip = latest ? await resolveBranchRefOid(latest.repoRootPath, latest.integrationBranch) : null;
+      if (latest?.id !== record.id || latest.headOid !== headOid || tip?.toLowerCase() !== headOid) return false;
+      const at = this.now();
+      this.store.updateWorkstreamGit(workstreamId, {
+        gitIntegration: {
+          ...latest, deliveredByPr: { url: merged.url, number: merged.number, headOid, at }, updatedAt: at,
+          sources: latest.sources.map((s) => (s.status === 'in_integration' ? { ...s, status: 'merged_target' as const, updatedAt: at } : s)),
+        },
+      });
+      await this.noteForBoard(workstreamId, `整合结果已通过 PR #${merged.number} 合入 ${merged.baseBranch}。本地 ${merged.baseBranch} 需要先拉取才包含它；新的工作先 GitCleanup(target="integration")，再新建整合。`);
+      return true;
+    });
   }
 
   /** The person merges exactly the reviewed integration result into the target (IPC only). Never pushes. */

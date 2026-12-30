@@ -99,6 +99,12 @@ export class ForgeWatch {
     await this.deps.storage.saveForgeLink({ owner, link: null });
   }
 
+  /** The pull request a Workstream or conversation was linked to on purpose. */
+  reference(owner: ForgeLinkOwner): ForgePullRequestRef | null {
+    const link = this.links.get(owner);
+    return link && !('off' in link) ? link : null;
+  }
+
   view(owner: ForgeLinkOwner | null): void {
     if (this.viewed === owner) return;
     this.viewed = owner;

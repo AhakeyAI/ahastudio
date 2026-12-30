@@ -185,6 +185,19 @@ branch pushed only to its own upstream is not proof that work reached the delive
 busy, unknown or unmerged results are kept with reasons. Forceful deletion remains a person-only UI
 operation and is not exposed to agents.
 
+A squash or rebase merge on GitHub leaves other commits in the target, so ancestry cannot show it. The
+branch is then proved by the merged pull request itself (`merged-pull-request`): read live, from this
+repository into the delivery target, with the branch tip equal to the merged head. No answer, or one
+commit more, keeps the branch.
+
+### Delivery through a pull request
+
+When the person asks for a pull request in the current turn, the Orchestrator may push the integration
+branch (`pushForPullRequest`) and open one into the delivery target. The request stands in for the
+ceiling and the remote allowlist, and a protected target is no obstacle; the push itself still never
+writes a default, protected or target branch, nor one already taken. Once merged, the record gets
+`deliveredByPr` and never `finalizedOid`, so nobody can finalize or push the target because of it.
+
 ### Driver isolation measurements
 
 `scripts/verify-git-driver-isolation.mjs` is a standalone probe that uses real CLI quota and is not

@@ -42,6 +42,7 @@ export {
   executeSafeCleanup as cleanupAgentWorktree,
   proveBranchContainedByTarget,
   type ContainmentProof,
+  type MergedPullRequest,
   type SafeCleanupResult,
   type WorktreeCleanupEvaluation,
   type WorktreeCleanupInput,

@@ -40,7 +40,20 @@ export function deleteMergedBranch(input: { cwd: string; identity: string; branc
 export type ContainmentProof =
   | { proven: true; via: 'contained'; tipOid: string; targetRef: string; targetOid: string }
   | { proven: true; via: 'no-unique-commits'; tipOid: string; baseCommit: string }
+  | { proven: true; via: 'merged-pull-request'; tipOid: string; url: string }
   | { proven: false; code: 'target_missing' | 'target_moved' | 'not_contained' | 'own_upstream' | 'invalid_input' | 'unknown'; reason: string };
+
+/**
+ * A pull request the caller just read as merged, from this repository. Squash and rebase merges leave new commits
+ * in the target, so ancestry cannot show them; this module never asks the network itself.
+ */
+export interface MergedPullRequest {
+  url: string;
+  number: number;
+  baseBranch: string;
+  /** What the branch was at when it was merged. */
+  headOid: string;
+}
 
 function fullTargetRef(ref: string): string | null {
   const trimmed = ref.trim();
@@ -101,6 +114,7 @@ export async function proveBranchContainedByTarget(input: {
   expectedTargetOid?: string | null;
   /** Assignment base commit: a tip that is an ancestor of it has no unique work. */
   baseCommit?: string | null;
+  mergedPullRequest?: MergedPullRequest | null;
 }): Promise<ContainmentProof> {
   const tip = input.tipOid?.toLowerCase();
   if (!tip || !FULL_GIT_OID.test(tip)) return { proven: false, code: 'invalid_input', reason: '分支顶端必须是完整 OID' };
@@ -123,6 +137,12 @@ export async function proveBranchContainedByTarget(input: {
       failure = contained === null
         ? { proven: false, code: 'unknown', reason: '无法判断是否已合入交付目标' }
         : { proven: false, code: 'not_contained', reason: '分支有未合入交付目标的提交' };
+      const pr = input.mergedPullRequest;
+      if (pr && ref === `refs/heads/${pr.baseBranch}`) {
+        // Exactly what was merged: one commit more and the branch holds work nobody took.
+        if (pr.headOid.toLowerCase() === tip) return { proven: true, via: 'merged-pull-request', tipOid: tip, url: pr.url };
+        failure = { ...failure, reason: `PR #${pr.number} 已合入，但分支和合入时的提交不同` };
+      }
     }
   }
   const base = input.baseCommit?.toLowerCase();
@@ -151,6 +171,8 @@ export interface WorktreeCleanupInput {
   expectedBranchOid?: string | null;
   baseCommit?: string | null;
   deliveryTarget?: { ref: string; expectedOid?: string | null } | null;
+  /** Proves the branch only; a detached worktree HEAD still needs the target or the base. */
+  mergedPullRequest?: MergedPullRequest | null;
   /** Caller-known activity; `undefined`/`null` counts as unknown and keeps the worktree. */
   activity: {
     /** Agents using the directory, including members that inherited it as cwd. */
@@ -362,6 +384,7 @@ async function evaluateInside(input: WorktreeCleanupInput, repo: { rootPath: str
       proof = await proveBranchContainedByTarget({
         cwd: repo.rootPath, tipOid, sourceBranch: branch, targetRef: input.deliveryTarget?.ref ?? null,
         expectedTargetOid: input.deliveryTarget?.expectedOid ?? null, baseCommit: input.baseCommit ?? null,
+        mergedPullRequest: input.mergedPullRequest ?? null,
       });
       if (!proof.proven) branchReasons.push(proof.reason);
     }

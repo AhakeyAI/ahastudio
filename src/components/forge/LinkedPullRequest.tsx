@@ -1,7 +1,10 @@
-import { GitPullRequest } from 'lucide-react';
+import { ExternalLink, GitPullRequest, Unlink } from 'lucide-react';
+import type { ComponentType, ReactNode } from 'react';
+import { useForgeLinks } from '../../hooks/useForgeLinks';
 import { failureText, linkedPullRequestLook } from '../../lib/forge-model';
 import { toast } from '../../lib/toast';
 import type { ForgeLinkedPullRequest, ForgeLinkOwner } from '../../types';
+import { openWebPage } from './ForgeMarkdown';
 
 /** The pull request of a conversation, inside its sidebar row. */
 export function PullRequestChip({ link }: { link: ForgeLinkedPullRequest }) {
@@ -10,6 +13,31 @@ export function PullRequestChip({ link }: { link: ForgeLinkedPullRequest }) {
     <span className="forge-chip tnum" data-tone={tone} title={title} aria-label={title.replaceAll('\n', '，')}>
       <GitPullRequest size={11} aria-hidden="true" />#{link.number}
     </span>
+  );
+}
+
+/** The group of a row's menu about its pull request; nothing while it has none. */
+export function PullRequestMenuItems({ owner, Item, Separator }: {
+  owner: ForgeLinkOwner;
+  Item: ComponentType<{ onSelect?: (event: Event) => void; children?: ReactNode }>;
+  Separator: ComponentType<object>;
+}) {
+  const link = useForgeLinks().links[owner];
+  if (!link) return null;
+  return (
+    <>
+      <Separator />
+      {link.pullRequest && (
+        <Item onSelect={() => openWebPage(link.pullRequest?.url)}>
+          <ExternalLink size={14} aria-hidden="true" />
+          在 GitHub 打开 PR #{link.number}
+        </Item>
+      )}
+      <Item onSelect={() => void unlinkPullRequest(owner, link.number)}>
+        <Unlink size={14} aria-hidden="true" />
+        取消关联 PR #{link.number}
+      </Item>
+    </>
   );
 }
 

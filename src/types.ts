@@ -2319,6 +2319,9 @@ export interface WorkstreamDeliveryReview {
   needsUpdate: boolean;
 }
 
+/** The integration went into the target through a pull request on the host. */
+export interface WorkstreamMergedPullRequest { url: string; number: number; at: string; targetBranch: string }
+
 export interface WorkstreamDelivery {
   id: string;
   targetBranch: string;
@@ -2422,7 +2425,7 @@ export interface WorkstreamApi {
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
   respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }) => WorkstreamResult<{ resolved: boolean }>;
-  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }>;
+  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: WorkstreamMergedPullRequest }>;
   deliver?: (opts: { workstreamId: string; headOid: string; targetOid: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
   undoDelivery?: (opts: { workstreamId: string; deliveryId: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
   requestTargetUpdate?: (opts: { workstreamId: string }) => WorkstreamResult<object>;

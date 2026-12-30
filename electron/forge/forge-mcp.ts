@@ -1,13 +1,16 @@
-// The agent tools that submit a pull request, for the person's own plain conversations. The agent writes the text and
-// nobody confirms it, so the host checks that the person's own message in this turn asked for a pull request.
+// The agent tools that submit a pull request: from the checkout of the person's own plain conversation, or from the
+// integration of a Workstream through its Orchestrator. The agent writes the text and nobody confirms it, so the host
+// checks that the person's own message in this turn asked for a pull request.
 
 import { z } from 'zod';
 import type { ControlPlaneMount } from '../agent-runtime/control-plane.js';
 import { isWidgetMessage } from '../agent-runtime/widget-message.js';
 import { FULL_GIT_OID, validateGitRefName } from '../git/git-exec.js';
-import { planProblem, readChanges } from './forge-create.js';
+import { planProblem, readChanges, type CreatePullRequestInput } from './forge-create.js';
 import { toFailure, type ForgeService } from './forge-service.js';
-import { GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgePullRequestRef } from './forge-types.js';
+import {
+  GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgeLinkOwner, type ForgePullRequestRef,
+} from './forge-types.js';
 
 export const PULL_REQUEST_CHECK = 'PullRequestCheck';
 export const PULL_REQUEST_CREATE = 'PullRequestCreate';
@@ -43,6 +46,28 @@ const definitions: Record<string, { name: string; description: string; inputSche
   },
 };
 
+const repoTarget = { repo: target.repo, remote: target.remote };
+const delivery: typeof definitions = {
+  [PULL_REQUEST_CHECK]: {
+    name: PULL_REQUEST_CHECK,
+    description: 'Look at what a GitHub pull request from the integration branch into the delivery target would contain, without changing anything: source and target, commits, changed files and patch, templates, an open pull request that already exists, and `problem` when it cannot be submitted yet. ' +
+      'Use it when the person asks for a pull request. The finished branches must be in the integration first (GitMerge). A protected target needs a pull request; it is no obstacle to one.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: repoTarget },
+  },
+  [PULL_REQUEST_CREATE]: {
+    name: PULL_REQUEST_CREATE,
+    description: 'Push the integration branch and open the GitHub pull request into the delivery target, only when the person\'s message in this turn asks for one; no GitPush before it. `commit` is the one PullRequestCheck returned. Write `title` and `body` (Markdown) from the real changes, in the language of the commit history: what changed and why. Follow the template when there is one; never claim a test nobody ran or tick a box for the person; no secrets. ' +
+      'It is a draft unless the person asks for one ready for review. An open pull request of the integration gets the new commits instead of a second one. When the result is "unknown", do not try again: call PullRequestCheck. Merging it is up to the person.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['commit', 'title', 'body'], properties: {
+      commit: { type: 'string', description: 'The full commit id from PullRequestCheck' },
+      title: { type: 'string', minLength: 1, maxLength: 256 },
+      body: { type: 'string', maxLength: 65_536 },
+      draft: { type: 'boolean', default: true },
+      branch: { type: 'string', description: 'Readable name for the branch on GitHub, like `feat/login`; used for the first submission only' },
+      ...repoTarget } },
+  },
+};
+
 const ref = z.string().max(256).refine(name => validateGitRefName(name) !== null, 'not a valid name');
 const targetArgs = {
   base: ref.optional(),
@@ -52,7 +77,7 @@ const targetArgs = {
 const args = {
   [PULL_REQUEST_CHECK]: z.strictObject(targetArgs),
   [PULL_REQUEST_CREATE]: z.strictObject({
-    commit: z.string().regex(FULL_GIT_OID), title: z.string().trim().min(1).max(256).regex(/^[^\r\n]*$/), body: z.string().max(65_536),
+    branch: ref.optional(), commit: z.string().regex(FULL_GIT_OID), title: z.string().trim().min(1).max(256).regex(/^[^\r\n]*$/), body: z.string().max(65_536),
     draft: z.boolean().default(true), ...targetArgs,
   }),
 };
@@ -61,24 +86,47 @@ const args = {
 const CREDENTIAL = /\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[abeprs]-)[\w-]{20,}|\bAKIA[A-Z0-9]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const ASKS_FOR_ONE = /(?<![a-z0-9])prs?(?![a-z0-9])|pull[\s-]*request|合并请求|拉取请求/i;
 
+export type PullRequestDelivery = { problem: string } | {
+  cwd: string;
+  branch: string;
+  /** The branch already is on GitHub under that name. */
+  fixed: boolean;
+  base: string;
+  note: string | null;
+  push: NonNullable<CreatePullRequestInput['push']>;
+};
+
 export interface ForgeMcpDeps {
   service: Pick<ForgeService, 'createPlan' | 'createPullRequest'>;
-  /** An open conversation of the person's own that orchestrates no Workstream, or null. */
-  conversation: (sessionId: string) => { cwd: string; readOnly: boolean } | null;
+  /** An open conversation of the person's own: a plain one, or with `workstreamId` the Orchestrator of that Workstream. */
+  conversation: (sessionId: string, workstreamId: string | null) => { cwd: string; readOnly: boolean } | null;
+  /** The integration of a Workstream as the source; only its push may be used for it. */
+  delivery?: (workstreamId: string) => Promise<PullRequestDelivery>;
   turn: (sessionId: string) => { origin: string; prompt: string } | null;
   secrets: () => readonly string[];
-  created: (sessionId: string, pullRequest: ForgePullRequestRef) => void;
+  created: (owner: ForgeLinkOwner, ref: ForgePullRequestRef, pullRequest: ForgeCreatedPullRequest) => void;
 }
 
+interface Conversation { id: string; workstreamId: string | null; cwd: string; readOnly: boolean }
 interface AnyCaller { brainSessionId?: string; workstreamId?: string; role?: string; sessionId?: string | null }
 
 export function createForgeMcp(deps: ForgeMcpDeps) {
-  /** Sub-agents, Swarm members and Orchestrators have none: their pushes follow the Workstream's delivery settings. */
+  /** Sub-agents and Swarm members have none: their pushes follow the Workstream's delivery settings. */
   function conversationOf(caller: unknown) {
-    const { brainSessionId, workstreamId, role, sessionId } = caller as AnyCaller;
-    const id = brainSessionId ?? (!workstreamId && (role === 'coordinator' || role === 'lobby') ? sessionId : null);
-    const found = id ? deps.conversation(id) : null;
-    return id && found ? { id, ...found } : null;
+    const { brainSessionId, workstreamId = null, role, sessionId } = caller as AnyCaller;
+    const speaks = workstreamId ? Boolean(deps.delivery) && role === 'orchestrator' : role === 'coordinator' || role === 'lobby';
+    const id = brainSessionId ?? (speaks ? sessionId : null);
+    const found = id ? deps.conversation(id, workstreamId) : null;
+    return id && found ? { id, workstreamId, ...found } : null;
+  }
+
+  /** Where the pull request comes from: the conversation's checkout, or the integration of its Workstream. */
+  async function sourceOf({ cwd, workstreamId }: Conversation, asked: { base?: string; branch?: string }) {
+    if (!workstreamId) return asked.branch ? { problem: '`branch` 只用于 Workstream 的整合分支。' } : { cwd, base: asked.base, branch: undefined, note: null, push: undefined };
+    const found = await deps.delivery!(workstreamId);
+    if ('problem' in found) return found;
+    if (asked.base && asked.base !== found.base) return { problem: `PR 的目标必须是交付目标 ${found.base}。` };
+    return { ...found, branch: found.fixed ? found.branch : asked.branch ?? found.branch };
   }
 
   function refusal(id: string, readOnly: boolean): string | null {
@@ -95,13 +143,17 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
   });
   const shown = ({ repo, number, title, url, draft }: ForgeCreatedPullRequest) => ({ pullRequest: `${repo}#${number}`, title, url, draft });
 
-  async function check(cwd: string, raw: unknown) {
+  async function check(own: Conversation, raw: unknown) {
     const { base, repo, remote } = args[PULL_REQUEST_CHECK].parse(raw ?? {});
-    const plan = await deps.service.createPlan({ cwd, remote, base: { repo, branch: base } });
+    const source = await sourceOf(own, { base });
+    if ('problem' in source) return { status: 'ok', problem: source.problem };
+    const { cwd } = source;
+    const plan = await deps.service.createPlan({ cwd, remote, branch: source.branch, base: { repo, branch: source.base } });
     const problem = planProblem(plan);
     const changes = plan.forkPoint ? await readChanges(cwd, plan.forkPoint, plan.head.oid) : null;
     return {
       status: 'ok', ...about(plan), commit: plan.head.oid, forkPoint: plan.forkPoint, commits: plan.commits,
+      ...(source.note ? { warning: source.note } : {}),
       ...(plan.commitsStale ? { note: 'The target branch here is older than on GitHub, so the commits may include some already merged.' } : {}),
       needsPush: plan.push !== 'none', remotes: plan.remotes, targetRepos: plan.baseRepos,
       existing: plan.existing && shown(plan.existing), ...(problem ? { problem } : {}), templates: plan.templates, changes,
@@ -109,13 +161,16 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     };
   }
 
-  async function create({ id, cwd }: { id: string; cwd: string }, raw: unknown) {
-    const { base, repo, remote, commit, title, body, draft } = args[PULL_REQUEST_CREATE].parse(raw ?? {});
+  async function create(own: Conversation, raw: unknown) {
+    const { base, repo, remote, branch, commit, title, body, draft } = args[PULL_REQUEST_CREATE].parse(raw ?? {});
     const text = `${title}\n${body}`;
     if (CREDENTIAL.test(text) || deps.secrets().some(secret => secret && text.includes(secret))) {
       return { status: 'refused', error: '标题或说明里有疑似密钥的内容，没有创建。请去掉后重试。' };
     }
-    const plan = await deps.service.createPlan({ cwd, remote, base: { repo, branch: base } });
+    const source = await sourceOf(own, { base, branch });
+    if ('problem' in source) return { status: 'refused', error: source.problem };
+    const { cwd, push } = source;
+    const plan = await deps.service.createPlan({ cwd, remote, branch: source.branch, base: { repo, branch: source.base } });
     if (plan.head.oid !== commit.toLowerCase()) {
       return { status: 'refused', error: '分支现在的提交和检查时不同，没有创建。请重新调用 PullRequestCheck，并按新的改动核对标题和说明。' };
     }
@@ -123,13 +178,13 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     if (problem) return { status: 'refused', error: problem };
     const outcome = await deps.service.createPullRequest({
       cwd, identity: plan.identity, stamp: plan.stamp, remote: plan.remote, head: { repo: plan.head.repo, branch: plan.head.branch }, base: plan.base,
-      title, body, draft,
+      title, body, draft, ...(push ? { push } : {}),
     });
     switch (outcome.kind) {
       case 'created': case 'existing':
-        deps.created(id, {
+        deps.created(own.workstreamId ? `workstream:${own.workstreamId}` : `session:${own.id}`, {
           repo: { host: GITHUB_HOST, path: outcome.pullRequest.repo }, number: outcome.pullRequest.number, headRepo: plan.head.repo, headBranch: plan.head.branch,
-        });
+        }, outcome.pullRequest);
         return {
           status: outcome.kind, ...shown(outcome.pullRequest), ...about(plan), ...(outcome.warning ? { warning: outcome.warning } : {}),
           ...(outcome.kind === 'existing' ? { note: 'The branch already had this open pull request. It has the current commits; its title and description were left as they are.' } : {}),
@@ -144,7 +199,7 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     const own = conversationOf(caller);
     if (!own) return { status: 'unavailable', error: 'Only a conversation of the person\'s own can submit a pull request.' };
     try {
-      if (tool === PULL_REQUEST_CHECK) return await check(own.cwd, raw);
+      if (tool === PULL_REQUEST_CHECK) return await check(own, raw);
       const refused = refusal(own.id, own.readOnly);
       return refused ? { status: 'refused', error: refused } : await create(own, raw);
     } catch (error) {
@@ -163,9 +218,10 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
       async dispatch(caller, tool, input, signal, ctx) {
         if (tool in definitions) return dispatchTool(caller, tool, input);
         const result = await base.dispatch(caller, tool, input, signal, ctx);
-        if (tool !== '_context' || !conversationOf(caller)) return result;
+        const own = tool === '_context' ? conversationOf(caller) : null;
+        if (!own) return result;
         const catalog = result as { tools: string[]; toolDefs: unknown[] };
-        return { ...catalog, tools: [...catalog.tools, ...PULL_REQUEST_TOOL_NAMES], toolDefs: [...catalog.toolDefs, ...Object.values(definitions)] };
+        return { ...catalog, tools: [...catalog.tools, ...PULL_REQUEST_TOOL_NAMES], toolDefs: [...catalog.toolDefs, ...Object.values(own.workstreamId ? delivery : definitions)] };
       },
     };
   }

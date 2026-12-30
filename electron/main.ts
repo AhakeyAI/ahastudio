@@ -990,7 +990,10 @@ async function startApp() {
   const deliveries = new WorkstreamDeliveries(db);
   await deliveries.load();
   await objectives.load();
+  // GitHub is set up later, with the conversations its tools belong to.
+  let mergedPullRequest: NonNullable<ConstructorParameters<typeof WorkstreamService>[0]['mergedPullRequest']> = async () => null;
   const workstreamService = new WorkstreamService({
+    mergedPullRequest: (workstreamId, repoRootPath) => mergedPullRequest(workstreamId, repoRootPath),
     agentModels,
     objectives,
     deliveries,
@@ -1206,29 +1209,45 @@ async function startApp() {
     conversations: () => agentSessions.list().filter((info) => info.status !== 'closed').map(({ id, cwd, sessionRole }) =>
       ({ id, cwd, plain: sessionRole !== 'orchestrator' && sessionRole !== 'member' })),
     awake: () => BrowserWindow.getFocusedWindow() !== null && net.isOnline(),
-    changed: (links) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('forge:links-changed', links); },
+    changed: (links) => {
+      const win = ipcCtx.liveWindow();
+      if (win && !win.webContents.isDestroyed()) win.webContents.send('forge:links-changed', links);
+      for (const [owner, { pullRequest }] of Object.entries(links)) {
+        if (!pullRequest || !owner.startsWith('workstream:')) continue;
+        const id = owner.slice('workstream:'.length);
+        workstreamService.notePullRequest(id, pullRequest);
+        if (pullRequest.state === 'merged') void workstreamService.git.settleMergedPullRequest(id).catch((error) => console.warn('[forge] a merged pull request was not recorded:', error));
+      }
+    },
   });
+  mergedPullRequest = async (workstreamId, repoRootPath) => {
+    const ref = forgeWatch.reference(`workstream:${workstreamId}`);
+    return ref ? forge.mergedPullRequest(ref, repoRootPath) : null;
+  };
   const forgetForgeLink = (owner: Parameters<typeof forgeWatch.forget>[0]) =>
     void forgeWatch.forget(owner).catch((error) => console.warn('[forge] a deleted conversation or Workstream kept its pull request link:', error));
   const offForgeWorkstreams = workstreamStore.onChanged((id, reason) => { if (reason === 'workstream:deleted') forgetForgeLink(`workstream:${id}`); });
-  // The person's plain conversations submit pull requests when asked to; the host checks who asked.
+  // Plain conversations and Orchestrators submit pull requests when the person asks; the host checks who asked.
   const pullRequests = createForgeMcp({
     service: forge, secrets: () => forge.secrets(),
-    conversation: (sessionId) => {
+    conversation: (sessionId, workstreamId) => {
       const info = openConversation(sessionId);
-      if (!info || info.sessionRole === 'orchestrator' || info.sessionRole === 'member') return null;
+      if (!info || info.sessionRole === 'member') return null;
+      if (workstreamId ? info.sessionRole !== 'orchestrator' || info.workstreamId !== workstreamId : info.sessionRole === 'orchestrator') return null;
       return { cwd: info.cwd, readOnly: info.permission.readOnly };
     },
+    delivery: (workstreamId) => workstreamService.git.pullRequestSource(workstreamId),
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     // GitHub's lookup by branch may miss a pull request created a moment ago.
-    created: (sessionId, pullRequest) => {
-      void forgeWatch.link(`session:${sessionId}`, pullRequest).catch((error) => console.warn('[forge] a created pull request was not linked:', error));
+    created: (owner, ref, { url, title }) => {
+      if (owner.startsWith('workstream:')) workstreamService.notePullRequest(owner.slice('workstream:'.length), { url, title, state: 'open' }, true);
+      void forgeWatch.link(owner, ref).catch((error) => console.warn('[forge] a created pull request was not linked:', error));
       forgeChanged();
       setTimeout(forgeChanged, 4_000).unref();
     },
   });
   controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(swarmControlMount(swarmService)))));
-  controlPlane.mount(brain.extend(widgets.extend(workstreamControlMount(workstreamService))));
+  controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(workstreamControlMount(workstreamService)))));
   // Plain conversations get project memory on its own plane, without any coordination tools.
   const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), (mount) => pullRequests.extend(widgets.extend(mount)));
   controlPlane.mount(brainPlane.mount);
@@ -1257,7 +1276,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.

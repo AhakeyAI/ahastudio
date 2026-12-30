@@ -292,7 +292,7 @@ function tools(t, options) {
   const state = { readOnly: false, turn: { origin: 'person', prompt: '改好了，提交 PR 吧' }, created: 0 };
   const mount = createForgeMcp({
     service: s.service, secrets: () => [TOKEN], created: (...linked) => { state.created += 1; state.linked = linked; },
-    conversation: id => id === 'mine' ? { cwd: s.cwd, readOnly: state.readOnly } : null, turn: () => state.turn,
+    conversation: (id, workstreamId) => id === 'mine' && !workstreamId ? { cwd: s.cwd, readOnly: state.readOnly } : null, turn: () => state.turn,
   }).extend({
     prefix: 'x', toolPattern: /^_context$/, authenticate: () => null, isReadCall: () => false, failure: () => ({}),
     dispatch: async () => ({ tools: ['Base'], toolDefs: [] }),
@@ -354,7 +354,7 @@ test('tools: nothing leaves the computer unless the person asked for it in this 
   assert.deepEqual([hub.pushes.length, hub.posts.length, state.created], [0, 0, 0]);
 });
 
-test('tools: sub-agents, Swarm members and Orchestrators neither see nor use them', async t => {
+test('tools: sub-agents, Swarm members and, without an integration to deliver, Orchestrators neither see nor use them', async t => {
   const { hub, call } = tools(t);
   const commit = 'f'.repeat(40);
   for (const caller of [

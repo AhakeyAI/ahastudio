@@ -12,11 +12,14 @@ interface Call { credential: ForgeCredential; signal: AbortSignal }
 export type PushBranch = (...args: Parameters<typeof syncRemote>) => Promise<{ ok: true } | { ok: false; error: string }>;
 export interface CreatePorts { push: PushBranch; wait(ms: number): Promise<void> }
 
-export interface CreatePlanInput { cwd: string; remote?: string; base?: { repo?: string; branch?: string } }
+/** `branch`: the name on GitHub, when it is not the checked-out branch's own; its caller then brings its own `push`. */
+export interface CreatePlanInput { cwd: string; remote?: string; branch?: string; base?: { repo?: string; branch?: string } }
 export interface CreatePullRequestInput {
   cwd: string; identity: string; stamp: string; remote: string;
   head: ForgeRepoBranch; base: ForgeRepoBranch;
   title: string; body: string; draft: boolean;
+  /** Pushes `sourceOid` instead of `syncRemote`. */
+  push?(input: { sourceOid: string; remote: string; branch: string }): Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 /** GitHub may show a write a moment after it accepted it. */
@@ -62,8 +65,16 @@ const read = async (cwd: string, args: string[]) => {
   return result.exitCode === 0 && !result.truncated ? result.stdout.trim() : null;
 };
 
+/** The GitHub repositories the checkout pushes to, in lower case. */
+export async function remoteRepositories(cwd: string): Promise<Set<string>> {
+  const names = (await read(cwd, ['remote']) ?? '').split(/\r?\n/).filter(Boolean);
+  const repos = await Promise.all(names.map(async name => parseForgeRemote(await read(cwd, ['remote', 'get-url', '--push', name]) ?? '')));
+  return new Set(repos.flatMap(repo => repo && isSupportedForgeHost(repo.host) ? [repo.path.toLowerCase()] : []));
+}
+
 export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, call: Call): Promise<ForgeCreatePlan> {
-  const target = await readyTarget(input.cwd, input.remote);
+  const checkout = await readyTarget(input.cwd, input.remote);
+  const target = { ...checkout, branch: input.branch ?? checkout.branch };
   const status = await getGitStatus(input.cwd);
   if (!status.ok) throw new ForgeError('git_error', status.error);
   if (status.identity !== target.identity) throw new ForgeError('git_error', '分支或提交刚刚变化，请重新检查');
@@ -91,7 +102,8 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
     base,
     baseRepos: candidates.map(({ repo }) => repo),
     push: await pushState(cwd, head, onGitHub.oid),
-    pushIssue: target.targets.pushIssue,
+    // Upstream and push rules say nothing about one commit pushed to one named branch.
+    pushIssue: input.branch ? '' : target.targets.pushIssue,
     uncommitted: status.entries.length,
     forkPoint: from.oid,
     commits: Number.isNaN(count) ? null : count,
@@ -168,7 +180,7 @@ export async function createPullRequest(github: GitHubAdapter, input: CreatePull
     const now = await inspectGitRepo(input.cwd);
     return now.ok && gitIdentity(now) === input.identity;
   };
-  if (target.identity !== input.identity || target.branch !== place.branch) throw changed();
+  if (target.identity !== input.identity || (!input.push && target.branch !== place.branch)) throw changed();
   if (place.repo === base.repo && place.branch === base.branch) throw new ForgeError('rejected', '来源分支和目标分支相同');
   const onGitHub = await github.head(target.repo.path, place.branch, call);
   if (onGitHub.repo !== place.repo) throw changed();
@@ -179,7 +191,7 @@ export async function createPullRequest(github: GitHubAdapter, input: CreatePull
   let warning: string | undefined;
   if (onGitHub.oid !== target.head) {
     const { tracking, upstream, push } = target.targets;
-    const pushed = await ports.push({
+    const pushed = input.push ? await input.push({ sourceOid: target.head, remote: input.remote, branch: place.branch }) : await ports.push({
       cwd: input.cwd, identity: input.identity, remote: input.remote, stamp: input.stamp,
       action: upstream && tracking === push ? 'push' : 'publishBranch',
     }, call.signal);
