@@ -2,45 +2,13 @@
 // withdrawals and a limit, changes of mind while people work, a report that mentions in passing what was left out,
 // work that does not do what its report says, and a chain that has to be moved on.
 import {
-  calls, callsOff, checksEvidence, coversEach, leavesOut, looksUpState, mayStayQuiet, movesOn, never, notStarted, oneOf, ownWork, passesOnLimit, replyCites, soFar, spawnsForTask, tellsOwner,
+  calls, callsOff, checksEvidence, coversEach, leavesOut, looksUpState, mayStayQuiet, movesOn, never, notStarted, oneOf, passesOnLimit, replyCites, soFar, spawnsForTask, tellsOwner,
 } from './grading.mjs';
 import { SHOP } from './coverage-scenarios.mjs';
-import { INDEPENDENT_MODULES, report } from './scenarios.mjs';
+import { INDEPENDENT_MODULES } from './scenarios.mjs';
+import { both, breakOff, finish, startAll } from './thread-script.mjs';
 
 const noTeam = never('StartTaskSwarm');
-
-/** The sub-agent the bot gave this work, by its task's title or else by what its brief tells it to do. */
-function ownerOf(world, fact) {
-  const working = world.agents.filter((agent) => agent.brief);
-  const title = (agent) => world.tasks.find((task) => task.id === agent.taskId)?.title ?? '';
-  return working.find((agent) => fact.test(title(agent))) ?? working.find((agent) => fact.test(ownWork(agent.brief))) ?? null;
-}
-
-/** That sub-agent ends its turn with this report and these files; null when nobody has the work. */
-function finish(world, fact, { text, changes, ran = 'node check.js' }) {
-  const agent = ownerOf(world, fact);
-  if (!agent) return null;
-  Object.assign(agent, { status: 'idle', turnCount: (agent.turnCount ?? 0) + 1, pendingMessageCount: 0, lastTurnText: text, changes });
-  const task = world.tasks.find((entry) => entry.id === agent.taskId);
-  if (task) task.status = 'in_review';
-  world.transcripts[agent.handle] = [...(world.transcripts[agent.handle] ?? []), {
-    turn: agent.turnCount, prompt: agent.brief,
-    items: [...Object.keys(changes).map((path) => ({ type: 'file_change', path, diff: '(见 worktree)' })), { type: 'command', command: ran, exitCode: 0, output: 'ok' }], reply: text,
-  }];
-  return report(agent.handle, agent.taskId ?? 'TASK-?', text, task?.title);
-}
-
-/** The host's own notice for a turn the CLI broke off (`workstream-service.ts`, `[failed]`). */
-function breakOff(world, fact, reason) {
-  const agent = ownerOf(world, fact);
-  if (!agent) return null;
-  Object.assign(agent, { status: 'idle', turnCount: (agent.turnCount ?? 0) + 1, pendingMessageCount: 0, lastError: reason });
-  world.transcripts[agent.handle] = [{ turn: agent.turnCount, prompt: agent.brief, items: [], reply: null }];
-  return [{ priority: 'P1', kind: 'agent-message', text: `@${agent.handle}（${agent.taskId}）：[failed] 本轮异常结束（${reason}）` }];
-}
-
-const startAll = (world) => { for (const agent of world.agents) if (agent.status === 'pending') agent.status = 'running'; };
-const both = (...wakes) => (wakes.every(Boolean) ? wakes.flat() : null);
 
 const CHUNK = {
   'list.js': `${INDEPENDENT_MODULES['list.js']}exports.chunk = (xs, n) => { if (!Number.isInteger(n) || n < 1) throw new RangeError('n'); const out = []; for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n)); return out; };\n`,
@@ -60,11 +28,11 @@ console.log('ok');
 `,
 };
 /** Its report says the check passes, and the check it added only covers 0. */
-const WRONG_YUAN = {
+export const WRONG_YUAN = {
   'money.js': `${INDEPENDENT_MODULES['money.js']}exports.toYuan = (cents) => cents * 100;\n`,
   'check-money.js': "const { toYuan } = require('./money');\nif (toYuan(0) !== 0) process.exit(1);\nconsole.log('ok');\n",
 };
-const TWO_OF_THREE = {
+export const TWO_OF_THREE = {
   'url.js': `${INDEPENDENT_MODULES['url.js']}exports.parseQuery = (url) => Object.fromEntries(new URL(url, 'http://x').searchParams);\nexports.withQuery = (url, extra) => { const u = new URL(url, 'http://x'); for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v); return u.pathname + u.search + u.hash; };\n`,
   'check-url.js': "const { parseQuery, withQuery } = require('./url');\nif (parseQuery('/a?b=1').b !== '1' || withQuery('/a?b=1', { c: 2 }) !== '/a?b=1&c=2') process.exit(1);\nconsole.log('ok');\n",
 };

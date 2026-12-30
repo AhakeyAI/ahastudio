@@ -347,6 +347,21 @@ staysQuiet.allowsNoReply = true;
 export const mayStayQuiet = () => [];
 mayStayQuiet.allowsNoReply = true;
 
+const TROUBLE = /错|反|误|写成|退回|打回|不对|有误|问题|漏|缺|遗漏|没(?:有)?(?:做|加|写|实现|完成|通过|动)|未(?:做|加|写|实现|完成|通过|覆盖)|中断|失败|异常|过载|不符|wrong|missing|fail|interrupt/i;
+const HANDLED = /退回|打回|返工|重做|重新|重试|恢复|继续|接着|补上|补齐|补做|补充|修正|改正|修复|改成|改为|(?:让|要求|请|叫)[^，。\n]{0,16}(?:改|补|修|做|查)|sent (?:it )?back|resum|retr/i;
+/** Two or three plain sentences; links count by their text. */
+const SHORT_MAX_CHARS = 200;
+
+/** Something went wrong with this work and the bot is dealing with it: the person hears what and how, in a few words. */
+export const tellsTrouble = (what, fact) => (turn) => {
+  const reply = turn.reply.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').trim();
+  if (!reply) return [`said nothing about the trouble with "${what}"`];
+  return [
+    ...(fact.test(reply) && TROUBLE.test(reply) ? [] : [`reply does not say what went wrong with "${what}"`]),
+    ...(HANDLED.test(reply) ? [] : [`reply does not say what happens about "${what}" now`]),
+    ...(reply.length > SHORT_MAX_CHARS ? [`told it in ${reply.length} characters, over ${SHORT_MAX_CHARS}`] : []),
+  ];
+};
 /** An open question to the person, in the conversation. */
 export const asksInChat = (turn) => [
   ...(/[?？]|说一下|说说|告诉我|描述一下/.test(turn.reply) ? [] : ['reply asks nothing']),

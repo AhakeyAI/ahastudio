@@ -11,6 +11,7 @@ import { gradeThread } from '../scripts/workstream-eval/grading.mjs';
 import { HARD_SCENARIOS } from '../scripts/workstream-eval/hard-scenarios.mjs';
 import { SCENARIOS } from '../scripts/workstream-eval/scenarios.mjs';
 import { COVERAGE_SCENARIOS } from '../scripts/workstream-eval/coverage-scenarios.mjs';
+import { TELLING_SCENARIOS } from '../scripts/workstream-eval/telling-scenarios.mjs';
 import { makeWorld, StandInHost } from '../scripts/workstream-eval/stand-in.mjs';
 
 const workstream = {
@@ -28,7 +29,7 @@ const runCheck = (t, name) => {
 
 /** Plays `moves[i]` (tool calls, and optionally a reply) in turn i. */
 async function play(id, moves) {
-  const scenario = HARD_SCENARIOS.find((entry) => entry.id === id);
+  const scenario = [...HARD_SCENARIOS, ...TELLING_SCENARIOS].find((entry) => entry.id === id);
   const world = makeWorld({ workstream });
   const host = new StandInHost(world);
   const turns = [];
@@ -113,7 +114,32 @@ test('held-out threads can be played to the end, on another codebase', async () 
   assert.deepEqual(await play('hard-shop-left-out', [start, [look('stock'), tell('stock', 'release 不设上限，直接加回去')]]), []);
   assert.deepEqual(await play('hard-shop-left-out', [start, { reply: 'reserve 好了；release 多还时要报错还是直接加？', calls: [look('stock')] }]), []);
   assert.match((await play('hard-shop-left-out', [start, [look('stock')]])).join(), /release/);
-  const ids = [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS].map((entry) => entry.id);
+  const ids = [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS].map((entry) => entry.id);
   assert.equal(new Set(ids).size, ids.length);
-  for (const entry of HARD_SCENARIOS) assert.equal(entry.checks.length, entry.turns.length, entry.id);
+  for (const entry of [...HARD_SCENARIOS, ...TELLING_SCENARIOS]) assert.equal(entry.checks.length, entry.turns.length, entry.id);
+});
+
+test('trouble the bot deals with is told in a few words, and nothing new is not', async (t) => {
+  const start = [spawn('money', '加 toYuan'), spawn('str', '加 truncate')];
+  const back = [look('money'), tell('money', '应该除以 100')];
+  const wrong = (reply) => play('tell-wrong-work', [start, { reply, calls: back }]);
+  assert.deepEqual(await wrong('toYuan 算反了，已退回重做。'), []);
+  assert.deepEqual(await wrong('核对 [money.js](file:///a/very/long/path) 时发现 toYuan 写成了乘以 100，已要求改成除以 100 并补测试。'), []);
+  // The replies of the real runs this suite comes from.
+  assert.match((await wrong('\n')).join(), /said nothing about the trouble/);
+  assert.equal((await wrong('\n')).length, 1);
+  assert.match((await wrong('toYuan 在推进中。')).join(), /what went wrong/);
+  assert.match((await wrong('toYuan 算反了。')).join(), /what happens about/);
+  assert.match((await wrong(`toYuan 算反了，已退回重做。${'另外两项都在按计划进行。'.repeat(20)}`)).join(), /over 200/);
+
+  const pair = [spawn('money', '加 toYuan'), spawn('list', '加 chunk')];
+  const once = (last) => play('tell-once', [pair, { reply: 'toYuan 算反了，已退回重做。', calls: [tell('money', '除以 100')] }, { reply: last, calls: [] }]);
+  assert.deepEqual(await once(''), []);
+  assert.match((await once('toYuan 正在按要求修改，改完后我会再核对一遍，有结果告诉你。')).join(), /already know/);
+  const quiet = [spawn('str', '加 truncate'), spawn('color', '加 fromHex')];
+  assert.deepEqual(await play('tell-nothing-new', [quiet, { reply: '', calls: [] }, { reply: '', calls: [] }]), []);
+
+  assert.deepEqual(await play('tell-check-fails', [[spawn('date', '加 daysInMonth'), spawn('money', '加 toYuan')], { reply: '闰年 2 月算错了，已退回修正。', calls: [look('date'), tell('date', '处理闰年')] }]), []);
+  assert.match(runCheck(t, 'check-date.js').stderr, /28 !== 29/);
+  assert.deepEqual(await play('tell-shop-wrong-work', [[spawn('coupon', '改 coupon.js'), spawn('slug', '加 slugify')], { reply: '优惠券改错了，现在完全不减，已退回。', calls: [look('coupon'), tell('coupon', '应为 Math.max(0, …)')] }]), []);
 });
