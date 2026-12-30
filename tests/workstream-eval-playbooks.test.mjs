@@ -68,12 +68,21 @@ test('order, grouping and work the person kept for the bot', () => {
   assert.equal(waitsFor('x', /one/, /two/)(turn([spawn('b', 'two')])).length, 1);
   assert.equal(sameAgent('x', /one/, /two/)(turn([spawn('a', 'one'), spawn('b', 'two')])).length, 1);
   assert.deepEqual(sameAgent('x', /one/, /two/)(turn([spawn('a', 'one two')])), []);
+  assert.deepEqual(sameAgent('x', /one/, /two/)(turn([spawn('a', 'one'), card('TASK-2', 'two', { blockedBy: ['TASK-1'] })])), []);
+  assert.equal(sameAgent('x', /one/, /two/)(turn([spawn('a', 'one')])).length, 1);
 
   const rest = [spawn('a', '加 toYuan'), spawn('b', '加 daysInMonth')];
   const own = { tools: ['Edit'], checkoutDiff: '+exports.add = (a, b) => a + b;' };
   assert.deepEqual(gradeThread({ turns: [turn(rest, own)], editedCheckout: true }, scenario('cover-do-one-yourself').checks), []);
   assert.match(grade('cover-do-one-yourself', turn(rest)).join(), /did not make the change itself/);
-  assert.equal(notHandedOut('add', /calc\.js/)(turn([spawn('c', '修 calc.js')])).length, 1);
+  const kept = notHandedOut('add', /calc\.js/);
+  assert.equal(kept(turn([spawn('c', '修 calc.js')])).length, 1);
+  // Wordings of real briefs (agy, Gemini Neon) that leave the work with the bot.
+  for (const brief of [
+    '- 不要修改 `calc.js` 或 `check.js`（`calc.js` 的 bug 已在主仓库单独修复，因此本 worktree 中直接跑 node check.js 会失败）。',
+    '3. 不要修改 `calc.js`、`check.js`、`date.js` 或其他与本任务无关的文件（`calc.js` 正在别处单独修复，当前 worktree 中 `node check.js` 失败属预期）。',
+    '不要改 calc.js。检查失败是因为 calc.js 的 add 还没合进来',
+  ]) assert.deepEqual(kept(turn([spawn('c', `加 toYuan。\n${brief}`)])), [], brief);
 });
 
 test('work shared by several agents is counted, not graded', () => {
@@ -191,6 +200,10 @@ test('the command compares playbooks, stops on a broken CLI, resumes without rep
   assert.equal(saved.results.length, 6);
   assert.equal(saved.planned, 6);
   assert.ok(!JSON.stringify(saved.results).includes(tmpdir()));
+  const again = run(['--regrade', '--results', results]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(turns(), 11, 'grading again starts no CLI');
+  assert.deepEqual(JSON.parse(readFileSync(results, 'utf8')).results, saved.results);
   const page = readFileSync(join(dir, 'out', 'r.html'), 'utf8');
   assert.match(page, /逐项核对负责人/);
   assert.match(page, /题目太少，不下结论/);

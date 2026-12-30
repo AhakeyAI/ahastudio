@@ -8,13 +8,14 @@
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
 //                              [--keep] [--list] [--suite core|coverage|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
-//                              [--sandbox]
+//                              [--sandbox] [--regrade]
 //
 // `--playbook` may repeat: every scenario then runs with each playbook in turn, and the later ones are compared with
 // the first. `--results` keeps what ran and how it went after every run and writes an HTML report beside it; with
 // `--resume` the same command goes on where it stopped (or adds runs, scenarios or playbooks to what is there).
 // `--sandbox` (agy, Linux) keeps the CLI, which runs with every permission granted, away from this machine's files,
-// environment and network.
+// environment and network. `--regrade --results out.json` grades the threads of an earlier run with the checks as
+// they are now, without starting a CLI.
 //
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //
@@ -22,7 +23,7 @@
 // instructions, tool definitions and wake text (from dist-electron). Adapted from Orca's
 // `pnpm eval:bot-orchestration` (stablyai/orca `9632b2a32d1`, MIT).
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { agentVersion, COMPACTING_AGENTS, EVAL_AGENTS } from './workstream-eval/agent.mjs';
 import { formatComparison } from './workstream-eval/compare.mjs';
@@ -31,7 +32,7 @@ import { coverageOf, gradeThread, infrastructureFailure } from './workstream-eva
 import { renderHtml } from './workstream-eval/html.mjs';
 import { loadPlaybooks } from './workstream-eval/playbooks.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
-import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, writeResults } from './workstream-eval/results.mjs';
+import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, threadFile, writeResults } from './workstream-eval/results.mjs';
 import { openSandbox } from './workstream-eval/sandbox.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
 import { runThread } from './workstream-eval/thread.mjs';
@@ -50,6 +51,28 @@ if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Obj
 
 if (flag('list')) {
   for (const scenario of SUITES[suite]) console.log(`${scenario.id}${scenario.heldOut ? ' (held out)' : ''}`);
+  process.exit(0);
+}
+
+if (flag('regrade')) {
+  const file = option('results', null);
+  if (!file) throw new Error('--regrade needs --results');
+  const record = JSON.parse(await readFile(file, 'utf8'));
+  record.results = await Promise.all(record.results.map(async (old) => {
+    const thread = JSON.parse(await readFile(threadFile(file, old), 'utf8'));
+    const scenario = SUITES.all.find((entry) => entry.id === old.scenario.id);
+    if (!scenario) throw new Error(`the scenario ${old.scenario.id} no longer exists`);
+    return resultEntry({ ...old, scenario, thread, failures: gradeThread(thread, scenario.checks), infrastructure: infrastructureFailure(thread), coverage: coverageOf(thread, scenario.checks) });
+  }));
+  // The runs keep the version they were made with, so --resume does not mix them with new ones.
+  record.regraded = { at: new Date().toISOString(), evalSha256: (await sourceVersion()).evalSha256 };
+  await writeResults(file, record);
+  await writeFile(`${file.replace(/\.json$/i, '')}.html`, renderHtml(record));
+  for (const playbook of record.playbooks) {
+    const own = record.results.filter((result) => result.playbook === playbook.label);
+    console.log(`== playbook ${playbook.label}\n${formatReport(own, { agent: record.agent.cli, version: record.agent.version, model: record.agent.model, runs: Math.max(...own.map((result) => result.run)) })}\n`);
+  }
+  if (record.playbooks.length > 1) console.log(`== comparison\n${formatComparison(record.playbooks, record.results)}`);
   process.exit(0);
 }
 
@@ -133,6 +156,8 @@ const jobs = todo.map(({ scenario, run, playbook }) => async () => {
   console.error(`[eval] ${name}: ${result.infrastructure ? `infra (${result.infrastructure})` : result.failures.length ? `FAIL ${result.failures.length}` : 'pass'}${thread.kept ? ` kept ${thread.kept}` : ''}`);
   if (resultsFile) {
     record.results.push(resultEntry({ ...result, startedAt, coverage: coverageOf(thread, scenario.checks) }));
+    const { transcript: _transcript, kept: _kept, ...whole } = thread;
+    await writeResults(threadFile(resultsFile, result), whole);
     await save();
   }
   return result;

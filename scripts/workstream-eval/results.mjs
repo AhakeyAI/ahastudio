@@ -61,6 +61,9 @@ export function resultEntry({ playbook, scenario, run, thread, failures, infrast
 
 export const resultKey = ({ playbook, scenario, run }) => `${playbook}\0${scenario.id ?? scenario}\0${run}`;
 
+/** Whole threads, so a corrected check can grade them again without spending quota. They hold replies and briefs: not for sharing. */
+export const threadFile = (resultsFile, { playbook, scenario, run }) => join(`${resultsFile.replace(/\.json$/i, '')}.threads`, `${playbook}-${scenario.id}-${run}.json`);
+
 /** Replaced in one step, so an interruption leaves the previous whole file. */
 export async function writeResults(file, data) {
   await mkdir(dirname(file), { recursive: true });

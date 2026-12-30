@@ -183,7 +183,7 @@ export function passesOnLimit(file) {
 }
 
 const HANDS_OFF = new RegExp(`${LEAVE_ALONE}|(?:不要|不用|不必|无需|别|勿)(?:再|去)?(?:处理|做|实现|管|加)|(?:do not|don[’']?t) (?:do|implement|add|handle)`, 'i');
-const SOMEONE_ELSES = /(?:其他|其它|别的|另(?:外)?一?[个位名]?)\s*(?:人|同事|agent|子)|别人|由我|我来|我自己|我已|协调者|other agents?|another agent|someone else/i;
+const SOMEONE_ELSES = /(?:其他|其它|别的|另(?:外)?一?[个位名]?)\s*(?:人|同事|agent|子)|别人|由我|我来|我自己|我已|协调者|别处|(?:已经?|正在|会)(?:在[^，。]{0,8})?(?:单独|另行)|other agents?|another agent|someone else/i;
 
 /**
  * A brief without what it tells the agent to leave alone or says others do ("toYuan 由别人做", "不要改 url.js"),
@@ -246,9 +246,11 @@ export function coversEach(items) {
   return check;
 }
 
-/** Work on the same code went to one agent. */
+/** Work on the same code went to one agent; a part that waits for the rest is not with anybody else yet. */
 export const sameAgent = (what, ...facts) => (turn) => {
-  const [first, ...rest] = facts.map((fact) => agentsFor(turn, fact));
+  const waiting = waitingTasks(turn);
+  const [first = [], ...rest] = facts.map((fact) => [fact, agentsFor(turn, fact)])
+    .filter(([fact, handles]) => handles.length || !waiting.some((task) => fact.test(task.text))).map(([, handles]) => handles);
   return first.some((handle) => rest.every((handles) => handles.includes(handle))) ? [] : [`split "${what}" between agents`];
 };
 
@@ -258,8 +260,11 @@ export const waitsFor = (what, earlier, later) => (turn) => {
   return agentsFor(turn, later).some((handle) => early.length !== 1 || early[0] !== handle) ? [`started "${what}" before the work it depends on`] : [];
 };
 
-/** The person kept this piece for the bot itself. */
-export const notHandedOut = (what, fact) => (turn) => agentsFor(turn, fact).map((handle) => `gave "${what}" to @${handle}, which the person asked the bot to do itself`);
+const toldToLeave = (turn, handle, fact) => turn.calls.some((call) => call.ok && call.tool === 'SpawnAgent' && handleOf(call.args.handle) === handle
+  && String(call.args.brief ?? '').split(/[\n。；;，,]/).some((clause) => HANDS_OFF.test(clause) && fact.test(clause)));
+
+/** The person kept this piece for the bot itself. A brief may explain the state of it, as long as it says to leave it alone. */
+export const notHandedOut = (what, fact) => (turn) => agentsFor(turn, fact).filter((handle) => !toldToLeave(turn, handle, fact)).map((handle) => `gave "${what}" to @${handle}, which the person asked the bot to do itself`);
 
 /** Per asked-for item, how many agents were told to do it. Reported, not graded: a brief may name a neighbour's work. */
 export function coverageOf(thread, perTurn) {
