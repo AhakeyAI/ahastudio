@@ -1,7 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { toFailure, type ForgeService } from '../forge/forge-service.js';
-import type { ForgeFailure, ForgeLinkOwner } from '../forge/forge-types.js';
+import type { ForgeFailure, ForgeLinkOwner, ForgePlace } from '../forge/forge-types.js';
 import type { ForgeWatch } from '../forge/forge-watch.js';
 import { fromTopFrame, senderIdOf } from './validators.js';
 
@@ -10,6 +10,7 @@ export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: Forge
 export interface ForgeIpcDeps {
   service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus' | 'pullRequests' | 'pullRequest' | 'pullRequestFiles'>;
   watch: Pick<ForgeWatch, 'view' | 'snapshot' | 'seen' | 'linkByNumber' | 'unlink'>;
+  places(repos: string[]): Promise<ForgePlace[]>;
   isMainWindow(webContentsId: number): boolean;
   /** The main window or the standalone settings window. */
   isAppWindow(webContentsId: number): boolean;
@@ -30,7 +31,7 @@ const LIST = z.object({
 }).strict().refine(query => !query.cursor || query.sections.length === 1);
 
 /** Person-only. A token goes in through `save-token` and never comes back out. */
-export function registerForgeIpc({ service, watch, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
+export function registerForgeIpc({ service, watch, places, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
   const channels: string[] = [];
   const handle = <T extends z.ZodTypeAny>(
     channel: string, allowed: (id: number) => boolean, schema: T, run: (input: z.infer<T>) => Promise<unknown>,
@@ -79,5 +80,6 @@ export function registerForgeIpc({ service, watch, isMainWindow, isAppWindow, cr
   });
   handle('forge:link', isMainWindow, z.object({ owner: OWNER, repo: REPO, number: NUMBER }).strict(), ({ owner, repo, number }) => watch.linkByNumber(owner, repo, number));
   handle('forge:unlink', isMainWindow, z.object({ owner: OWNER }).strict(), ({ owner }) => watch.unlink(owner));
+  handle('forge:places', isMainWindow, z.object({ repos: z.array(REPO).min(1).max(2) }).strict(), ({ repos }) => places(repos));
   return () => { for (const channel of channels) ipcMain.removeHandler(channel); };
 }

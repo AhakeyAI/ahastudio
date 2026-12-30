@@ -41,7 +41,11 @@ const fakeGitHub = (launch, pulls) => launch.electronApp.evaluate(({ net, Browse
     request.setHeader = () => {};
     request.abort = () => {};
     request.end = (body) => setImmediate(() => {
-      const response = Readable.from([Buffer.from(JSON.stringify({ data: { repository: reply(JSON.parse(body)) } }))]);
+      const asked = JSON.parse(body);
+      const page = (numbers) => ({ issueCount: numbers.length, pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: numbers.map((number) => ({ ...node(number), number, repository: { nameWithOwner: 'octo/demo' } })) });
+      const data = asked.variables.mine ? { mine: page([7, 8]), requested: page([]), team: page([]) } : { repository: reply(asked) };
+      const response = Readable.from([Buffer.from(JSON.stringify({ data }))]);
       request.emit('response', Object.assign(response, { statusCode: 200, headers: { 'content-type': 'application/json' } }));
     });
     return request;
@@ -120,6 +124,34 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   assert.equal(await own().getAttribute('data-tone'), 'warning');
   await shot(page, '02-worktree');
 
+  // The code review page names the conversation, leads there and back, and manages the link.
+  const center = page.getByRole('region', { name: '代码审查' });
+  const owners = center.locator('.crv-owners');
+  await page.keyboard.press('ControlOrMeta+Shift+r');
+  await center.getByText('Work in its own tree').first().click();
+  await owners.getByRole('button', { name: 'own worktree 按分支' }).waitFor();
+  await owners.getByRole('button', { name: '关联到…' }).click();
+  const other = page.getByRole('menuitem', { name: /main checkout/ });
+  await page.getByText('在这个仓库中工作').waitFor();
+  await other.getByText('repo · feat/demo · 已关联 #7，会改为这个 PR').waitFor();
+  await shot(page, '02b-review-link-menu');
+  await page.keyboard.press('Escape');
+  await owners.getByRole('button', { name: 'own worktree 按分支' }).click();
+  await page.locator('.workspace-main, main').getByText('own worktree').first().waitFor();
+  const pill = page.getByRole('group', { name: '返回代码审查' });
+  await pill.waitFor();
+  assert.equal(await center.count(), 0);
+  await shot(page, '02c-review-jumped');
+  await pill.getByRole('button', { name: /^返回代码审查/ }).click();
+  await owners.getByRole('button', { name: '取消关联「own worktree」' }).click();
+  await waitFor('the link is gone', async () => (await own().count()) === 0);
+  assert.equal(await pill.count(), 0);
+  await owners.getByRole('button', { name: '关联到…' }).click();
+  await page.getByRole('menuitem', { name: /own worktree/ }).click();
+  await owners.getByRole('button', { name: 'own worktree', exact: true }).waitFor();
+  await own().getByText('#8').waitFor();
+  await page.keyboard.press('ControlOrMeta+Shift+r');
+
   // Another branch in the main checkout changes nothing, and neither does a restart.
   await git(ctx, ['switch', '-c', 'other'], repo);
   await quitApp(launch);
@@ -148,6 +180,13 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   });
   const workstream = page.locator('.ws-row-wrap').first();
   await workstream.locator('.forge-chip', { hasText: '#8' }).waitFor();
+  await page.keyboard.press('ControlOrMeta+Shift+r');
+  const review = page.getByRole('region', { name: '代码审查' });
+  await review.getByText('Work in its own tree').first().click();
+  await shot(page, '03b-review-workstream');
+  await review.locator('.crv-owner[title*="Workstream"]').click();
+  await page.getByRole('group', { name: '返回代码审查' }).waitFor();
+  await page.locator('.ws-row.is-active, .ws-row[aria-current], .ws-row.is-selected').first().waitFor();
   const deliver = (value) => launch.electronApp.evaluate(({ ipcMain, BrowserWindow }, [reply, id]) => {
     ipcMain.removeHandler('workstream:delivery-review');
     ipcMain.handle('workstream:delivery-review', () => ({ ok: true, deliveries: [], review: null, ...reply }));

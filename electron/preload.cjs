@@ -311,6 +311,7 @@ const api = {
     links: (opts) => ipcRenderer.invoke('forge:links', opts),
     link: (opts) => ipcRenderer.invoke('forge:link', opts),
     unlink: (opts) => ipcRenderer.invoke('forge:unlink', opts),
+    places: (opts) => ipcRenderer.invoke('forge:places', opts),
     onLinksChanged: (cb) => {
       const listener = (_event, links) => cb(links);
       ipcRenderer.on('forge:links-changed', listener);

@@ -50,14 +50,21 @@ export function ActivityEntry({ open, badge, onToggle }: ActivityEntryProps) {
   );
 }
 
-/** Title-bar way back to the center (and the row the person left) after jumping to a conversation. */
-export function ActivityReturnPill({ count, onReturn, onDismiss }: { count: number; onReturn: () => void; onDismiss: () => void }) {
-  const label = `返回活动中心${count > 0 ? `，还有 ${count} 项待处理` : ''} (${formatShortcut(ACTIVITY_SHORTCUT)})`;
+/** Title-bar way back to the page (and what the person left there) after jumping to a conversation. */
+export function ReturnPill({ page, count = 0, shortcut, onReturn, onDismiss }: {
+  page: string;
+  /** What still waits for the person there. */
+  count?: number;
+  shortcut: readonly string[];
+  onReturn: () => void;
+  onDismiss: () => void;
+}) {
+  const label = `返回${page}${count > 0 ? `，还有 ${count} 项待处理` : ''} (${formatShortcut(shortcut)})`;
   return (
-    <div className="activity-return" role="group" aria-label="返回活动中心">
+    <div className="activity-return" role="group" aria-label={`返回${page}`}>
       <TipButton className="activity-return-main" label={label} onClick={onReturn}>
         <ArrowLeft size={13} aria-hidden />
-        <span>活动中心</span>
+        <span>{page}</span>
         {count > 0 && <span className="activity-return-count">{count > 99 ? '99+' : count}</span>}
       </TipButton>
       <TipButton className="activity-return-close" label="隐藏返回按钮" onClick={onDismiss}>

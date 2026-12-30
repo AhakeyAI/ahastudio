@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useForgeRead } from '../../hooks/useForgeRead';
 import { parsePullRequestRef, refKey, REVIEW_SECTIONS, timeAgo, type PullRequestRef } from '../../lib/code-review-model';
 import { failureText } from '../../lib/forge-model';
-import type { ForgeFailure, ForgePullRequestItem, ForgePullRequestList, ForgePullRequestLists, ForgeReviewSection } from '../../types';
+import type { ForgeFailure, ForgeLinkOwner, ForgePullRequestItem, ForgePullRequestList, ForgePullRequestLists, ForgeReviewSection } from '../../types';
 import { LoadingSpinner, Segmented, SpinnerFrame } from '../ui';
 import { Avatar, FailureNotice, OpenForgeSettings } from './forge-parts';
 import { PullRequestView } from './PullRequestView';
@@ -17,7 +17,12 @@ type ListState = 'open' | 'closed';
 // The page is unmounted while closed; it comes back where the person left it.
 const memory: { selected: PullRequestRef | null; state: ListState } = { selected: null, state: 'open' };
 
-export function CodeReviewCenter({ onClose, onOpenSettings }: { onClose: () => void; onOpenSettings: () => void }) {
+export function CodeReviewCenter({ onClose, onOpenSettings, onOpenOwner }: {
+  onClose: () => void;
+  onOpenSettings: () => void;
+  /** Shows the conversation or Workstream a pull request belongs to. */
+  onOpenOwner: (owner: ForgeLinkOwner) => void;
+}) {
   const [selected, setSelected] = useState(memory.selected);
   const [state, setState] = useState(memory.state);
   const [input, setInput] = useState('');
@@ -94,7 +99,7 @@ export function CodeReviewCenter({ onClose, onOpenSettings }: { onClose: () => v
           {lists.data?.incomplete && <p className="crv-note">GitHub 没有返回全部结果，可能有组织未授权当前账号。</p>}
         </div>
       </aside>
-      {selected ? <PullRequestView key={refKey(selected)} target={selected} /> : (
+      {selected ? <PullRequestView key={refKey(selected)} target={selected} onOpenOwner={onOpenOwner} /> : (
         <div className="crv-empty">
           <GitPullRequest size={26} aria-hidden="true" />
           <strong>选择一个 Pull Request</strong>

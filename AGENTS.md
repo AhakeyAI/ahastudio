@@ -305,7 +305,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `GitDeliveryEngine.pushForPullRequest` (WAL, never a default / protected / target branch or someone else's; the person's request stands in for the ceiling). Merged on GitHub, the
   integration gets `deliveredByPr`, never `finalizedOid`: nobody may push or finalize the target because of it, and the next `prepare` starts a new one. Squash and rebase merges are
   proven by `merged-pull-request` in `git-merge-proof.ts`: read live, same repository and target, branch tip equal to the merged head. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
-  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows), `src/lib/{forge,code-review}-model.ts`,
+  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows;
+  `PullRequestOwners` links, unlinks and opens the conversations of a pull request, `forge-places.ts` tells which work in its repository), `src/lib/{forge,code-review,link-owners}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
   `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links}.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in

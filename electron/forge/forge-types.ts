@@ -104,6 +104,15 @@ export interface ForgeLinkedPullRequest {
 
 export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
 
+/** A conversation or Workstream working in a checkout of a repository. */
+export interface ForgePlace {
+  owner: ForgeLinkOwner;
+  /** Its working folder, or the root of the Workstream's repository. */
+  cwd: string;
+  /** Null while no branch is checked out. */
+  branch: string | null;
+}
+
 export type ForgeReviewSection = 'mine' | 'requested' | 'team';
 
 export interface ForgePullRequestQuery {

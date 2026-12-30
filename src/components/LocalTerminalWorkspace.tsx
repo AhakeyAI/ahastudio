@@ -115,7 +115,7 @@ import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { abandonedEmptyTabs, isUnsentTab, reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
-import type { AgentDriverId, SettingsSection, Workstream } from '../types';
+import type { AgentDriverId, ForgeLinkOwner, SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
@@ -142,11 +142,11 @@ import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageSt
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import { RecoverableErrorBoundary } from './RecoverableErrorBoundary';
-import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
-import { CodeReviewToolbarButton } from './forge/CodeReviewEntry';
+import { ACTIVITY_SHORTCUT, ActivityToolbarButton, ReturnPill } from './activity/ActivityEntry';
+import { CODE_REVIEW_SHORTCUT, CodeReviewToolbarButton } from './forge/CodeReviewEntry';
 import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
-import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
+import type { ActivityTarget, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
 
 const LazyActivityCenter = lazy(() =>
@@ -483,8 +483,8 @@ export function LocalTerminalWorkspace({
   );
   const activityFeed = useActivityFeed({ expanded: activityOpen, terminals: activityTerminals, projects: projectFolders });
   const [activityFocus, setActivityFocus] = useState<{ id: string; nonce: number } | null>(null);
-  /** Shown after jumping from the center to a row, until the person goes back or dismisses it. */
-  const [activityReturn, setActivityReturn] = useState(false);
+  /** The page the person jumped to a conversation from, until they go back or dismiss it. */
+  const [returnTo, setReturnTo] = useState<typeof center>(null);
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   const ptyTargets: PtyPromptTarget[] = folderWindows.filter((win) => isPtyStageWindow(win)).flatMap((win) => {
@@ -791,9 +791,9 @@ export function LocalTerminalWorkspace({
   // Settings, the quick start, the activity center and code review cover the stage; keys and tool buttons must not reach the tab underneath.
   const stageCovered = overlayOpen || center !== null || quickStartOpen;
   useEffect(() => {
-    if (activityOpen) setActivityReturn(false);
-  }, [activityOpen]);
-  const showActivityReturn = activityReturn && center === null && !overlayOpen;
+    if (center) setReturnTo((page) => (page === center ? null : page));
+  }, [center]);
+  const showReturn = returnTo !== null && center === null && !overlayOpen;
   const toggleCenter = (page: 'activity' | 'review') => {
     if (overlayOpen) onCloseOverlay?.();
     setCenter((open) => (open === page && !overlayOpen ? null : page));
@@ -1194,12 +1194,11 @@ export function LocalTerminalWorkspace({
     if (result.primaryId && result.primaryId !== stagePrimaryId) showStageWindow(result.primaryId);
   };
 
-  /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
-  const openActivityItem = (item: ActivityItem) => {
-    const target = item.target;
+  /** Jumps from a page to where the work lives: its conversation, pane, or sub-agent tab. */
+  const openActivityTarget = (target: ActivityTarget, from: 'activity' | 'review') => {
     if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
     setCenter(null);
-    setActivityReturn(true);
+    setReturnTo(from);
     if (target.kind === 'pane') {
       agentEventsRef.current?.focus(target.ptyId);
       return;
@@ -1246,6 +1245,18 @@ export function LocalTerminalWorkspace({
   const handleNotify = useCallback((message: string) => {
     toast.info(message);
   }, []);
+
+  /** From the code review page to the conversation or Workstream a pull request belongs to. */
+  const openLinkOwner = (owner: ForgeLinkOwner) => {
+    const id = owner.slice(owner.indexOf(':') + 1);
+    if (owner.startsWith('workstream:')) return openActivityTarget({ kind: 'orchestrator', workstreamId: id }, 'review');
+    const session = agentSessions.find((item) => item.id === id);
+    if (!session) return handleNotify('这个对话已经不存在');
+    openActivityTarget({
+      kind: 'session', sessionId: id, cwd: session.cwd, provider: session.provider, title: session.title,
+      workstreamId: session.workstreamId ?? null, orchestrator: session.sessionRole === 'orchestrator',
+    }, 'review');
+  };
 
   useActivityAttention({
     visible: activityFeed.visible,
@@ -1917,11 +1928,11 @@ export function LocalTerminalWorkspace({
             toggleRightPanel();
           }
         }}
-        toolbarExtra={sidebar && !showActivityReturn ? undefined : (
+        toolbarExtra={sidebar && !showReturn ? undefined : (
           <>
-            {showActivityReturn && (
-              <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
-            )}
+            {showReturn && (returnTo === 'activity'
+              ? <ReturnPill page="活动中心" shortcut={ACTIVITY_SHORTCUT} count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setReturnTo(null)} />
+              : <ReturnPill page="代码审查" shortcut={CODE_REVIEW_SHORTCUT} onReturn={toggleCodeReview} onDismiss={() => setReturnTo(null)} />)}
             {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
             {!sidebar && <CodeReviewToolbarButton open={center === 'review'} onToggle={toggleCodeReview} />}
             {!sidebar && toolbarExtra}
@@ -1993,7 +2004,7 @@ export function LocalTerminalWorkspace({
             <LazyActivityCenter
               feed={activityFeed}
               onClose={() => setCenter(null)}
-              onOpen={openActivityItem}
+              onOpen={(item) => openActivityTarget(item.target, 'activity')}
               onNotify={handleNotify}
               focusRequest={activityFocus}
             />
@@ -2006,7 +2017,7 @@ export function LocalTerminalWorkspace({
         <div className="workspace-code-review">
           <RecoverableErrorBoundary boundaryId="code-review" title="代码审查出现了问题" className="is-fill">
             <Suspense fallback={null}>
-              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} />
+              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} onOpenOwner={openLinkOwner} />
             </Suspense>
           </RecoverableErrorBoundary>
         </div>

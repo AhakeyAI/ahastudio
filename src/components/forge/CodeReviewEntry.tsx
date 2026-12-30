@@ -8,7 +8,8 @@ export interface CodeReviewEntryProps {
   onToggle: () => void;
 }
 
-const label = () => `代码审查 (${formatShortcut(['Ctrl', 'Shift', 'R'])})`;
+export const CODE_REVIEW_SHORTCUT = ['Ctrl', 'Shift', 'R'] as const;
+const label = () => `代码审查 (${formatShortcut(CODE_REVIEW_SHORTCUT)})`;
 
 export function CodeReviewEntry({ open, onToggle }: CodeReviewEntryProps) {
   return (

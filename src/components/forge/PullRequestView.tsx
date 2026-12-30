@@ -8,15 +8,16 @@ import {
   CHECK_LABELS, checkCounts, EVENT_LABELS, groupActivity, REVIEWER_LABELS, sortChecks, timeAgo, type ActivityRow, type PullRequestRef,
 } from '../../lib/code-review-model';
 import { checksLabel, failureText, pullRequestStateLabel, reviewLabel } from '../../lib/forge-model';
-import type { ForgeCheck, ForgeComment, ForgePullRequestDetail } from '../../types';
+import type { ForgeCheck, ForgeComment, ForgeLinkOwner, ForgePullRequestDetail } from '../../types';
 import { Button, LoadingSpinner, SpinnerFrame } from '../ui';
 import { Avatar, FailureNotice } from './forge-parts';
 import { ForgeMarkdown, openWebPage, WebLink } from './ForgeMarkdown';
 import { PullRequestFiles } from './PullRequestFiles';
+import { PullRequestOwners } from './PullRequestOwners';
 
 type Tab = 'overview' | 'files';
 
-export function PullRequestView({ target }: { target: PullRequestRef }) {
+export function PullRequestView({ target, onOpenOwner }: { target: PullRequestRef; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
   const [tab, setTab] = useState<Tab>('overview');
   const detail = useForgeRead<ForgePullRequestDetail>(`${target.repo}#${target.number}`, () => window.vibeMeet.forge?.pullRequest(target));
   const { data, failure, loading, refresh } = detail;
@@ -47,13 +48,13 @@ export function PullRequestView({ target }: { target: PullRequestRef }) {
         </button>
         <Button variant="outline" size="sm" onClick={() => openWebPage(data.summary.url)}><ExternalLink size={13} aria-hidden="true" />在 GitHub 打开</Button>
       </header>
-      {tab === 'overview' ? <Overview detail={data} />
+      {tab === 'overview' ? <Overview detail={data} onOpenOwner={onOpenOwner} />
         : <PullRequestFiles target={target} headOid={data.summary.headOid} total={data.changedFiles} url={data.summary.url} />}
     </main>
   );
 }
 
-function Overview({ detail }: { detail: ForgePullRequestDetail }) {
+function Overview({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
   const { summary } = detail;
   const fork = summary.headRepo !== summary.repo.path;
   return (
@@ -83,7 +84,7 @@ function Overview({ detail }: { detail: ForgePullRequestDetail }) {
           </ol>
         </Fold>
       </div>
-      <Facts detail={detail} />
+      <Facts detail={detail} onOpenOwner={onOpenOwner} />
     </div>
   );
 }
@@ -187,7 +188,7 @@ function When({ at }: { at: string }) {
 
 const STATE_ICONS = { open: GitPullRequest, merged: GitMerge, closed: GitPullRequestClosed } as const;
 
-function Facts({ detail }: { detail: ForgePullRequestDetail }) {
+function Facts({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
   const { summary, reviewers, labels } = detail;
   const state = pullRequestStateLabel(summary);
   const StateIcon = summary.state === 'open' && summary.draft ? GitPullRequestDraft : STATE_ICONS[summary.state];
@@ -198,6 +199,9 @@ function Facts({ detail }: { detail: ForgePullRequestDetail }) {
       <p data-tone={state.tone}><StateIcon size={14} aria-hidden="true" />{state.label}<span className="crv-muted">#{summary.number}</span></p>
       {detail.conflicting && <p data-tone="danger"><TriangleAlert size={14} aria-hidden="true" />与 {summary.baseBranch} 有冲突</p>}
       {review && <p><MessageSquare size={14} aria-hidden="true" />{review}</p>}
+
+      <h3>关联</h3>
+      <PullRequestOwners pullRequest={summary} onOpen={onOpenOwner} />
 
       <h3>审查者</h3>
       {reviewers.length ? reviewers.map((reviewer) => (

@@ -74,6 +74,7 @@ import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { createForgeService, createForgeWatch } from './forge-host.js';
 import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
+import { findPlaces } from './forge/forge-places.js';
 import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -2199,6 +2200,12 @@ async function startApp() {
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
   const disposeForgeIpc = registerForgeIpc({
     service: forge, watch: forgeWatch,
+    places: (repos) => findPlaces(repos, [
+      ...agentSessions.list().filter((info) => info.status !== 'closed' && info.sessionRole !== 'orchestrator' && info.sessionRole !== 'member')
+        .map((info) => ({ owner: `session:${info.id}` as const, cwds: [info.cwd] })),
+      ...workstreamStore.listWorkstreams().filter((ws) => ws.status !== 'archived')
+        .map((ws) => ({ owner: `workstream:${ws.id}` as const, cwds: ws.repos.map((repo) => repo.rootPath) })),
+    ]),
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     isAppWindow: isAppWindowSender,
     credentialsChanged: () => { forgeWatch.reset(); forgeChanged(); },

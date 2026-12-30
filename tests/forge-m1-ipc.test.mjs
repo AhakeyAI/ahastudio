@@ -33,6 +33,7 @@ function setup(t, overrides = {}) {
       view: owner => { calls.push(['view', owner]); }, snapshot: () => ({}), seen: pullRequest => { calls.push(['seen', pullRequest]); },
       linkByNumber: record('linkByNumber'), unlink: record('unlink'),
     },
+    places: record('places', []),
     isMainWindow: id => id === MAIN,
     isAppWindow: id => id === MAIN || id === SETTINGS,
     credentialsChanged: () => { announced += 1; },
@@ -108,7 +109,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 10);
+  assert.equal(handlers.size, 11);
   dispose();
   assert.equal(handlers.size, 0);
 });
@@ -147,11 +148,13 @@ test('linking and unlinking belong to the main window and take only a conversati
   assert.equal((await invoke('forge:links', { viewed: null })).ok, true);
   assert.equal((await invoke('forge:link', { owner: 'workstream:w', repo: 'octo/demo', number: 7 })).ok, true);
   assert.equal((await invoke('forge:unlink', { owner: 'session:a' })).ok, true);
-  const expected = [['view', 'session:a'], ['view', null], ['linkByNumber', 'workstream:w', 'octo/demo', 7], ['unlink', 'session:a']];
+  assert.equal((await invoke('forge:places', { repos: ['octo/demo', 'fork/demo'] })).ok, true);
+  const expected = [['view', 'session:a'], ['view', null], ['linkByNumber', 'workstream:w', 'octo/demo', 7], ['unlink', 'session:a'], ['places', ['octo/demo', 'fork/demo']]];
   assert.deepEqual(calls, expected);
   for (const [channel, input] of [
     ['forge:links', {}], ['forge:links', { viewed: 'agent:a' }], ['forge:link', { owner: 'session:', repo: 'octo/demo', number: 7 }],
     ['forge:link', { owner: 'session:a', repo: 'octo/..', number: 7 }], ['forge:unlink', { owner: 'token:github.com' }],
+    ['forge:places', { repos: [] }], ['forge:places', { repos: ['../user'] }],
   ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
   assert.equal((await invoke('forge:unlink', { owner: 'session:a' }, { id: SETTINGS })).failure.code, 'forbidden');
   assert.deepEqual(calls, expected);

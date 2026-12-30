@@ -2593,6 +2593,15 @@ export interface ForgeLinkedPullRequest {
 
 export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
 
+/** A conversation or Workstream working in a checkout of a repository. */
+export interface ForgePlace {
+  owner: ForgeLinkOwner;
+  /** Its working folder, or the root of the Workstream's repository. */
+  cwd: string;
+  /** Null while no branch is checked out. */
+  branch: string | null;
+}
+
 export type ForgeReviewSection = 'mine' | 'requested' | 'team';
 
 export interface ForgePullRequestQuery {
@@ -2720,6 +2729,8 @@ export interface ForgeApi {
   links(opts: { viewed: ForgeLinkOwner | null }): Promise<ForgeReply<ForgeLinks>>;
   link(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<void>>;
   unlink(opts: { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  /** Which conversations and Workstreams work in a checkout of one of these repositories. */
+  places(opts: { repos: string[] }): Promise<ForgeReply<ForgePlace[]>>;
   onLinksChanged(cb: (links: ForgeLinks) => void): () => void;
   onCredentialsChanged(cb: () => void): () => void;
 }

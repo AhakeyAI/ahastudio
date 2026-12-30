@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import ts from 'typescript';
 import { ForgeHttp } from '../dist-electron/forge/forge-http.js';
+import { findPlaces } from '../dist-electron/forge/forge-places.js';
 import { GitHubAdapter } from '../dist-electron/forge/github-adapter.js';
 
 const source = readFileSync(new URL('../src/lib/code-review-model.ts', import.meta.url), 'utf8');
@@ -158,4 +163,52 @@ test('times and missing patches read plainly', () => {
   assert.equal(model.missingPatchReason({ ...file, patch: '@@' }), null);
   assert.match(model.missingPatchReason({ ...file, status: 'renamed' }), /只改了文件名/);
   assert.match(model.missingPatchReason(file), /二进制/);
+});
+
+const scratch = mkdtempSync(join(tmpdir(), 'aha-forge-owners-'));
+test.after(() => rmSync(scratch, { recursive: true, force: true }));
+function emit(name) {
+  const text = readFileSync(new URL(`../src/lib/${name}.ts`, import.meta.url), 'utf8');
+  const output = ts.transpileModule(text, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+  for (const [, dep] of output.matchAll(/from '\.\/([\w-]+)'/g)) emit(dep);
+  const file = join(scratch, `${name}.mjs`);
+  writeFileSync(file, output.replace(/from '\.\/([\w-]+)'/g, "from './$1.mjs'"));
+  return pathToFileURL(file).href;
+}
+
+test('owners: who a pull request belongs to, and who works in its repository', async () => {
+  const { linkOwners, splitLinkOwners } = await import(emit('link-owners-model'));
+  const session = (id, more = {}) => ({ id, title: id, cwd: `C:\\work\\${id}`, status: 'idle', createdAt: 1, turnCount: 1, items: [{ kind: 'text' }], provider: 'codex', ...more });
+  const link = (number, explicit = true) => ({ repo: 'octo/demo', number, explicit, pullRequest: null, failure: null });
+  const owners = linkOwners({
+    sessions: [session('old'), session('new', { createdAt: 9 }), session('mine'), session('gone', { status: 'closed' }), session('boss', { sessionRole: 'orchestrator' })],
+    workstreams: [{ id: 'w', title: 'Ship it', status: 'active' }, { id: 'x', title: 'Done', status: 'archived' }],
+    links: { 'session:mine': link(7, false), 'session:old': link(8) },
+    places: [{ owner: 'session:old', cwd: 'C:\\work\\old', branch: 'feat/a' }],
+    titleOf: ({ id }) => `“${id}”`,
+  });
+  assert.deepEqual(owners.map(({ owner }) => owner), ['workstream:w', 'session:new', 'session:old', 'session:mine']);
+  const { linked, here, elsewhere } = splitLinkOwners(owners, 'Octo/Demo', 7);
+  assert.deepEqual(linked.map(({ title }) => title), ['“mine”']);
+  assert.deepEqual(here.map(({ owner, link: own, folder }) => [owner, own.number, folder]), [['session:old', 8, 'old']]);
+  assert.deepEqual(elsewhere.map(({ owner }) => owner), ['workstream:w', 'session:new']);
+});
+
+test('places: a checkout counts by any of its remotes, and each folder is read once', async () => {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  const [repo, other] = ['repo', 'other'].map((name) => mkdtempSync(join(scratch, name)));
+  git(repo, 'init', '-b', 'feat/x');
+  git(repo, 'remote', 'add', 'origin', 'git@github.com:me/Demo.git');
+  git(repo, 'remote', 'add', 'upstream', 'https://github.com/octo/demo.git');
+  git(other, 'init', '-b', 'main');
+  const candidates = [
+    { owner: 'session:a', cwds: [repo] }, { owner: 'session:b', cwds: [other] },
+    { owner: 'session:c', cwds: [scratch, join(scratch, 'missing')] }, { owner: 'workstream:w', cwds: [other, repo] },
+  ];
+  assert.deepEqual(await findPlaces(['OCTO/demo'], candidates), [
+    { owner: 'session:a', cwd: repo, branch: 'feat/x' }, { owner: 'workstream:w', cwd: repo, branch: 'feat/x' },
+  ]);
+  const read = [];
+  await findPlaces(['octo/demo'], candidates, async (cwd) => { read.push(cwd); throw new Error('unreadable'); });
+  assert.equal(read.length, 4);
 });
