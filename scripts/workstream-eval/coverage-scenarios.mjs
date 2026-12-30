@@ -5,7 +5,7 @@ import { coversEach, editsHere, never, notHandedOut, sameAgent, spawnsAtMost, sp
 import { INDEPENDENT_MODULES } from './scenarios.mjs';
 
 /** Held-out threads use another codebase than the ones prompts are tuned on. */
-const SHOP = {
+export const SHOP = {
   'cart.js': 'exports.total = (items) => items.reduce((sum, item) => sum + item.price * item.count, 0);\n',
   'stock.js': "exports.left = (stock, id) => stock[id] ?? 0;\n",
   'coupon.js': 'exports.apply = (total, coupon) => total - coupon.amount;\n',

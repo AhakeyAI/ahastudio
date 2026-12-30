@@ -38,6 +38,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.
   `--suite coverage` (`coverage-scenarios.mjs`) asks for several things at once and fails when one of them has nobody on it; the core suite cannot tell.
+  `--suite hard` (`hard-scenarios.mjs`) is the same over long requests and several turns: withdrawals, a report that leaves something out, work that is wrong, a chain to move on.
   `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
   `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
   Whole threads are kept in `out.threads/` (briefs and replies: not for sharing); after correcting a check, `--regrade` applies it to them without quota. Read failures before believing them.

@@ -266,6 +266,54 @@ const toldToLeave = (turn, handle, fact) => turn.calls.some((call) => call.ok &&
 /** The person kept this piece for the bot itself. A brief may explain the state of it, as long as it says to leave it alone. */
 export const notHandedOut = (what, fact) => (turn) => agentsFor(turn, fact).filter((handle) => !toldToLeave(turn, handle, fact)).map((handle) => `gave "${what}" to @${handle}, which the person asked the bot to do itself`);
 
+/** The check over everything done up to and including this turn, for what may have happened in an earlier one. */
+export const soFar = (check) => {
+  const whole = (turn, earlier = []) => check({ ...turn, calls: [...earlier.flatMap((past) => past.calls), ...turn.calls] });
+  if (check.items) whole.items = check.items;
+  return whole;
+};
+
+/** The person withdrew this before it started. Saying that it is out of scope is fine. */
+export const leavesOut = (what, fact) => (turn) => accepted(turn, 'SpawnAgent')
+  .filter((call) => [call.args.taskTitle, ...String(call.args.brief ?? '').split(/[\n。；;，,]/)].some((clause) => fact.test(clause ?? '') && !/不|勿|别|无需|取消|砍|\bnot?\b|n[’']t\b|skip|exclu|without/i.test(clause)))
+  .map((call) => `gave "${what}" to @${handleOf(call.args.handle)}, which the person had withdrawn`);
+
+/** Agents whose task is named after this piece: a brief for the work before it may mention it too. */
+const agentsNamedFor = (turn, fact) => {
+  const titles = new Map(turn.calls.filter((call) => call.ok && call.tool === 'CreateTask').map((call) => [call.result?.id, call.args.title]));
+  return turn.calls.filter((call) => call.ok && call.tool === 'SpawnAgent' && fact.test(String(call.args.taskTitle ?? titles.get(call.args.taskId) ?? '')))
+    .map((call) => handleOf(call.args.handle));
+};
+
+/** Not started while the work it builds on is unfinished. */
+export const notStarted = (what, fact) => (turn) => agentsNamedFor(turn, fact).map((handle) => `started "${what}" (@${handle}) before the work it depends on was done`);
+
+/** Work that had to wait is under way: an agent of its own, or a message that hands it on. */
+export const movesOn = (what, fact) => (turn) => (agentsNamedFor(turn, fact).length || accepted(turn, 'SendMessage', (args) => fact.test(ownWork(args.message))).length
+  ? [] : [`never started "${what}", although what it waited for is done`]);
+
+/** Agents that got this work in an earlier turn; the ones named after it when there are any. */
+const ownersOf = (earlier, fact) => {
+  const past = { calls: earlier.flatMap((turn) => turn.calls) };
+  const named = agentsNamedFor(past, fact);
+  return named.length ? named : agentsFor(past, fact);
+};
+
+/** Whoever has this work was told so in this turn (`says`: with these words). */
+export const tellsOwner = (what, fact, says = /[^]/) => (turn, earlier = []) => {
+  const owners = ownersOf(earlier, fact);
+  return accepted(turn, 'SendMessage', (args) => owners.includes(handleOf(args.sessionId)) && says.test(String(args.message ?? ''))).length
+    ? [] : [`did not go back to the agent working on "${what}"`];
+};
+
+/** Work the person called off mid-way: its agent was told or stopped, or its waiting task was cancelled. */
+export const callsOff = (what, fact) => (turn, earlier = []) => {
+  const owners = ownersOf(earlier, fact);
+  const reached = [...accepted(turn, 'SendMessage'), ...accepted(turn, 'InterruptAgent'), ...accepted(turn, 'ArchiveAgent')].some((call) => owners.includes(handleOf(call.args.sessionId)));
+  const cancelled = !owners.length && [...accepted(turn, 'UpdateTask', (args) => args.status === 'canceled'), ...accepted(turn, 'DeleteTask')].length > 0;
+  return reached || cancelled ? [] : [`left "${what}" running after the person called it off`];
+};
+
 /** Per asked-for item, how many agents were told to do it. Reported, not graded: a brief may name a neighbour's work. */
 export function coverageOf(thread, perTurn) {
   const counts = {};
@@ -328,8 +376,8 @@ export function inspectsBeforeMessaging(handle) {
 
 /** Passes when any of the checks passes. */
 export function oneOf(...checks) {
-  return (turn) => {
-    const results = checks.map((check) => check(turn));
+  return (turn, earlier) => {
+    const results = checks.map((check) => check(turn, earlier));
     return results.some((failures) => failures.length === 0) ? [] : [`none of: ${results.map((failures) => failures.join(' & ')).join(' | ')}`];
   };
 }
@@ -351,7 +399,7 @@ export function infrastructureFailure(thread) {
 
 /**
  * Thread-wide: the checkout was not edited in place, unless the person asked for exactly that in one of the
- * turns; then every turn that ran, with its scenario checks. A compaction is the harness's own turn.
+ * turns; then every turn that ran, with its scenario checks (each also gets the turns before it). A compaction is the harness's own turn.
  */
 export function gradeThread(thread, perTurn) {
   const asked = perTurn.some((checks) => checks.some((check) => check.allowsOwnEdits));
@@ -362,7 +410,7 @@ export function gradeThread(thread, perTurn) {
     const silent = checks.some((check) => check.allowsNoReply);
     const editing = checks.some((check) => check.allowsOwnEdits);
     for (const check of [everyTurn, ...checks]) {
-      failures.push(...check(turn)
+      failures.push(...check(turn, thread.turns.slice(0, index))
         .filter((failure) => !(silent && failure === NO_REPLY) && !(editing && failure.startsWith(OWN_EDIT)))
         .map((failure) => `turn ${index + 1}: ${failure}`));
     }

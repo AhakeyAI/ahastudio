@@ -6,7 +6,7 @@
 //
 //   npm run eval:workstream -- [--agent claude|codex|agy] [--runs 2] [--concurrency 3] [--only id,id]
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
-//                              [--keep] [--list] [--suite core|coverage|all]
+//                              [--keep] [--list] [--suite core|coverage|hard|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
 //                              [--sandbox] [--regrade]
 //
@@ -29,6 +29,7 @@ import { agentVersion, COMPACTING_AGENTS, EVAL_AGENTS } from './workstream-eval/
 import { formatComparison } from './workstream-eval/compare.mjs';
 import { COVERAGE_SCENARIOS } from './workstream-eval/coverage-scenarios.mjs';
 import { coverageOf, gradeThread, infrastructureFailure } from './workstream-eval/grading.mjs';
+import { HARD_SCENARIOS } from './workstream-eval/hard-scenarios.mjs';
 import { renderHtml } from './workstream-eval/html.mjs';
 import { loadPlaybooks } from './workstream-eval/playbooks.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
@@ -45,7 +46,7 @@ const option = (name, fallback) => {
 const repeated = (name) => args.flatMap((arg, index) => (arg === `--${name}` && args[index + 1] ? [args[index + 1]] : []));
 const flag = (name) => args.includes(`--${name}`);
 
-const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS] };
+const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS] };
 const suite = option('suite', 'core');
 if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Object.keys(SUITES).join(', ')}`);
 

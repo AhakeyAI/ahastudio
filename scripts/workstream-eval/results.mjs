@@ -11,7 +11,7 @@ import { repoRoot } from './dist.mjs';
 export const RESULTS_SCHEMA = 'aha-workstream-eval/v1';
 
 /** What decides how a run goes and is graded; report code may change between two halves of an eval. */
-const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'playbooks', 'sandbox', 'sandbox-exec', 'scenarios', 'stand-in', 'thread'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
+const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'hard-scenarios', 'playbooks', 'sandbox', 'sandbox-exec', 'scenarios', 'stand-in', 'thread'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
 
 async function digest(files) {
   const hash = createHash('sha256');
