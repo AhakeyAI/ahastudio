@@ -1208,7 +1208,7 @@ export function LocalTerminalWorkspace({
   const openActivityTarget = (target: ActivityTarget, from: 'activity' | 'review') => {
     if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
     if (target.kind === 'pull-request') {
-      reviewMemory.selected = { repo: target.repo, number: target.number };
+      Object.assign(reviewMemory, { kind: 'pulls', selected: { repo: target.repo, number: target.number } });
       setCenter('review');
       return;
     }

@@ -36,7 +36,7 @@ export function listQuery({ sections, text, state, cursor }: ForgePullRequestQue
   };
 }
 
-interface Actor { login: string }
+export interface Actor { login: string }
 interface ListNode {
   number?: number; title: string; url: string; state: PullRequestNode['state']; isDraft: boolean; createdAt: string; updatedAt: string;
   author: Actor | null; repository: { nameWithOwner: string };
@@ -63,7 +63,7 @@ export function toList(page: ListPage | null | undefined): ForgePullRequestList 
   };
 }
 
-const COMMENT = 'id body createdAt url viewerDidAuthor authorAssociation author { login }';
+export const COMMENT = 'id body createdAt url viewerDidAuthor authorAssociation author { login }';
 
 export const DETAIL = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -111,7 +111,7 @@ export const DETAIL = `query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
-interface CommentNode {
+export interface CommentNode {
   id: string; body: string; createdAt: string; url: string; author: Actor | null; viewerDidAuthor?: boolean; authorAssociation?: string;
 }
 export interface CheckNode {
@@ -213,7 +213,7 @@ function toActivity(node: TimelineNode): ForgeActivity[] {
   return event && node.createdAt ? [{ kind: 'event', id: node.id, event, author: loginOf(node.actor), at: node.createdAt }] : [];
 }
 
-function toComment(node: CommentNode): ForgeComment {
+export function toComment(node: CommentNode): ForgeComment {
   return { id: node.id, author: loginOf(node.author), relation: relationOf(node), body: node.body, at: node.createdAt, url: node.url };
 }
 
@@ -260,8 +260,8 @@ function webUrl(url: string | null | undefined): string | null {
   return url && /^https?:\/\//i.test(url) ? url : null;
 }
 
-const loginOf = (actor: Actor | null | undefined): string => actor?.login ?? 'ghost';
-const present = <T>(connection: Partial<Nodes<T>> | null | undefined): T[] => (connection?.nodes ?? []).flatMap(node => (node === null ? [] : [node]));
+export const loginOf = (actor: Actor | null | undefined): string => actor?.login ?? 'ghost';
+export const present = <T>(connection: Partial<Nodes<T>> | null | undefined): T[] => (connection?.nodes ?? []).flatMap(node => (node === null ? [] : [node]));
 
 export interface FileRow {
   filename: string; previous_filename?: string; status: string; additions: number; deletions: number; patch?: string;

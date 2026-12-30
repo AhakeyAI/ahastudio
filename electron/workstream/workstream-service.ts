@@ -792,13 +792,15 @@ export class WorkstreamService {
 
   /**
    * Keeps the `pr` links of tasks at the pull request's state. `submitted` adds it to the tasks whose branches are
-   * in the integration it was opened from.
+   * in the integration it was opened from, and to those made from one of `issues` (their addresses), which it names.
    */
-  notePullRequest(workstreamId: string, pr: { url: string; title: string; state: 'open' | 'merged' | 'closed' }, submitted = false): void {
+  notePullRequest(workstreamId: string, pr: { url: string; title: string; state: 'open' | 'merged' | 'closed' }, submitted = false, issues: readonly string[] = []): void {
     const ws = this.store.getWorkstream(workstreamId);
     if (!ws || this.store.isWorkstreamReadOnly(workstreamId)) return;
     const taskIds = new Set(submitted ? ws.gitIntegration?.sources.map((source) => this.store.getAgent(workstreamId, source.agentId)?.taskId) : []);
+    const named = new Set(issues.map((url) => url.toLowerCase()));
     for (const task of this.tasks.listTasks(workstreamId)) {
+      if (task.links.some((link) => link.kind === 'url' && named.has(link.url.toLowerCase()))) taskIds.add(task.id);
       const known = task.links.find((link) => link.kind === 'pr' && link.prUrl === pr.url);
       if (known ? known.kind === 'pr' && known.state === pr.state && known.title === pr.title : !taskIds.has(task.id)) continue;
       try {
@@ -807,6 +809,19 @@ export class WorkstreamService {
         console.warn('[workstream] could not link a pull request to a task:', error);
       }
     }
+  }
+
+  /**
+   * The person files something from outside as a task (IPC only). `url` identifies it: a task that already links to it,
+   * in whatever state, is returned instead of a second one. The Orchestrator is not woken; the person says when to start.
+   */
+  async personImportTask(workstreamId: string, { title, notes, url, label, repoId }: { title: string; notes: string; url: string; label: string; repoId: string | null }): Promise<{ taskId: string; created: boolean }> {
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    const known = this.tasks.listTasks(workstreamId).find((task) => task.links.some((link) => link.kind === 'url' && link.url.toLowerCase() === url.toLowerCase()));
+    const task = known ?? this.tasks.createTask(workstreamId, { title: title.trim().slice(0, 200) || label, notes, repoId, links: [{ kind: 'url', url, label }] });
+    await this.store.flushDurable();
+    return { taskId: task.id, created: !known };
   }
 
   /** The person turns the sub-agents' network on or off (IPC only), for an Orchestrator CLI without its own switch. */

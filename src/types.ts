@@ -2730,6 +2730,73 @@ export interface ForgeFixPrompt {
   notes: string[];
 }
 
+export interface ForgeIssueRef {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+}
+
+/** `repos`: every issue of the repositories in the query. */
+export type ForgeIssueSection = 'assigned' | 'repos' | 'mine';
+
+export interface ForgeIssueQuery {
+  sections: ForgeIssueSection[];
+  text: string;
+  state: 'open' | 'closed';
+  repos: string[];
+  /** Continues one section after the rows already shown. */
+  cursor?: string | undefined;
+}
+
+export interface ForgeIssueItem extends ForgeIssueRef {
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'completed' | 'not_planned';
+  createdAt: string;
+  updatedAt: string;
+  comments: number;
+  labels: { name: string; color: string | null }[];
+}
+
+export interface ForgeIssueList {
+  items: ForgeIssueItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgeIssueLists {
+  sections: Partial<Record<ForgeIssueSection, ForgeIssueList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeIssueDetail extends ForgeIssueItem {
+  /** Untrusted Markdown. */
+  body: string;
+  relation: ForgeRelation;
+  defaultBranch: string | null;
+  assignees: string[];
+  /** Pull requests that close it, merged or not. */
+  pullRequests: { repo: string; number: number; title: string; state: 'open' | 'closed' | 'merged' }[];
+  /** Oldest first; `omitted` earlier ones are left out. */
+  discussion: ForgeComment[];
+  omitted: number;
+}
+
+export interface ForgeIssueRequest extends ForgeIssueRef {
+  /** Ids of the comments to include. */
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export type ForgeImportResult = ForgeIssueRef & (
+  | { status: 'created' | 'exists'; taskId: string; note: string | null }
+  | { status: 'failed'; message: string }
+);
+
 /** Commits of a checkout compared with the pull request on GitHub, read now. */
 export type ForgePushState =
   | { kind: 'ready'; head: string; ahead: number; uncommitted: number }
@@ -2782,6 +2849,19 @@ export interface ForgeApi {
   openCheckout(opts: { repo: string; number: number; folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
   /** Which conversations and Workstreams work in a checkout of one of these repositories. */
   places(opts: { repos: string[] }): Promise<ForgeReply<ForgePlace[]>>;
+  /** The GitHub repositories of these folders, as `owner/name`. */
+  repositories(opts: { folders: string[] }): Promise<ForgeReply<string[]>>;
+  issues(query: ForgeIssueQuery): Promise<ForgeReply<ForgeIssueLists>>;
+  issue(ref: ForgeIssueRef): Promise<ForgeReply<ForgeIssueDetail>>;
+  /** A draft asking an agent to work on the issue, read again from GitHub. */
+  issuePrompt(request: ForgeIssueRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  /** Finds or creates a worktree on a branch for the issue among the repositories in `folders`. */
+  openIssueCheckout(opts: ForgeIssueRef & { folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
+  /** The conversation or Orchestrator works on the issue, so its pull request can name it. */
+  takeIssue(opts: ForgeIssueRef & { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  issueOwners(ref: ForgeIssueRef): Promise<ForgeReply<ForgeLinkOwner[]>>;
+  /** Files issues as tasks; one that already is a task is not filed again. */
+  importIssues(opts: { workstreamId: string; issues: ForgeIssueRef[] }): Promise<ForgeReply<ForgeImportResult[]>>;
   onLinksChanged(cb: (links: ForgeLinks) => void): () => void;
   onCredentialsChanged(cb: () => void): () => void;
 }

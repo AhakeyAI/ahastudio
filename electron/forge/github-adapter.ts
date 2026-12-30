@@ -1,11 +1,13 @@
 import { rateLimited, type ForgeHttp } from './forge-http.js';
 import type { Annotation, CheckFailure, FailedStep } from './forge-log-extractor.js';
+import { ISSUE, issuesQuery, toIssue, toIssues, type IssueDetailNode, type IssuePage } from './github-issues.js';
 import {
   DETAIL, failedNames, FILES_PER_PAGE, listQuery, stateOf, toDetail, toFile, toList, type CheckNode, type DetailNode, type FileRow, type ListPage, type Nodes,
 } from './github-reviews.js';
 import {
   ForgeError, GITHUB_HOST,
-  type ForgeChecksSummary, type ForgeCreatedPullRequest, type ForgeCredential, type ForgeFilePage, type ForgePullRequestDetail, type ForgePullRequestLists,
+  type ForgeChecksSummary, type ForgeCreatedPullRequest, type ForgeCredential, type ForgeFilePage, type ForgeIssueDetail, type ForgeIssueLists, type ForgeIssueQuery,
+  type ForgeIssueRef, type ForgeIssueSection, type ForgePullRequestDetail, type ForgePullRequestLists,
   type ForgePullRequestQuery, type ForgePullRequestRef, type ForgePullRequestSummary, type ForgeRepoBranch, type ForgeRepoRef, type ForgeReviewSection,
 } from './forge-types.js';
 
@@ -195,6 +197,24 @@ export class GitHubAdapter {
     const repo = data.repository!.nameWithOwner;
     const ref = { repo: { host: GITHUB_HOST, path: repo }, number, headRepo: pr.headRepository?.nameWithOwner ?? repo, headBranch: pr.headRefName };
     return { summary: summarize(ref, pr, errors), ...toDetail(pr, errors) };
+  }
+
+  async issues(query: ForgeIssueQuery, call: Call): Promise<ForgeIssueLists> {
+    const request = issuesQuery(query);
+    const { data, errors } = await this.graphql<Partial<Record<ForgeIssueSection, IssuePage | null>>>(request.query, request.variables, call);
+    if (!data || query.sections.every(section => !data[section])) throw graphqlFailure(errors, call.credential);
+    return { sections: Object.fromEntries(query.sections.map(section => [section, toIssues(data[section])])), incomplete: errors.length > 0 };
+  }
+
+  async issue({ repo, number }: ForgeIssueRef, call: Call): Promise<ForgeIssueDetail> {
+    const { data, errors } = await this.graphql<{ repository: { defaultBranchRef: { name: string } | null; issue: IssueDetailNode | null } | null }>(
+      ISSUE, { ...ownerAndName(repo), number }, call);
+    const found = data?.repository;
+    if (found && !found.issue && errors.every(error => error.type === 'NOT_FOUND')) {
+      throw new ForgeError('not_found', `${repo} 没有 Issue #${number}，这个编号可能是 Pull Request，或 Issue 已被删除`);
+    }
+    if (!found?.issue) throw graphqlFailure(errors, call.credential);
+    return toIssue(found.issue, found.defaultBranchRef?.name ?? null);
   }
 
   async files(path: string, number: number, page: number, call: Call): Promise<ForgeFilePage> {

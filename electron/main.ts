@@ -72,9 +72,11 @@ import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_TOOL_NAMES } from './widge
 import { WidgetStore } from './widgets/widget-store.js';
 import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
-import { createForgeService, createForgeWatch } from './forge-host.js';
+import { createForgeIssueLinks, createForgeService, createForgeWatch } from './forge-host.js';
 import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
-import { openCheckout } from './forge/forge-checkout.js';
+import { fetchRepositories, openCheckout, openIssueCheckout } from './forge/forge-checkout.js';
+import { issueUrl, parseIssueUrl, unique as uniqueIssues } from './forge/forge-issues.js';
+import type { ForgeLinkOwner } from './forge/forge-types.js';
 import { findPlaces, sharesCheckout } from './forge/forge-places.js';
 import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
@@ -1203,11 +1205,13 @@ async function startApp() {
   const forgeChanged = () => {
     for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
   };
+  const forgeOwnerExists = (owner: ForgeLinkOwner) => {
+    const id = owner.slice(owner.indexOf(':') + 1);
+    return owner.startsWith('session:') ? Boolean(openConversation(id)) : Boolean(workstreamStore.getWorkstream(id));
+  };
+  const forgeIssues = createForgeIssueLinks(db, forgeOwnerExists);
   const forgeWatch = createForgeWatch(db, forge, {
-    exists: (owner) => {
-      const id = owner.slice(owner.indexOf(':') + 1);
-      return owner.startsWith('session:') ? Boolean(openConversation(id)) : Boolean(workstreamStore.getWorkstream(id));
-    },
+    exists: forgeOwnerExists,
     conversations: () => agentSessions.list().filter((info) => info.status !== 'closed').map(({ id, cwd, sessionRole }) =>
       ({ id, cwd, plain: sessionRole !== 'orchestrator' && sessionRole !== 'member' })),
     awake: () => BrowserWindow.getFocusedWindow() !== null && net.isOnline(),
@@ -1226,8 +1230,8 @@ async function startApp() {
     const ref = forgeWatch.reference(`workstream:${workstreamId}`);
     return ref ? forge.mergedPullRequest(ref, repoRootPath) : null;
   };
-  const forgetForgeLink = (owner: Parameters<typeof forgeWatch.forget>[0]) =>
-    void forgeWatch.forget(owner).catch((error) => console.warn('[forge] a deleted conversation or Workstream kept its pull request link:', error));
+  const forgetForgeLink = (owner: ForgeLinkOwner) =>
+    void Promise.all([forgeWatch.forget(owner), forgeIssues.forget(owner)]).catch((error) => console.warn('[forge] a deleted conversation or Workstream kept its GitHub links:', error));
   const offForgeWorkstreams = workstreamStore.onChanged((id, reason) => { if (reason === 'workstream:deleted') forgetForgeLink(`workstream:${id}`); });
   // Plain conversations and Orchestrators submit pull requests when the person asks; the host checks who asked.
   const pullRequests = createForgeMcp({
@@ -1240,9 +1244,17 @@ async function startApp() {
     },
     delivery: (workstreamId) => workstreamService.git.pullRequestSource(workstreamId),
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
+    issues: (owner) => uniqueIssues([
+      ...forgeIssues.of(owner),
+      ...(owner.startsWith('workstream:') ? workstreamService.tasks.listTasks(owner.slice('workstream:'.length), { statuses: ['in_review', 'done'] }) : [])
+        // One that already has its pull request was named there.
+        .filter(({ links }) => !links.some((link) => link.kind === 'pr'))
+        .flatMap(({ links }) => links.flatMap((link) => (link.kind === 'url' && parseIssueUrl(link.url)) || [])),
+    ]).slice(0, 20),
     // GitHub's lookup by branch may miss a pull request created a moment ago.
-    created: (owner, ref, { url, title }) => {
-      if (owner.startsWith('workstream:')) workstreamService.notePullRequest(owner.slice('workstream:'.length), { url, title, state: 'open' }, true);
+    created: (owner, ref, { url, title }, issues) => {
+      if (owner.startsWith('workstream:')) workstreamService.notePullRequest(owner.slice('workstream:'.length), { url, title, state: 'open' }, true, issues.map(issueUrl));
+      void forgeIssues.forget(owner, issues).catch((error) => console.warn('[forge] the issues of a conversation were not updated:', error));
       void forgeWatch.link(owner, ref).catch((error) => console.warn('[forge] a created pull request was not linked:', error));
       forgeChanged();
       setTimeout(forgeChanged, 4_000).unref();
@@ -1427,6 +1439,7 @@ async function startApp() {
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   void widgetStore.sweep().catch((error) => console.warn('[widgets] sweep failed:', error));
+  void forgeIssues.load().catch((error) => console.warn('[forge] the issues of conversations were not read:', error));
   void forgeWatch.load().then(() => forgeWatch.tick()).catch((error) => console.warn('[forge] pull request links were not read:', error));
   protocol.handle(WIDGET_SCHEME, (request) => widgetFrames.page(request.url));
   mainPageGone = () => widgetFrames.closeAll();
@@ -2216,6 +2229,17 @@ async function startApp() {
       return await sharesCheckout(info.cwd, working) ? { problem: '这个目录里有对话正在运行，或已交给终端，等它结束后再推送。' } : { cwd: info.cwd };
     },
     openCheckout,
+    repositories: async (folders) => [...new Set((await Promise.all(folders.map((folder) => fetchRepositories(folder).catch((): string[] => [])))).flat())],
+    openIssueCheckout,
+    issueLinks: forgeIssues,
+    exists: forgeOwnerExists,
+    importTask: async (workstreamId, { repo, number, title, url }, notes) => {
+      const repos = workstreamStore.getWorkstream(workstreamId)?.repos ?? [];
+      const known = await Promise.all(repos.map(({ rootPath }) => fetchRepositories(rootPath).catch((): string[] => [])));
+      const repoId = repos.find((_, index) => known[index].includes(repo.toLowerCase()))?.repoId ?? null;
+      const { taskId, created } = await workstreamService.personImportTask(workstreamId, { title, notes, url, repoId, label: `Issue ${repo}#${number}` });
+      return { taskId, created, note: created && !repoId ? '这个 Workstream 里没有 Issue 所在的仓库' : null };
+    },
     redact: redactText,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     isAppWindow: isAppWindowSender,

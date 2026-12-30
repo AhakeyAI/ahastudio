@@ -133,6 +133,7 @@ spawn('git', [service + '-pack', ${JSON.stringify(hub)}], { stdio: 'inherit' }).
 
   // The conversation at hand is on another branch: it can be picked, with a warning, but is not the default.
   const target = dialog.getByRole('button', { name: '交给' });
+  await waitFor('the targets are ready', () => target.isEnabled());
   assert.match(await target.innerText(), /新建对话/);
   await target.click();
   await page.getByRole('menuitemradio', { name: /main checkout/ }).click();

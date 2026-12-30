@@ -316,6 +316,14 @@ const api = {
     pushState: (opts) => ipcRenderer.invoke('forge:push-state', opts),
     pushFixes: (opts) => ipcRenderer.invoke('forge:push-fixes', opts),
     openCheckout: (opts) => ipcRenderer.invoke('forge:open-checkout', opts),
+    repositories: (opts) => ipcRenderer.invoke('forge:repositories', opts),
+    issues: (query) => ipcRenderer.invoke('forge:issues', query),
+    issue: (ref) => ipcRenderer.invoke('forge:issue', ref),
+    issuePrompt: (request) => ipcRenderer.invoke('forge:issue-prompt', request),
+    openIssueCheckout: (opts) => ipcRenderer.invoke('forge:open-issue-checkout', opts),
+    takeIssue: (opts) => ipcRenderer.invoke('forge:take-issue', opts),
+    issueOwners: (ref) => ipcRenderer.invoke('forge:issue-owners', ref),
+    importIssues: (opts) => ipcRenderer.invoke('forge:import-issues', opts),
     onLinksChanged: (cb) => {
       const listener = (_event, links) => cb(links);
       ipcRenderer.on('forge:links-changed', listener);

@@ -308,12 +308,18 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows;
   `PullRequestOwners` links, unlinks and opens the conversations of a pull request, `forge-places.ts` tells which work in its repository), `src/lib/{forge,code-review,link-owners,fix}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
-  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links,14-forge-fix}.spec.mjs`.
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links,14-forge-fix,15-forge-issues}.spec.mjs`.
   Fix loop: `forge-fix-prompt.ts` drafts the request from failed checks (`forge-log-extractor.ts`: annotations, then the failed step's log) and comments, redacted, at most 28 KiB, everything
   GitHub said inside a numbered `<github-content>` block. No sentence outside the block may name a pull request, and `withoutGitHubContent` drops the block before a message counts as asking for one.
   `useFixDelivery` only fills a composer (linked conversation, another in the repository, or a new one in the worktree `forge-checkout.ts` finds or makes); an Orchestrator gets its own wording.
   Outside users' comments are never preselected. `forge-push.ts` is the person's 「推送修复」: exactly the commit they saw, forward only, to the pull request's branch, refused while a writer runs in that
   checkout; it changes no delivery ceiling. `forge-alerts.ts` tells once per check on a head and per open thread (the first look is the baseline) and feeds the Activity Center.
+  Issue loop: `github-issues.ts` reads issue lists and details (never pull requests), and `forge-issues.ts` builds the fenced prompt, readable `fix/issue-N-slug` branch and
+  issue references. `ForgeIssueLinks` keeps only the references sent to a conversation or Orchestrator (`state_documents`, domain `forge:issues`), until a pull request names them.
+  `openIssueCheckout` starts a fresh worktree from the just-fetched default branch, without an upstream. `IssueView` starts a draft in a new or existing conversation, files one or more
+  issues as Workstream tasks through the person-only `forge:import-issues` IPC (deduplicated by Issue URL, one result per item), or fills the Orchestrator's composer without sending or
+  merging. `PullRequestCheck` suggests `Closes #N` (`owner/repo#N` across repositories) only for the dedicated issue branch, and `PullRequestCreate` appends it only when the text does not
+  already mention that issue; a non-default target warns that GitHub will not close it. Tests: `tests/forge-m4-issues.test.mjs`, `tests/e2e-ui/15-forge-issues.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

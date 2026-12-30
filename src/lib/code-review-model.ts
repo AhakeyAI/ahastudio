@@ -1,4 +1,4 @@
-import type { ForgeActivity, ForgeCheck, ForgeFileChange, ForgeReviewer, ForgeReviewSection } from '../types';
+import type { ForgeActivity, ForgeCheck, ForgeFileChange, ForgeIssueItem, ForgeIssueSection, ForgeReviewer, ForgeReviewSection } from '../types';
 
 export interface PullRequestRef { repo: string; number: number }
 
@@ -8,15 +8,26 @@ export const REVIEW_SECTIONS: readonly { id: ForgeReviewSection; label: string }
   { id: 'team', label: '需要我的团队审查' },
 ];
 
+export const ISSUE_SECTIONS: readonly { id: ForgeIssueSection; label: string }[] = [
+  { id: 'assigned', label: '指派给我' },
+  { id: 'repos', label: '本机仓库' },
+  { id: 'mine', label: '我创建的' },
+];
+
+export const ISSUE_STATES: Record<ForgeIssueItem['state'], { label: string; tone: string }> = {
+  open: { label: '未关闭', tone: 'success' }, completed: { label: '已完成', tone: 'accent' }, not_planned: { label: '不处理', tone: 'neutral' },
+};
+
 export const refKey = (ref: PullRequestRef) => `${ref.repo.toLowerCase()}#${ref.number}`;
 
-/** A pasted pull request link or `owner/repo#12`; null for anything else, which is searched for. */
-export function parsePullRequestRef(text: string): PullRequestRef | null {
+/** A pasted link of a pull request or an issue, or `owner/repo#12`, which may be either; null for anything else, which is searched for. */
+export function parseReviewRef(text: string): { kind: 'pulls' | 'issues' | null; ref: PullRequestRef } | null {
   const input = text.trim();
-  const match = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w-]+\/[\w.-]+)\/pull\/(\d{1,9})(?:[/?#].*)?$/i.exec(input)
-    ?? /^([\w-]+\/[\w.-]+)#(\d{1,9})$/.exec(input);
-  const number = Number(match?.[2]);
-  return match && number > 0 ? { repo: match[1], number } : null;
+  const match = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w-]+\/[\w.-]+)\/(pull|issues)\/(\d{1,9})(?:[/?#].*)?$/i.exec(input)
+    ?? /^([\w-]+\/[\w.-]+)(#)(\d{1,9})$/.exec(input);
+  const number = Number(match?.[3]);
+  if (!match || !(number > 0)) return null;
+  return { kind: match[2] === '#' ? null : match[2].toLowerCase() === 'pull' ? 'pulls' : 'issues', ref: { repo: match[1], number } };
 }
 
 export function timeAgo(iso: string, now: number = Date.now()): string {

@@ -138,13 +138,17 @@ test('files: pages of a hundred, patches GitHub leaves out stay null', async () 
   await assert.rejects(adapter({ message: 'x' }).github.files('octo/demo', 7, 1, call), { code: 'bad_response' });
 });
 
-test('a pasted link or owner/repo#12 opens that pull request, anything else is searched for', () => {
+test('a pasted link opens its pull request or issue; owner/repo#12 keeps the current kind', () => {
   const ref = { repo: 'octo/demo.js', number: 12 };
-  for (const text of ['https://github.com/octo/demo.js/pull/12', ' github.com/octo/demo.js/pull/12/files?w=1#diff ', 'octo/demo.js#12']) {
-    assert.deepEqual(model.parsePullRequestRef(text), ref, text);
+  for (const text of ['https://github.com/octo/demo.js/pull/12', ' github.com/octo/demo.js/pull/12/files?w=1#diff ']) {
+    assert.deepEqual(model.parseReviewRef(text), { kind: 'pulls', ref }, text);
   }
-  for (const text of ['', 'fix login', '#12', 'octo/demo', 'https://github.com/octo/demo/issues/12', 'https://evil.example/github.com/octo/demo/pull/12',
-    'https://github.com.evil.example/octo/demo/pull/12', 'octo/demo#0']) assert.equal(model.parsePullRequestRef(text), null, text);
+  for (const text of ['https://github.com/octo/demo.js/issues/12', ' github.com/octo/demo.js/issues/12#issuecomment-1 ']) {
+    assert.deepEqual(model.parseReviewRef(text), { kind: 'issues', ref }, text);
+  }
+  assert.deepEqual(model.parseReviewRef('octo/demo.js#12'), { kind: null, ref });
+  for (const text of ['', 'fix login', '#12', 'octo/demo', 'https://evil.example/github.com/octo/demo/pull/12',
+    'https://github.com.evil.example/octo/demo/pull/12', 'octo/demo#0']) assert.equal(model.parseReviewRef(text), null, text);
 });
 
 test('commits in a row by one person become one entry; failed checks come first', () => {

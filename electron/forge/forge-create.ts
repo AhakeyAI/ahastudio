@@ -100,6 +100,7 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
     remotes: target.targets.remotes,
     head: { ...place, oid: head },
     base,
+    defaultBranch: chosen.defaultBranch,
     baseRepos: candidates.map(({ repo }) => repo),
     push: await pushState(cwd, head, onGitHub.oid),
     // Upstream and push rules say nothing about one commit pushed to one named branch.

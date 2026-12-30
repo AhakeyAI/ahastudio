@@ -8,9 +8,10 @@ import { isWidgetMessage } from '../agent-runtime/widget-message.js';
 import { FULL_GIT_OID, validateGitRefName } from '../git/git-exec.js';
 import { planProblem, readChanges, type CreatePullRequestInput } from './forge-create.js';
 import { withoutGitHubContent } from './forge-fix-prompt.js';
+import { isIssueBranch, issueReference, mentionsIssue } from './forge-issues.js';
 import { toFailure, type ForgeService } from './forge-service.js';
 import {
-  GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgeLinkOwner, type ForgePullRequestRef,
+  GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgeIssueRef, type ForgeLinkOwner, type ForgePullRequestRef,
 } from './forge-types.js';
 
 export const PULL_REQUEST_CHECK = 'PullRequestCheck';
@@ -105,8 +106,15 @@ export interface ForgeMcpDeps {
   delivery?: (workstreamId: string) => Promise<PullRequestDelivery>;
   turn: (sessionId: string) => { origin: string; prompt: string } | null;
   secrets: () => readonly string[];
-  created: (owner: ForgeLinkOwner, ref: ForgePullRequestRef, pullRequest: ForgeCreatedPullRequest) => void;
+  /** The issues this conversation or Workstream works on. */
+  issues?: (owner: ForgeLinkOwner) => readonly ForgeIssueRef[];
+  /** `issues`: those the description of a new pull request names. */
+  created: (owner: ForgeLinkOwner, ref: ForgePullRequestRef, pullRequest: ForgeCreatedPullRequest, issues: readonly ForgeIssueRef[]) => void;
 }
+
+const NOT_DEFAULT = '目标不是默认分支，合并后 GitHub 不会自动关闭 Issue，请告诉本人合并后手动关闭。';
+const closesNothing = ({ base, defaultBranch }: ForgeCreatePlan) => defaultBranch !== null && base.branch !== defaultBranch;
+const ownerOf = ({ id, workstreamId }: Conversation): ForgeLinkOwner => (workstreamId ? `workstream:${workstreamId}` : `session:${id}`);
 
 interface Conversation { id: string; workstreamId: string | null; cwd: string; readOnly: boolean }
 interface AnyCaller { brainSessionId?: string; workstreamId?: string; role?: string; sessionId?: string | null }
@@ -152,8 +160,13 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     const plan = await deps.service.createPlan({ cwd, remote, branch: source.branch, base: { repo, branch: source.base } });
     const problem = planProblem(plan);
     const changes = plan.forkPoint ? await readChanges(cwd, plan.forkPoint, plan.head.oid) : null;
+    const issues = deps.issues?.(ownerOf(own)) ?? [];
     return {
-      status: 'ok', ...about(plan), commit: plan.head.oid, forkPoint: plan.forkPoint, commits: plan.commits,
+      status: 'ok', ...(issues.length ? {
+        issues: issues.map(issue => `Closes ${issueReference(issue, plan.base.repo)}`),
+        aboutIssues: `Issues this work was started from. End the description with the line of each one it finishes; write \`Refs\` for \`Closes\` when it is only a part, and leave out unrelated ones.${closesNothing(plan) ? ` ${NOT_DEFAULT}` : ''}`,
+      } : {}),
+      ...about(plan), commit: plan.head.oid, forkPoint: plan.forkPoint, commits: plan.commits,
       ...(source.note ? { warning: source.note } : {}),
       ...(plan.commitsStale ? { note: 'The target branch here is older than on GitHub, so the commits may include some already merged.' } : {}),
       needsPush: plan.push !== 'none', remotes: plan.remotes, targetRepos: plan.baseRepos,
@@ -177,17 +190,22 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     }
     const problem = planProblem(plan);
     if (problem) return { status: 'refused', error: problem };
+    const issues = deps.issues?.(ownerOf(own)) ?? [];
+    // Only a branch made for the issue proves that the work is about it.
+    const forgotten = issues.filter(issue => isIssueBranch(plan.head.branch, issue.number) && !mentionsIssue(text, issue, plan.base.repo));
+    const described = [body.trimEnd(), ...forgotten.map(issue => `Closes ${issueReference(issue, plan.base.repo)}`)].filter(Boolean).join('\n\n');
+    const named = issues.filter(issue => mentionsIssue(`${title}\n${described}`, issue, plan.base.repo));
     const outcome = await deps.service.createPullRequest({
       cwd, identity: plan.identity, stamp: plan.stamp, remote: plan.remote, head: { repo: plan.head.repo, branch: plan.head.branch }, base: plan.base,
-      title, body, draft, ...(push ? { push } : {}),
+      title, body: described, draft, ...(push ? { push } : {}),
     });
     switch (outcome.kind) {
       case 'created': case 'existing':
-        deps.created(own.workstreamId ? `workstream:${own.workstreamId}` : `session:${own.id}`, {
+        deps.created(ownerOf(own), {
           repo: { host: GITHUB_HOST, path: outcome.pullRequest.repo }, number: outcome.pullRequest.number, headRepo: plan.head.repo, headBranch: plan.head.branch,
-        }, outcome.pullRequest);
+        }, outcome.pullRequest, outcome.kind === 'created' ? named : []);
         return {
-          status: outcome.kind, ...shown(outcome.pullRequest), ...about(plan), ...(outcome.warning ? { warning: outcome.warning } : {}),
+          status: outcome.kind, ...shown(outcome.pullRequest), ...about(plan), ...(outcome.kind === 'created' && named.length && closesNothing(plan) ? { aboutIssues: NOT_DEFAULT } : {}), ...(outcome.warning ? { warning: outcome.warning } : {}),
           ...(outcome.kind === 'existing' ? { note: 'The branch already had this open pull request. It has the current commits; its title and description were left as they are.' } : {}),
         };
       case 'push-failed': return { status: 'push_failed', error: `分支没有推送成功，PR 没有创建。${outcome.message}` };

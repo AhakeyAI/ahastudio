@@ -266,6 +266,13 @@ export function appRepository(db: DatabaseSync, root: string) {
     saveForgeAlerts(document: Json) {
       immediate(db, () => { save('forge:alerts', read('forge:alerts').revision, document); });
     },
+    /** The issues conversations and Workstreams work on: the references only. */
+    readForgeIssues(): Json | null {
+      return read('forge:issues').document;
+    },
+    saveForgeIssues(document: Json) {
+      immediate(db, () => { save('forge:issues', read('forge:issues').revision, document); });
+    },
     /** Which template a Workstream was created from; it cannot be worked out later. */
     saveWorkstreamTemplate({ workstreamId, template }: { workstreamId: string; template: { id: string; version: number } | null }) {
       const domain = templatePrefix + workstreamId;

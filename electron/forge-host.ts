@@ -2,6 +2,7 @@ import { registerSecretProvider } from './diagnostics/redaction.js';
 import type { ForgeAlertStorage } from './forge/forge-alerts.js';
 import { ForgeCredentials } from './forge/forge-credentials.js';
 import { ForgeHttp } from './forge/forge-http.js';
+import { ForgeIssueLinks, type ForgeIssueStorage } from './forge/forge-issues.js';
 import { ForgeService } from './forge/forge-service.js';
 import { ForgeStore, type ForgeSecretPort } from './forge/forge-store.js';
 import { ForgeError } from './forge/forge-types.js';
@@ -28,6 +29,10 @@ export function createForgeService(db: ForgeSecretPort): ForgeService {
   const credentials = new ForgeCredentials(store);
   registerSecretProvider(() => credentials.secrets());
   return new ForgeService(store, credentials, new GitHubAdapter(new ForgeHttp(forgeFetch)));
+}
+
+export function createForgeIssueLinks(db: ForgeIssueStorage, exists: ForgeWatchDeps['exists']): ForgeIssueLinks {
+  return new ForgeIssueLinks({ readForgeIssues: () => db.readForgeIssues(), saveForgeIssues: document => write(() => db.saveForgeIssues(document)) }, exists);
 }
 
 export function createForgeWatch(db: ForgeLinkStorage & ForgeAlertStorage, service: ForgeService, app: Pick<ForgeWatchDeps, 'exists' | 'conversations' | 'awake' | 'changed'>): ForgeWatch {

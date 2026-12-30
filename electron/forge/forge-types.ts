@@ -241,6 +241,73 @@ export interface ForgeFixPrompt {
   notes: string[];
 }
 
+export interface ForgeIssueRef {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+}
+
+/** `repos`: every issue of the repositories in the query. */
+export type ForgeIssueSection = 'assigned' | 'repos' | 'mine';
+
+export interface ForgeIssueQuery {
+  sections: ForgeIssueSection[];
+  text: string;
+  state: 'open' | 'closed';
+  repos: string[];
+  /** Continues one section after the rows already shown. */
+  cursor?: string | undefined;
+}
+
+export interface ForgeIssueItem extends ForgeIssueRef {
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'completed' | 'not_planned';
+  createdAt: string;
+  updatedAt: string;
+  comments: number;
+  labels: { name: string; color: string | null }[];
+}
+
+export interface ForgeIssueList {
+  items: ForgeIssueItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgeIssueLists {
+  sections: Partial<Record<ForgeIssueSection, ForgeIssueList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeIssueDetail extends ForgeIssueItem {
+  /** Untrusted Markdown. */
+  body: string;
+  relation: ForgeRelation;
+  defaultBranch: string | null;
+  assignees: string[];
+  /** Pull requests that close it, merged or not. */
+  pullRequests: { repo: string; number: number; title: string; state: 'open' | 'closed' | 'merged' }[];
+  /** Oldest first; `omitted` earlier ones are left out. */
+  discussion: ForgeComment[];
+  omitted: number;
+}
+
+export interface ForgeIssueRequest extends ForgeIssueRef {
+  /** Ids of the comments to include. */
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export type ForgeImportResult = ForgeIssueRef & (
+  | { status: 'created' | 'exists'; taskId: string; note: string | null }
+  | { status: 'failed'; message: string }
+);
+
 /** Commits of a checkout compared with the pull request on GitHub, read now. */
 export type ForgePushState =
   | { kind: 'ready'; head: string; ahead: number; uncommitted: number }
@@ -287,6 +354,8 @@ export interface ForgeCreatePlan {
   remotes: string[];
   head: ForgeRepoBranch & { oid: string };
   base: ForgeRepoBranch;
+  /** Of the repository in `base`; only a merge into it closes issues. */
+  defaultBranch: string | null;
   /** Where the pull request may be opened: the repository it was forked from first, then the branch's own. */
   baseRepos: string[];
   push: 'none' | 'needed' | 'diverged';

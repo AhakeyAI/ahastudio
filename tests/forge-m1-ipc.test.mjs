@@ -27,6 +27,9 @@ function setup(t, overrides = {}) {
       pullRequests: record('pullRequests', { sections: {}, incomplete: false }),
       pullRequest: record('pullRequest', { summary: 'summary' }),
       pullRequestFiles: record('pullRequestFiles', { files: [], more: false }),
+      issues: record('issues', { sections: {}, incomplete: false }),
+      issue: record('issue', { number: 7 }),
+      issuePrompt: record('issuePrompt', { issue: { number: 7 }, prompt: { text: 'notes', included: 1, total: 1, notes: [] } }),
       fixPrompt: record('fixPrompt', { text: '', included: 0, total: 0, notes: [] }),
       pushState: record('pushState', { kind: 'up-to-date', uncommitted: 0 }),
       pushFixes: record('pushFixes'),
@@ -39,6 +42,11 @@ function setup(t, overrides = {}) {
     places: record('places', []),
     fixSource: async owner => ({ cwd: owner }),
     openCheckout: record('openCheckout', { cwd: 'C:/wt', created: true }),
+    repositories: record('repositories', []),
+    openIssueCheckout: record('openIssueCheckout', { cwd: 'C:/wt', created: true }),
+    issueLinks: { add: record('addIssue'), ownersOf: () => ['session:a', 'session:gone'] },
+    exists: owner => owner !== 'session:gone',
+    importTask: record('importTask', { taskId: 'TASK-1', created: true, note: null }),
     redact: text => text,
     isMainWindow: id => id === MAIN,
     isAppWindow: id => id === MAIN || id === SETTINGS,
@@ -115,7 +123,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 15);
+  assert.equal(handlers.size, 23);
   dispose();
   assert.equal(handlers.size, 0);
 });
@@ -184,4 +192,33 @@ test('fixing and pushing are the main window\'s, and a push names the commit the
   ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
   for (const [channel, input] of [['forge:push-fixes', push], ['forge:fix-prompt', fix]]) assert.equal((await invoke(channel, input, { id: SETTINGS })).failure.code, 'forbidden');
   assert.equal(calls.length, before);
+});
+
+test('issues: validated, for the main window only, and imported one by one', async t => {
+  const ref = { repo: 'octo/demo', number: 7 };
+  const { invoke, calls } = setup(t);
+  assert.equal((await invoke('forge:issues', { sections: ['assigned', 'mine'], text: '', state: 'open', repos: [] })).ok, true);
+  assert.deepEqual(await invoke('forge:issue-owners', ref), { ok: true, value: ['session:a'] });
+  assert.equal((await invoke('forge:issue-prompt', { ...ref, comments: ['c'], coordinator: true })).value.text, 'notes');
+  assert.deepEqual(calls.at(-1).slice(0, 4), ['issuePrompt', ref, ['c'], 'coordinator']);
+  assert.equal((await invoke('forge:open-issue-checkout', { ...ref, folders: ['C:/repo'] })).ok, true);
+  assert.deepEqual(calls.at(-1), ['openIssueCheckout', { number: 7 }, ['C:/repo']]);
+  assert.equal((await invoke('forge:take-issue', { ...ref, owner: 'session:a' })).ok, true);
+  assert.deepEqual(calls.at(-1), ['addIssue', 'session:a', ref]);
+  assert.equal((await invoke('forge:take-issue', { ...ref, owner: 'session:gone' })).failure.code, 'not_found');
+  const before = calls.length;
+  for (const [channel, input] of [
+    ['forge:issues', { sections: ['repos'], text: '', state: 'open', repos: [] }], ['forge:issues', { sections: ['repos'], text: '', state: 'open', repos: ['octo/a b'] }],
+    ['forge:issue', { ...ref, extra: 1 }], ['forge:take-issue', { ...ref, owner: 'agent:a' }], ['forge:import-issues', { workstreamId: 'w', issues: [] }],
+    ['forge:import-issues', { workstreamId: 'w', issues: Array(21).fill(ref) }],
+  ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
+  for (const [channel, input] of [['forge:issue', ref], ['forge:import-issues', { workstreamId: 'w', issues: [ref] }]]) assert.equal((await invoke(channel, input, { id: SETTINGS })).failure.code, 'forbidden');
+  assert.equal(calls.length, before);
+
+  const partly = setup(t, { issuePrompt: async ({ number }) => {
+    if (number === 8) throw new ForgeError('not_found', '没有 Issue #8');
+    return { issue: { number }, prompt: { text: 'notes' } };
+  } });
+  const issues = [7, 8, 9].map(number => ({ repo: 'octo/demo', number }));
+  assert.deepEqual((await partly.invoke('forge:import-issues', { workstreamId: 'w', issues })).value.map(({ number, status }) => [number, status]), [[7, 'created'], [8, 'failed'], [9, 'created']]);
 });

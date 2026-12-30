@@ -2,7 +2,7 @@ import {
   Ban, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleX, ExternalLink, GitCommitHorizontal, GitMerge, GitPullRequest,
   GitPullRequestClosed, GitPullRequestDraft, MessageSquare, MinusCircle, RotateCw, TriangleAlert, Wrench, type LucideIcon,
 } from 'lucide-react';
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import type { FixActions } from '../../hooks/useFixDelivery';
 import { useForgeRead } from '../../hooks/useForgeRead';
 import {
@@ -10,13 +10,14 @@ import {
 } from '../../lib/code-review-model';
 import { fixItems } from '../../lib/fix-model';
 import { checksLabel, failureText, pullRequestStateLabel, reviewLabel } from '../../lib/forge-model';
-import type { ForgeCheck, ForgeComment, ForgePullRequestDetail } from '../../types';
+import type { ForgeCheck, ForgePullRequestDetail } from '../../types';
 import { Button, LoadingSpinner, SpinnerFrame } from '../ui';
 import { FixDialog } from './FixDialog';
 import { Avatar, FailureNotice } from './forge-parts';
 import { ForgeMarkdown, openWebPage, WebLink } from './ForgeMarkdown';
 import { PullRequestFiles } from './PullRequestFiles';
 import { PullRequestOwners } from './PullRequestOwners';
+import { Clamp, Comment, Fold, Labels, When } from './review-parts';
 
 type Tab = 'overview' | 'files';
 
@@ -115,38 +116,6 @@ function Overview({ detail, actions, onChanged }: OverviewProps) {
   );
 }
 
-function Fold({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(true);
-  return (
-    <section className="crv-fold" aria-label={title}>
-      <button type="button" className="crv-fold-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <ChevronDown size={13} aria-hidden="true" />{title}
-      </button>
-      {open && children}
-    </section>
-  );
-}
-
-/** Long descriptions start folded so the activity below stays in reach. */
-function Clamp({ children }: { children: ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [tall, setTall] = useState(false);
-  const [open, setOpen] = useState(false);
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const observer = new ResizeObserver(() => setTall(element.scrollHeight > 420));
-    observer.observe(element.firstElementChild ?? element);
-    return () => observer.disconnect();
-  }, []);
-  return (
-    <>
-      <div ref={ref} className="crv-clamp" data-clamped={(tall && !open) || undefined}>{children}</div>
-      {tall && <button type="button" className="crv-link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起' : '查看更多'}</button>}
-    </>
-  );
-}
-
 const EVENT_ICONS: Record<string, LucideIcon> = { merged: GitMerge, closed: GitPullRequestClosed, drafted: GitPullRequestDraft };
 
 function Activity({ row }: { row: ActivityRow }) {
@@ -171,7 +140,7 @@ function Activity({ row }: { row: ActivityRow }) {
   if (row.kind === 'thread') return <Thread thread={row} />;
   return (
     <li className="crv-card">
-      <Comment comment={row} note={row.kind === 'review' ? REVIEWER_LABELS[row.state] : undefined} tone={row.kind === 'review' ? row.state : undefined} />
+      <Comment comment={row} action={<FixButton id={row.id} label={` ${row.author} 的评论`} />} note={row.kind === 'review' ? REVIEWER_LABELS[row.state] : undefined} tone={row.kind === 'review' ? row.state : undefined} />
     </li>
   );
 }
@@ -194,26 +163,6 @@ function Thread({ thread }: { thread: Extract<ActivityRow, { kind: 'thread' }> }
       {open && thread.omitted > 0 && <p className="crv-note">还有 {thread.omitted} 条回复，<WebLink url={thread.comments[0].url}>到 GitHub 查看</WebLink>。</p>}
     </li>
   );
-}
-
-function Comment({ comment, note, tone }: { comment: ForgeComment; note?: string; tone?: string }) {
-  return (
-    <article className="crv-comment">
-      <header>
-        <Avatar name={comment.author} />
-        <strong>{comment.author}</strong>
-        {note && <small data-tone={tone === 'approved' ? 'success' : tone === 'changes_requested' ? 'danger' : 'neutral'}>{note}</small>}
-        <When at={comment.at} />
-        <FixButton id={comment.id} label={` ${comment.author} 的评论`} />
-        <button type="button" className="crv-icon-btn" title="在 GitHub 打开" aria-label="在 GitHub 打开这条评论" onClick={() => openWebPage(comment.url)}><ExternalLink size={12} /></button>
-      </header>
-      {comment.body.trim() && <ForgeMarkdown text={comment.body} />}
-    </article>
-  );
-}
-
-function When({ at }: { at: string }) {
-  return <time dateTime={at} title={new Date(at).toLocaleString('zh-CN')}>{timeAgo(at)}</time>;
 }
 
 const STATE_ICONS = { open: GitPullRequest, merged: GitMerge, closed: GitPullRequestClosed } as const;
@@ -245,11 +194,7 @@ function Facts({ detail, actions, onChanged }: OverviewProps) {
       <Checks detail={detail} />
 
       <h3>标签</h3>
-      {labels.length ? (
-        <ul className="crv-labels">
-          {labels.map((label) => <li key={label.name}><i style={label.color ? { background: label.color } : undefined} aria-hidden="true" />{label.name}</li>)}
-        </ul>
-      ) : <p className="crv-muted">无标签</p>}
+      <Labels labels={labels} />
     </aside>
   );
 }

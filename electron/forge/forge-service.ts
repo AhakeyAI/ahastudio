@@ -6,13 +6,14 @@ import {
 import { cleanForgeToken, type ForgeCredentials } from './forge-credentials.js';
 import { isSupportedForgeHost } from './forge-remote.js';
 import { buildFixPrompt, type FixSelection } from './forge-fix-prompt.js';
+import { buildIssuePrompt, type IssueAudience } from './forge-issues.js';
 import { pushFixes, readPushState, type FixSource } from './forge-push.js';
 import type { ForgeStore } from './forge-store.js';
 import type { GitHubAdapter } from './github-adapter.js';
 import {
   ForgeError, GITHUB_HOST, type ForgeAccount, type ForgeBranchStatus, type ForgeCreateOutcome, type ForgeCreatePlan, type ForgeCredential, type ForgeFailure,
   type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery, type ForgePullRequestRef,
-  type ForgeFixPrompt, type ForgeFixRequest, type ForgePullRequestSummary, type ForgePushState,
+  type ForgeFixPrompt, type ForgeFixRequest, type ForgeIssueDetail, type ForgeIssueLists, type ForgeIssueQuery, type ForgeIssueRef, type ForgePullRequestSummary, type ForgePushState,
 } from './forge-types.js';
 
 export interface ForgeServicePorts {
@@ -109,6 +110,21 @@ export class ForgeService {
     };
     if (!selection.checks.length && !selection.comments.length) throw new ForgeError('not_found', '选中的内容已经不在了，请刷新后重新选择');
     return buildFixPrompt(detail, selection, redact);
+  }
+
+  issues(query: ForgeIssueQuery): Promise<ForgeIssueLists> {
+    return this.read(['issues', query], call => this.github.issues(query, call));
+  }
+
+  issue({ repo, number }: ForgeIssueRef): Promise<ForgeIssueDetail> {
+    return this.read(['issue', repo, number], call => this.github.issue({ repo, number }, call));
+  }
+
+  /** Read again, as for `fixPrompt`. */
+  async issuePrompt(ref: ForgeIssueRef, comments: readonly string[], audience: IssueAudience, redact: (text: string) => string): Promise<{ issue: ForgeIssueDetail; prompt: ForgeFixPrompt }> {
+    const issue = await this.issue(ref);
+    const wanted = new Set(comments);
+    return { issue, prompt: buildIssuePrompt(issue, issue.discussion.filter(({ id }) => wanted.has(id)), redact, audience) };
   }
 
   async pushState(source: FixSource, repo: string, number: number): Promise<ForgePushState> {
