@@ -225,6 +225,8 @@
 .wrp-pr-facts [data-tone='warning'] { color: var(--wrp-warn-ink); }
 .wrp-pr-facts [data-tone='danger'] { color: var(--wrp-err-ink); }
 .wrp-pr-facts [data-tone='accent'] { color: var(--wrp-accent); }
+.wrp-pr-link { margin-left: auto; }
+.wrp-pr-link:disabled { opacity: 0.5; cursor: default; }
 .wrp-branch { position: relative; min-width: 0; flex: 1; }
 .wrp-branch-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--wrp-ink); cursor: pointer; font-weight: 600; }
 .wrp-branch-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

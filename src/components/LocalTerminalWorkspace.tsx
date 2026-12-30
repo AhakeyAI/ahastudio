@@ -16,6 +16,7 @@ import {
 } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
 import { EMPTY_NAV_HISTORY, navStep, navTarget, navVisit } from '../lib/nav-history';
+import { useForgeLinkSync } from '../hooks/useForgeLinks';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
@@ -388,6 +389,7 @@ export function LocalTerminalWorkspace({
   const stageEntry = contextTabs(stageTabs, stageContext?.key);
   const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
   const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId : null;
+  useForgeLinkSync(stageWorkstreamId ? `workstream:${stageWorkstreamId}` : active?.type === 'agent-session' && active.workerId ? `session:${active.workerId}` : null);
   const rightPanelMode: RightPanelMode = stageWorkstreamId ? 'workstream' : 'project';
   const nestedSwarmIds = useMemo(
     () => new Set(workstreamSnapshot?.workstreams.flatMap((ws) => ws.swarmSessionIds) ?? []),

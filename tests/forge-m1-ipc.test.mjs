@@ -25,9 +25,13 @@ function setup(t, overrides = {}) {
       deleteToken: record('deleteToken'),
       branchStatus: record('branchStatus', { kind: 'no-remote' }),
       pullRequests: record('pullRequests', { sections: {}, incomplete: false }),
-      pullRequest: record('pullRequest', {}),
+      pullRequest: record('pullRequest', { summary: 'summary' }),
       pullRequestFiles: record('pullRequestFiles', { files: [], more: false }),
       ...overrides,
+    },
+    watch: {
+      view: owner => { calls.push(['view', owner]); }, snapshot: () => ({}), seen: pullRequest => { calls.push(['seen', pullRequest]); },
+      linkByNumber: record('linkByNumber'), unlink: record('unlink'),
     },
     isMainWindow: id => id === MAIN,
     isAppWindow: id => id === MAIN || id === SETTINGS,
@@ -104,7 +108,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 7);
+  assert.equal(handlers.size, 10);
   dispose();
   assert.equal(handlers.size, 0);
 });
@@ -135,4 +139,20 @@ test('a sign-in problem points at settings, a network problem does not', () => {
   assert.equal(model.solvedInSettings({ code: 'signed_out' }), true);
   assert.equal(model.solvedInSettings({ code: 'offline' }), false);
   assert.match(model.failureText({ code: 'rate_limited', message: 'x', retryAt: Date.now() }), /\d{2}:\d{2} 后恢复/);
+});
+
+test('linking and unlinking belong to the main window and take only a conversation or a Workstream', async t => {
+  const { invoke, calls } = setup(t);
+  assert.deepEqual(await invoke('forge:links', { viewed: 'session:a' }), { ok: true, value: {} });
+  assert.equal((await invoke('forge:links', { viewed: null })).ok, true);
+  assert.equal((await invoke('forge:link', { owner: 'workstream:w', repo: 'octo/demo', number: 7 })).ok, true);
+  assert.equal((await invoke('forge:unlink', { owner: 'session:a' })).ok, true);
+  const expected = [['view', 'session:a'], ['view', null], ['linkByNumber', 'workstream:w', 'octo/demo', 7], ['unlink', 'session:a']];
+  assert.deepEqual(calls, expected);
+  for (const [channel, input] of [
+    ['forge:links', {}], ['forge:links', { viewed: 'agent:a' }], ['forge:link', { owner: 'session:', repo: 'octo/demo', number: 7 }],
+    ['forge:link', { owner: 'session:a', repo: 'octo/..', number: 7 }], ['forge:unlink', { owner: 'token:github.com' }],
+  ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
+  assert.equal((await invoke('forge:unlink', { owner: 'session:a' }, { id: SETTINGS })).failure.code, 'forbidden');
+  assert.deepEqual(calls, expected);
 });

@@ -308,6 +308,14 @@ const api = {
     pullRequests: (query) => ipcRenderer.invoke('forge:pull-requests', query),
     pullRequest: (ref) => ipcRenderer.invoke('forge:pull-request', ref),
     pullRequestFiles: (ref) => ipcRenderer.invoke('forge:pull-request-files', ref),
+    links: (opts) => ipcRenderer.invoke('forge:links', opts),
+    link: (opts) => ipcRenderer.invoke('forge:link', opts),
+    unlink: (opts) => ipcRenderer.invoke('forge:unlink', opts),
+    onLinksChanged: (cb) => {
+      const listener = (_event, links) => cb(links);
+      ipcRenderer.on('forge:links-changed', listener);
+      return () => ipcRenderer.removeListener('forge:links-changed', listener);
+    },
     onCredentialsChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('forge:credentials-changed', listener);

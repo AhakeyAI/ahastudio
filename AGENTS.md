@@ -297,10 +297,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   GitHub shows the commit, then one POST that is never repeated: an unclear answer is settled by looking, and stays `unknown` when GitHub cannot be asked.
   `forge-mcp.ts`: `PullRequestCheck` / `PullRequestCreate` for the person's plain conversations (`brain` and `swarm` planes; never Orchestrators, sub-agents or Swarm
   members). The agent writes the text and nobody confirms it, so the host only creates in a turn whose own message by the person names a pull request (not a system
-  turn, a widget message or a read-only conversation), for the commit that was checked; a draft by default. There is no dialog. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
-  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel, read-only), `src/lib/{forge,code-review}-model.ts`,
+  turn, a widget message or a read-only conversation), for the commit that was checked; a draft by default. There is no dialog.
+  `forge-watch.ts` keeps which pull request a conversation or Workstream has (`app-state.db` `state_documents`, domain `forge:link:<session|workstream>:<id>`: the reference only, or
+  `off` once the person took it away) and reads it every 25s (viewed, checks running), 90s (viewed) or 3 min, only with focus and network, never after it merged or closed. An explicit link
+  (created here or linked by the person) wins; a branch links only a plain conversation that is alone in a linked worktree. `useForgeLinkSync` is mounted once and reports what is on screen. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
+  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows), `src/lib/{forge,code-review}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
-  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review}.spec.mjs`.
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links}.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

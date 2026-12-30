@@ -1,6 +1,7 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, ExternalLink, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2, Unlink } from 'lucide-react';
 import { useFolderBranches } from '../../hooks/useFolderBranches';
+import { useForgeLinks } from '../../hooks/useForgeLinks';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
 import { groupByRecency, isProjectCollapsed, projectKey, readSidebarGrouping, writeSidebarGrouping, type SidebarGrouping } from '../../lib/sidebar-layout';
@@ -11,7 +12,7 @@ import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { toast } from '../../lib/toast';
 import { workstreamClient } from '../../lib/workstream-client';
 import { filterNonOrchestratorLineage, formatRelativeTime, orchestratorSessionIds } from '../../lib/workstream-ui-model';
-import type { AgentPaneStatus, AgentSessionInfo } from '../../types';
+import type { AgentPaneStatus, AgentSessionInfo, ForgeLinkedPullRequest, ForgeLinkOwner } from '../../types';
 import { AgentStatusBadge } from '../AgentStatusBadge';
 import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
 import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from '../sidebar/ProjectRowMenu';
@@ -48,6 +49,8 @@ import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitch
 import { TipButton } from './TipButton';
 import { ActivityEntry, type ActivityEntryProps } from '../activity/ActivityEntry';
 import { CodeReviewEntry, type CodeReviewEntryProps } from '../forge/CodeReviewEntry';
+import { openWebPage } from '../forge/ForgeMarkdown';
+import { PullRequestChip, unlinkPullRequest } from '../forge/LinkedPullRequest';
 import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
@@ -77,10 +80,11 @@ function windowKindLabel(win: StageWindow): string {
   return '终端';
 }
 
-function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, onDelete }: {
+function WindowMenuItems({ kit, win, archived, linked, onRename, onArchive, onRestore, onDelete }: {
   kit: 'dropdown' | 'context';
   win: StageWindow;
   archived: boolean;
+  linked?: { owner: ForgeLinkOwner; link: ForgeLinkedPullRequest };
   onRename: () => void;
   onArchive: () => void;
   onRestore: () => void;
@@ -106,6 +110,21 @@ function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, o
           <Archive size={14} aria-hidden="true" />
           归档
         </Item>
+      )}
+      {!archived && linked && (
+        <>
+          <Separator />
+          {linked.link.pullRequest && (
+            <Item onSelect={() => openWebPage(linked.link.pullRequest?.url)}>
+              <ExternalLink size={14} aria-hidden="true" />
+              在 GitHub 打开 PR #{linked.link.number}
+            </Item>
+          )}
+          <Item onSelect={() => void unlinkPullRequest(linked.owner, linked.link.number)}>
+            <Unlink size={14} aria-hidden="true" />
+            取消关联 PR #{linked.link.number}
+          </Item>
+        </>
       )}
       <Separator />
       <Item variant="destructive" onSelect={onDelete}>
@@ -181,9 +200,16 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; draft: string } | null>(null);
   const [deleting, setDeleting] = useState<StageWindow | null>(null);
+  const { links } = useForgeLinks();
+  const linkedOf = (win: StageWindow) => {
+    const owner: ForgeLinkOwner | null = win.type === 'agent-session' && win.workerId ? `session:${win.workerId}` : null;
+    const link = owner ? links[owner] : undefined;
+    return owner && link ? { owner, link } : undefined;
+  };
   const menuFor = (win: StageWindow, archived: boolean) => ({
     win,
     archived,
+    linked: linkedOf(win),
     onRename: () => setRenaming({ id: win.id, draft: win.title }),
     onArchive: () => windowActions?.archive(win.id),
     onRestore: () => windowActions?.restore(win.id),
@@ -305,6 +331,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     // The tab keeps its launch name until renamed; the conversation's own title says what it is about.
     const launchName = directSession ? `${DRIVER_LABELS[directSession.provider]} 会话` : null;
     const title = directSession && win.title === launchName ? directSession.title || '新对话' : win.title;
+    const linked = linkedOf(win);
     const status = (() => {
       if (isSession) {
         if (directSession && (directSession.status === 'running' || directSession.status === 'starting')) return <small className="is-agent">运行中</small>;
@@ -348,10 +375,16 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         {twoLine ? (
           <span className="sidebar-session-text">
             <span className="sidebar-session-title">{title}</span>
-            <span className="sidebar-session-sub">{rowDetail(win, folder)}</span>
+            <span className="sidebar-session-sub">
+              {linked && <PullRequestChip link={linked.link} />}
+              <span className="sidebar-session-place">{rowDetail(win, folder)}</span>
+            </span>
           </span>
         ) : (
-          <span>{title}</span>
+          <>
+            <span>{title}</span>
+            {linked && <PullRequestChip link={linked.link} />}
+          </>
         )}
         {status}
       </button>

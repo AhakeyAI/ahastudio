@@ -291,7 +291,7 @@ function tools(t, options) {
   const s = setup(t, options);
   const state = { readOnly: false, turn: { origin: 'person', prompt: '改好了，提交 PR 吧' }, created: 0 };
   const mount = createForgeMcp({
-    service: s.service, secrets: () => [TOKEN], created: () => { state.created += 1; },
+    service: s.service, secrets: () => [TOKEN], created: (...linked) => { state.created += 1; state.linked = linked; },
     conversation: id => id === 'mine' ? { cwd: s.cwd, readOnly: state.readOnly } : null, turn: () => state.turn,
   }).extend({
     prefix: 'x', toolPattern: /^_context$/, authenticate: () => null, isReadCall: () => false, failure: () => ({}),
@@ -315,6 +315,7 @@ test('tools: asked in the conversation, the agent checks, pushes and opens a dra
   assert.deepEqual([hub.pushes.length, hub.posts.length], [0, 0]);
   const made = await submit();
   assert.deepEqual([made.status, made.url, made.draft, state.created], ['created', 'https://github.com/me/app/pull/40', true, 1]);
+  assert.deepEqual(state.linked[1], { repo: { host: 'github.com', path: 'me/app' }, number: 40, headRepo: 'me/app', headBranch: 'fix' });
   const again = await submit({ draft: false });
   assert.deepEqual([again.status, again.pullRequest, hub.posts.length], ['existing', 'me/app#40', 1]);
   assert.equal((await call('PullRequestCheck')).existing.pullRequest, 'me/app#40');

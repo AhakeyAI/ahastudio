@@ -87,6 +87,23 @@ export interface ForgePullRequestSummary extends ForgePullRequestRef {
   unresolvedIncomplete: boolean;
 }
 
+/** `session:<id>` or `workstream:<id>`. */
+export type ForgeLinkOwner = `session:${string}` | `workstream:${string}`;
+
+export interface ForgeLinkedPullRequest {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+  /** Linked by the person or by creating it here, rather than read from the branch. */
+  explicit: boolean;
+  /** What GitHub last said; null before the first answer. */
+  pullRequest: ForgePullRequestSummary | null;
+  /** Why the last read failed. */
+  failure: ForgeFailure | null;
+}
+
+export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
+
 export type ForgeReviewSection = 'mine' | 'requested' | 'team';
 
 export interface ForgePullRequestQuery {

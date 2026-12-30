@@ -2573,6 +2573,23 @@ export interface ForgePullRequestSummary extends ForgePullRequestRef {
   unresolvedIncomplete: boolean;
 }
 
+/** `session:<id>` or `workstream:<id>`. */
+export type ForgeLinkOwner = `session:${string}` | `workstream:${string}`;
+
+export interface ForgeLinkedPullRequest {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+  /** Linked by the person or by creating it here, rather than read from the branch. */
+  explicit: boolean;
+  /** What GitHub last said; null before the first answer. */
+  pullRequest: ForgePullRequestSummary | null;
+  /** Why the last read failed. */
+  failure: ForgeFailure | null;
+}
+
+export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
+
 export type ForgeReviewSection = 'mine' | 'requested' | 'team';
 
 export interface ForgePullRequestQuery {
@@ -2696,5 +2713,10 @@ export interface ForgeApi {
   pullRequests(query: ForgePullRequestQuery): Promise<ForgeReply<ForgePullRequestLists>>;
   pullRequest(ref: { repo: string; number: number }): Promise<ForgeReply<ForgePullRequestDetail>>;
   pullRequestFiles(ref: { repo: string; number: number; page: number }): Promise<ForgeReply<ForgeFilePage>>;
+  /** Tells the host what is on screen, which it reads more often, and returns every linked pull request. */
+  links(opts: { viewed: ForgeLinkOwner | null }): Promise<ForgeReply<ForgeLinks>>;
+  link(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<void>>;
+  unlink(opts: { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  onLinksChanged(cb: (links: ForgeLinks) => void): () => void;
   onCredentialsChanged(cb: () => void): () => void;
 }

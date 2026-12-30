@@ -1,13 +1,15 @@
 import { ExternalLink, GitPullRequest, RotateCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { checksLabel, failureText, pullRequestStateLabel, reviewLabel, solvedInSettings } from '../../lib/forge-model';
+import { useForgeLinks } from '../../hooks/useForgeLinks';
+import { checksLabel, failureText, isLinkTo, pullRequestStateLabel, reviewLabel, solvedInSettings } from '../../lib/forge-model';
 import type { ForgeBranchStatus } from '../../types';
 import { SpinnerFrame } from '../ui';
+import { linkPullRequest, unlinkPullRequest } from './LinkedPullRequest';
 
 // Coming back to the window re-reads the status, but not on every quick switch.
 const FOCUS_REFRESH_MS = 30_000;
 
-/** One read-only line about the pull request of the checked-out branch; nothing while there is none to show. */
+/** The pull request of the checked-out branch, and whether it belongs to the conversation on screen; nothing while there is none to show. */
 export function BranchPullRequest({ cwd, branch, revision }: {
   cwd: string;
   branch: string;
@@ -19,6 +21,8 @@ export function BranchPullRequest({ cwd, branch, revision }: {
   const [loading, setLoading] = useState(false);
   const latest = useRef(0);
   const readAt = useRef(0);
+  const { links, viewed } = useForgeLinks();
+  const [linking, setLinking] = useState(false);
 
   const read = useCallback(async () => {
     const api = window.vibeMeet.forge;
@@ -49,6 +53,15 @@ export function BranchPullRequest({ cwd, branch, revision }: {
       off?.();
     };
   }, [read]);
+
+  const link = viewed ? links[viewed] : undefined;
+  const watched = link?.pullRequest;
+  // The host watches a linked pull request more closely than this line does.
+  useEffect(() => {
+    if (!watched) return;
+    setAnswer((last) => (last?.status.kind === 'pull-request' && last.status.pullRequest.url === watched.url
+      ? { ...last, status: { ...last.status, pullRequest: watched } } : last));
+  }, [watched]);
 
   // Another branch's answer is never shown, not even while the new one loads.
   const status = answer?.scope === scope ? answer.status : null;
@@ -84,6 +97,14 @@ export function BranchPullRequest({ cwd, branch, revision }: {
   const state = pullRequestStateLabel(pr);
   const checks = checksLabel(pr);
   const review = reviewLabel(pr);
+  const linked = isLinkTo(link, pr.repo.path, pr.number);
+  const changeLink = async () => {
+    if (!viewed) return;
+    setLinking(true);
+    await (linked ? unlinkPullRequest(viewed, pr.number) : linkPullRequest(viewed, pr.repo.path, pr.number));
+    setLinking(false);
+  };
+  const place = viewed?.startsWith('workstream:') ? 'Workstream' : '对话';
   return (
     <div className="wrp-pr" role="group" aria-label={`PR #${pr.number}`}>
       <button type="button" className="wrp-pr-main" title={`${pr.title}\n在浏览器中打开 ${pr.repo.path}#${pr.number}`} onClick={() => open(pr.url)}>
@@ -97,6 +118,14 @@ export function BranchPullRequest({ cwd, branch, revision }: {
         <span data-tone={state.tone}>{state.label}</span>
         {checks && <span data-tone={checks.tone}>{checks.label}</span>}
         {review && <span>{review}</span>}
+        {viewed && (
+          <button
+            type="button" className="wrp-link wrp-pr-link" disabled={linking} onClick={() => void changeLink()}
+            title={linked ? `这个 PR 已关联当前${place}` : link ? `当前${place}已关联 #${link.number}，会改为这个 PR` : `在侧栏的${place}上显示这个 PR 的状态`}
+          >
+            {linked ? '取消关联' : `关联到当前${place}`}
+          </button>
+        )}
       </div>
     </div>
   );

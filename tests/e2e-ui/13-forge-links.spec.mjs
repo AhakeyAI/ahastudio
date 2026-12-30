@@ -1,0 +1,142 @@
+// Golden path 13: a pull request on the conversation it belongs to. Only Electron's network is replaced, so linking,
+// storage, watching and the sidebar are the app's own.
+
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { addFolderViaUi, dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { installMockCodex } from './support/mock-codex.mjs';
+import { initProfile } from './support/profile.mjs';
+
+const BRANCHES = { 'feat/demo': 7, 'feat/tree': 8 };
+
+/** Answers api.github.com from `globalThis.__pulls`; the window counts as focused, whatever is in front of it. */
+const fakeGitHub = (launch, pulls) => launch.electronApp.evaluate(({ net, BrowserWindow }, [branches, seed]) => {
+  const { EventEmitter } = process.getBuiltinModule('node:events');
+  const { Readable } = process.getBuiltinModule('node:stream');
+  globalThis.__pulls = seed;
+  const real = net.request.bind(net);
+  const node = (number) => {
+    const { title, state, checks } = globalThis.__pulls[number];
+    const count = [{ state: checks, count: 1 }];
+    return {
+      title, state, url: `https://github.com/octo/demo/pull/${number}`, isDraft: false, headRefOid: 'a'.repeat(40), baseRefName: 'main', reviewDecision: null,
+      reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: checks, contexts: { totalCount: 1, checkRunCountsByState: count, statusContextCountsByState: [], nodes: [] } } } }] },
+      body: '', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', additions: 1, deletions: 0, changedFiles: 1, mergeable: 'MERGEABLE',
+      headRefName: Object.keys(branches).find((name) => branches[name] === number), author: { login: 'octo' }, headRepository: { nameWithOwner: 'octo/demo' },
+      labels: { nodes: [] }, reviewRequests: { nodes: [] }, latestReviews: { nodes: [] }, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    };
+  };
+  const reply = ({ variables }) => {
+    const repository = { nameWithOwner: 'octo/demo', parent: null };
+    if (variables.number) return { ...repository, pullRequest: node(variables.number) };
+    const number = branches[variables.branch];
+    const nodes = number ? [{ number, headRefOid: 'a'.repeat(40), headRepository: { nameWithOwner: 'octo/demo' } }] : [];
+    return { ...repository, open: { nodes }, done: { nodes: [] } };
+  };
+  net.request = (options) => {
+    if (!String(options?.url).startsWith('https://api.github.com/')) return real(options);
+    const request = new EventEmitter();
+    request.setHeader = () => {};
+    request.abort = () => {};
+    request.end = (body) => setImmediate(() => {
+      const response = Readable.from([Buffer.from(JSON.stringify({ data: { repository: reply(JSON.parse(body)) } }))]);
+      request.emit('response', Object.assign(response, { statusCode: 200, headers: { 'content-type': 'application/json' } }));
+    });
+    return request;
+  };
+  BrowserWindow.getFocusedWindow = () => BrowserWindow.getAllWindows()[0] ?? null;
+}, [BRANCHES, pulls]);
+
+spec('13-forge-links', 'a pull request linked to a conversation stays on its sidebar row', async (t, ctx) => {
+  installMockCodex(ctx);
+  ctx.env.GH_TOKEN = 'test-token';
+  const shot = async (page, name) => {
+    if (!process.env.AHA_E2E_SHOTS) return;
+    mkdirSync(process.env.AHA_E2E_SHOTS, { recursive: true });
+    await page.screenshot({ path: join(process.env.AHA_E2E_SHOTS, `${name}.png`) });
+  };
+  const repo = join(ctx.root, 'repo');
+  const tree = join(ctx.root, 'tree');
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(join(repo, 'README.md'), '# demo\n');
+  for (const args of [
+    ['init', '-b', 'feat/demo'], ['config', 'user.name', 'Aha E2E'], ['config', 'user.email', 'e2e@example.invalid'], ['config', 'commit.gpgsign', 'false'],
+    ['add', '-A'], ['commit', '-m', 'chore: initial'], ['remote', 'add', 'origin', 'https://github.com/octo/demo.git'], ['worktree', 'add', tree, '-b', 'feat/tree'],
+  ]) await git(ctx, args, repo);
+  await initProfile(ctx.userData);
+
+  const pulls = {
+    7: { title: 'Show linked pull requests', state: 'OPEN', checks: 'SUCCESS' },
+    8: { title: 'Work in its own tree', state: 'OPEN', checks: 'PENDING' },
+  };
+  let launch = await launchApp(ctx, { label: 'first' });
+  let { page } = launch;
+  page.setDefaultTimeout(15_000);
+  await page.locator('.wl').waitFor({ state: 'visible', timeout: 30_000 });
+  await fakeGitHub(launch, pulls);
+  const native = dialogs(launch);
+  const converse = async (folder, name, message) => {
+    await native.nextOpenDialog({ filePaths: [folder] });
+    await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
+    await addFolderViaUi(page);
+    await page.locator('.terminal-directory-row.is-selected', { hasText: name }).waitFor();
+    await page.keyboard.press('ControlOrMeta+n');
+    const composer = page.getByRole('textbox', { name: '消息', exact: true });
+    await composer.waitFor({ state: 'visible', timeout: 30_000 });
+    await composer.click();
+    await composer.fill(message);
+    await page.keyboard.press('Enter');
+  };
+  const row = () => page.locator('.terminal-session-wrap', { hasText: 'main checkout' }).first();
+  const chip = () => row().locator('.forge-chip');
+
+  await converse(repo, 'repo', 'main checkout');
+  await row().waitFor({ timeout: 30_000 });
+  await page.getByRole('button', { name: /Git、文件与工作/ }).first().click();
+  const bar = page.locator('.workspace-right-panel .wrp-pr');
+  await bar.getByText('Show linked pull requests').waitFor({ timeout: 30_000 });
+  assert.equal(await chip().count(), 0, 'the main checkout is not linked by its branch');
+
+  await bar.getByRole('button', { name: '关联到当前对话' }).click();
+  await chip().getByText('#7').waitFor();
+  assert.equal(await chip().getAttribute('data-tone'), 'success');
+  await bar.getByRole('button', { name: '取消关联' }).waitFor();
+  await shot(page, '01-linked');
+
+  // The checks fail on GitHub: row and panel follow on their own.
+  await launch.electronApp.evaluate(({ app, BrowserWindow }) => {
+    globalThis.__pulls[7].checks = 'FAILURE';
+    app.emit('browser-window-focus', {}, BrowserWindow.getAllWindows()[0]);
+  });
+  await waitFor('the chip turns red', async () => (await chip().getAttribute('data-tone')) === 'danger', { timeoutMs: 40_000 });
+  await bar.getByText('1 项检查失败').waitFor();
+
+  // A conversation alone in a worktree gets its pull request from the branch.
+  await converse(tree, 'tree', 'own worktree');
+  const own = () => page.locator('.terminal-session-wrap', { hasText: 'own worktree' }).first().locator('.forge-chip');
+  await own().getByText('#8').waitFor({ timeout: 40_000 });
+  assert.equal(await own().getAttribute('data-tone'), 'warning');
+  await shot(page, '02-worktree');
+
+  // Another branch in the main checkout changes nothing, and neither does a restart.
+  await git(ctx, ['switch', '-c', 'other'], repo);
+  await quitApp(launch);
+  launch = await launchApp(ctx, { label: 'second' });
+  ({ page } = launch);
+  page.setDefaultTimeout(15_000);
+  await fakeGitHub(launch, { ...pulls, 7: { ...pulls[7], state: 'MERGED' } });
+  await chip().getByText('#7').waitFor({ timeout: 30_000 });
+  await waitFor('the merged state arrives', async () => (await chip().getAttribute('data-tone')) === 'accent', { timeoutMs: 40_000 });
+  await own().getByText('#8').waitFor({ timeout: 40_000 });
+
+  await row().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '在 GitHub 打开 PR #7' }).waitFor();
+  await shot(page, '03-menu');
+  await page.getByRole('menuitem', { name: '取消关联 PR #7' }).click();
+  await waitFor('the chip is gone', async () => (await chip().count()) === 0);
+
+  await quitApp(launch);
+  await leakCheck(ctx);
+});

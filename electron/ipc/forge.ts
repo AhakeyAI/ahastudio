@@ -1,13 +1,15 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { toFailure, type ForgeService } from '../forge/forge-service.js';
-import type { ForgeFailure } from '../forge/forge-types.js';
+import type { ForgeFailure, ForgeLinkOwner } from '../forge/forge-types.js';
+import type { ForgeWatch } from '../forge/forge-watch.js';
 import { fromTopFrame, senderIdOf } from './validators.js';
 
 export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
 
 export interface ForgeIpcDeps {
   service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus' | 'pullRequests' | 'pullRequest' | 'pullRequestFiles'>;
+  watch: Pick<ForgeWatch, 'view' | 'snapshot' | 'seen' | 'linkByNumber' | 'unlink'>;
   isMainWindow(webContentsId: number): boolean;
   /** The main window or the standalone settings window. */
   isAppWindow(webContentsId: number): boolean;
@@ -19,6 +21,7 @@ const HOST = z.string().min(1).max(255);
 // The name becomes part of a request path, so dot segments are refused.
 const REPO = z.string().max(200).regex(/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/);
 const NUMBER = z.number().int().positive().max(2_147_483_647);
+const OWNER = z.string().max(256).regex(/^(?:session|workstream):./).transform(owner => owner as ForgeLinkOwner);
 const LIST = z.object({
   sections: z.array(z.enum(['mine', 'requested', 'team'])).min(1).max(3).refine(list => new Set(list).size === list.length),
   text: z.string().max(200),
@@ -27,7 +30,7 @@ const LIST = z.object({
 }).strict().refine(query => !query.cursor || query.sections.length === 1);
 
 /** Person-only. A token goes in through `save-token` and never comes back out. */
-export function registerForgeIpc({ service, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
+export function registerForgeIpc({ service, watch, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
   const channels: string[] = [];
   const handle = <T extends z.ZodTypeAny>(
     channel: string, allowed: (id: number) => boolean, schema: T, run: (input: z.infer<T>) => Promise<unknown>,
@@ -57,10 +60,24 @@ export function registerForgeIpc({ service, isMainWindow, isAppWindow, credentia
     await service.deleteToken(host);
     credentialsChanged();
   });
-  handle('forge:branch-status', isMainWindow, z.object({ cwd: z.string().min(1).max(4096) }).strict(), ({ cwd }) => service.branchStatus(cwd));
+  handle('forge:branch-status', isMainWindow, z.object({ cwd: z.string().min(1).max(4096) }).strict(), async ({ cwd }) => {
+    const status = await service.branchStatus(cwd);
+    if (status.kind === 'pull-request') watch.seen(status.pullRequest);
+    return status;
+  });
   handle('forge:pull-requests', isMainWindow, LIST, query => service.pullRequests(query));
-  handle('forge:pull-request', isMainWindow, z.object({ repo: REPO, number: NUMBER }).strict(), ({ repo, number }) => service.pullRequest(repo, number));
+  handle('forge:pull-request', isMainWindow, z.object({ repo: REPO, number: NUMBER }).strict(), async ({ repo, number }) => {
+    const detail = await service.pullRequest(repo, number);
+    watch.seen(detail.summary);
+    return detail;
+  });
   handle('forge:pull-request-files', isMainWindow, z.object({ repo: REPO, number: NUMBER, page: z.number().int().min(1).max(30) }).strict(),
     ({ repo, number, page }) => service.pullRequestFiles(repo, number, page));
+  handle('forge:links', isMainWindow, z.object({ viewed: OWNER.nullable() }).strict(), async ({ viewed }) => {
+    watch.view(viewed);
+    return watch.snapshot();
+  });
+  handle('forge:link', isMainWindow, z.object({ owner: OWNER, repo: REPO, number: NUMBER }).strict(), ({ owner, repo, number }) => watch.linkByNumber(owner, repo, number));
+  handle('forge:unlink', isMainWindow, z.object({ owner: OWNER }).strict(), ({ owner }) => watch.unlink(owner));
   return () => { for (const channel of channels) ipcMain.removeHandler(channel); };
 }

@@ -27,7 +27,7 @@ type Access = { domain: Domain; write: boolean };
 const appWrites = new Set<keyof AppState>([
   'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
   'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
-  'saveWidget', 'saveWidgetState', 'deleteWidgets', 'saveForgeSecret', 'deleteForgeSecret',
+  'saveWidget', 'saveWidgetState', 'deleteWidgets', 'saveForgeSecret', 'deleteForgeSecret', 'saveForgeLink',
 ]);
 const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
 const orchestrationWrites = new Set<keyof OrchestrationState>([
@@ -227,6 +227,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
     const appState: AppState = {
       readSettings: operation('readSettings'), saveSettings: operation('saveSettings'),
       readForgeSecrets: operation('readForgeSecrets'), saveForgeSecret: operation('saveForgeSecret'), deleteForgeSecret: operation('deleteForgeSecret'),
+      readForgeLinks: operation('readForgeLinks'), saveForgeLink: operation('saveForgeLink'),
       readWorkspace: operation('readWorkspace'), saveWorkspace: operation('saveWorkspace'),
       readSetup: operation('readSetup'), saveSetup: operation('saveSetup'), trustSetup: operation('trustSetup'),
       projects: operation('projects'), saveProject: operation('saveProject'),

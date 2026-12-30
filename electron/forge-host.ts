@@ -4,18 +4,21 @@ import { ForgeHttp } from './forge/forge-http.js';
 import { ForgeService } from './forge/forge-service.js';
 import { ForgeStore, type ForgeSecretPort } from './forge/forge-store.js';
 import { ForgeError } from './forge/forge-types.js';
+import { ForgeWatch, type ForgeLinkStorage, type ForgeWatchDeps } from './forge/forge-watch.js';
 import { GitHubAdapter } from './forge/github-adapter.js';
 import { forgeFetch } from './forge-fetch.js';
+import { inspectGitRepo } from './git/git-service.js';
 import { isStateIpcStopping, trackStateWrite } from './ipc/validators.js';
 import { decryptString, encryptString } from './store.js';
 
+// Only the write itself holds up a shutdown, not the GitHub check before it.
+const write = (work: () => Promise<unknown>) => {
+  if (isStateIpcStopping()) return Promise.reject(new ForgeError('cancelled', '应用正在退出'));
+  return trackStateWrite(work);
+};
+
 /** Fills the ports of `electron/forge/` with the Profile, the system encryption and Chromium's network. */
 export function createForgeService(db: ForgeSecretPort): ForgeService {
-  // Only the write itself holds up a shutdown, not the GitHub check before it.
-  const write = (work: () => Promise<unknown>) => {
-    if (isStateIpcStopping()) return Promise.reject(new ForgeError('cancelled', '应用正在退出'));
-    return trackStateWrite(work);
-  };
   const store = new ForgeStore({
     readForgeSecrets: () => db.readForgeSecrets(),
     saveForgeSecret: secret => write(() => db.saveForgeSecret(secret)),
@@ -24,4 +27,15 @@ export function createForgeService(db: ForgeSecretPort): ForgeService {
   const credentials = new ForgeCredentials(store);
   registerSecretProvider(() => credentials.secrets());
   return new ForgeService(store, credentials, new GitHubAdapter(new ForgeHttp(forgeFetch)));
+}
+
+export function createForgeWatch(db: ForgeLinkStorage, service: ForgeService, app: Pick<ForgeWatchDeps, 'exists' | 'conversations' | 'awake' | 'changed'>): ForgeWatch {
+  return new ForgeWatch({
+    ...app, service,
+    storage: { readForgeLinks: () => db.readForgeLinks(), saveForgeLink: input => write(() => db.saveForgeLink(input)) },
+    checkout: async cwd => {
+      const repo = await inspectGitRepo(cwd);
+      return repo.ok && repo.rootPath ? { root: repo.rootPath, linked: repo.gitDir !== repo.commonDir } : null;
+    },
+  });
 }

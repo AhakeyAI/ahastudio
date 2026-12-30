@@ -21,6 +21,7 @@ const objectivePrefix = 'objective:';
 const trustPrefix = 'person-trust:';
 const deliveriesPrefix = 'git-deliveries:';
 const templatePrefix = 'workstream-template:';
+const forgeLinkPrefix = 'forge:link:';
 // One HTML widget: its record, its state, and one document per version (big ones are read alone).
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
@@ -243,6 +244,18 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = deliveriesPrefix + workstreamId;
       immediate(db, () => {
         if (entries.length) save(domain, read(domain).revision, { entries });
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    /** The pull request of a conversation or Workstream (`owner`): the reference only. */
+    readForgeLinks(): { owner: string; link: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(forgeLinkPrefix.length, forgeLinkPrefix)
+        .map(row => ({ owner: String(row.domain).slice(forgeLinkPrefix.length), link: parse<Json>(row.payload) }));
+    },
+    saveForgeLink({ owner, link }: { owner: string; link: Json | null }) {
+      const domain = forgeLinkPrefix + owner;
+      immediate(db, () => {
+        if (link) save(domain, read(domain).revision, link);
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

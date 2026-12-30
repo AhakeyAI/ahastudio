@@ -8,7 +8,8 @@ import type { ForgeStore } from './forge-store.js';
 import type { GitHubAdapter } from './github-adapter.js';
 import {
   ForgeError, GITHUB_HOST, type ForgeAccount, type ForgeBranchStatus, type ForgeCreateOutcome, type ForgeCreatePlan, type ForgeCredential, type ForgeFailure,
-  type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery,
+  type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery, type ForgePullRequestRef,
+  type ForgePullRequestSummary,
 } from './forge-types.js';
 
 export interface ForgeServicePorts {
@@ -78,6 +79,11 @@ export class ForgeService {
 
   pullRequest(repo: string, number: number): Promise<ForgePullRequestDetail> {
     return this.read(['detail', repo, number], call => this.github.detail(repo, number, call));
+  }
+
+  /** The short state of a known pull request, for watching it. */
+  pullRequestSummary(ref: ForgePullRequestRef): Promise<ForgePullRequestSummary> {
+    return this.read(['summary', ref.repo.path, ref.number], call => this.github.pullRequest(ref, call));
   }
 
   pullRequestFiles(repo: string, number: number, page: number): Promise<ForgeFilePage> {

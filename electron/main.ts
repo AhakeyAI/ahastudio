@@ -1,4 +1,4 @@
-import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
+import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, net, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { WorkstreamDeliveries } from './workstream/workstream-deliveries.js';
 import { PersonTrust, installPersonTrust } from './shared/person-trust.js';
@@ -32,7 +32,7 @@ import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
-import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
+import { notifyGitRefresh, onGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
 import { registerAppUpdateIpc } from './ipc/app-update.js';
@@ -72,7 +72,7 @@ import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_TOOL_NAMES } from './widge
 import { WidgetStore } from './widgets/widget-store.js';
 import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
-import { createForgeService } from './forge-host.js';
+import { createForgeService, createForgeWatch } from './forge-host.js';
 import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
 import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
@@ -1198,6 +1198,19 @@ async function startApp() {
   const forgeChanged = () => {
     for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
   };
+  const forgeWatch = createForgeWatch(db, forge, {
+    exists: (owner) => {
+      const id = owner.slice(owner.indexOf(':') + 1);
+      return owner.startsWith('session:') ? Boolean(openConversation(id)) : Boolean(workstreamStore.getWorkstream(id));
+    },
+    conversations: () => agentSessions.list().filter((info) => info.status !== 'closed').map(({ id, cwd, sessionRole }) =>
+      ({ id, cwd, plain: sessionRole !== 'orchestrator' && sessionRole !== 'member' })),
+    awake: () => BrowserWindow.getFocusedWindow() !== null && net.isOnline(),
+    changed: (links) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('forge:links-changed', links); },
+  });
+  const forgetForgeLink = (owner: Parameters<typeof forgeWatch.forget>[0]) =>
+    void forgeWatch.forget(owner).catch((error) => console.warn('[forge] a deleted conversation or Workstream kept its pull request link:', error));
+  const offForgeWorkstreams = workstreamStore.onChanged((id, reason) => { if (reason === 'workstream:deleted') forgetForgeLink(`workstream:${id}`); });
   // The person's plain conversations submit pull requests when asked to; the host checks who asked.
   const pullRequests = createForgeMcp({
     service: forge, secrets: () => forge.secrets(),
@@ -1208,7 +1221,11 @@ async function startApp() {
     },
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     // GitHub's lookup by branch may miss a pull request created a moment ago.
-    created: () => { forgeChanged(); setTimeout(forgeChanged, 4_000).unref(); },
+    created: (sessionId, pullRequest) => {
+      void forgeWatch.link(`session:${sessionId}`, pullRequest).catch((error) => console.warn('[forge] a created pull request was not linked:', error));
+      forgeChanged();
+      setTimeout(forgeChanged, 4_000).unref();
+    },
   });
   controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(swarmControlMount(swarmService)))));
   controlPlane.mount(brain.extend(widgets.extend(workstreamControlMount(workstreamService))));
@@ -1365,7 +1382,10 @@ async function startApp() {
     brainMemory: memoryEnabled,
     brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
     turnNote: (sessionId) => widgets.errorNote(sessionId),
-    onSessionRemoved: (sessionId) => { void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error)); },
+    onSessionRemoved: (sessionId) => {
+      void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error));
+      forgetForgeLink(`session:${sessionId}`);
+    },
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1386,6 +1406,7 @@ async function startApp() {
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   void widgetStore.sweep().catch((error) => console.warn('[widgets] sweep failed:', error));
+  void forgeWatch.load().then(() => forgeWatch.tick()).catch((error) => console.warn('[forge] pull request links were not read:', error));
   protocol.handle(WIDGET_SCHEME, (request) => widgetFrames.page(request.url));
   mainPageGone = () => widgetFrames.closeAll();
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
@@ -2158,12 +2179,15 @@ async function startApp() {
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
   const disposeForgeIpc = registerForgeIpc({
-    service: forge,
+    service: forge, watch: forgeWatch,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     isAppWindow: isAppWindowSender,
-    credentialsChanged: forgeChanged,
+    credentialsChanged: () => { forgeWatch.reset(); forgeChanged(); },
   });
-  disposeForge = () => { disposeForgeIpc(); forge.dispose(); };
+  // How often each one is really read is up to the watch; this only asks it.
+  const forgeTicks = setInterval(() => void forgeWatch.tick(), 5_000);
+  const offForgeRefresh = onGitRefresh(() => forgeWatch.nudge());
+  disposeForge = () => { clearInterval(forgeTicks); offForgeRefresh(); offForgeWorkstreams(); disposeForgeIpc(); forge.dispose(); };
   registerOnboardingIpc({
     host: onboarding,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,

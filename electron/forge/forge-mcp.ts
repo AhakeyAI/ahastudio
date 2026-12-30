@@ -7,7 +7,7 @@ import { isWidgetMessage } from '../agent-runtime/widget-message.js';
 import { FULL_GIT_OID, validateGitRefName } from '../git/git-exec.js';
 import { planProblem, readChanges } from './forge-create.js';
 import { toFailure, type ForgeService } from './forge-service.js';
-import type { ForgeCreatedPullRequest, ForgeCreatePlan } from './forge-types.js';
+import { GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgePullRequestRef } from './forge-types.js';
 
 export const PULL_REQUEST_CHECK = 'PullRequestCheck';
 export const PULL_REQUEST_CREATE = 'PullRequestCreate';
@@ -67,7 +67,7 @@ export interface ForgeMcpDeps {
   conversation: (sessionId: string) => { cwd: string; readOnly: boolean } | null;
   turn: (sessionId: string) => { origin: string; prompt: string } | null;
   secrets: () => readonly string[];
-  created: () => void;
+  created: (sessionId: string, pullRequest: ForgePullRequestRef) => void;
 }
 
 interface AnyCaller { brainSessionId?: string; workstreamId?: string; role?: string; sessionId?: string | null }
@@ -109,7 +109,7 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     };
   }
 
-  async function create(cwd: string, raw: unknown) {
+  async function create({ id, cwd }: { id: string; cwd: string }, raw: unknown) {
     const { base, repo, remote, commit, title, body, draft } = args[PULL_REQUEST_CREATE].parse(raw ?? {});
     const text = `${title}\n${body}`;
     if (CREDENTIAL.test(text) || deps.secrets().some(secret => secret && text.includes(secret))) {
@@ -127,7 +127,9 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     });
     switch (outcome.kind) {
       case 'created': case 'existing':
-        deps.created();
+        deps.created(id, {
+          repo: { host: GITHUB_HOST, path: outcome.pullRequest.repo }, number: outcome.pullRequest.number, headRepo: plan.head.repo, headBranch: plan.head.branch,
+        });
         return {
           status: outcome.kind, ...shown(outcome.pullRequest), ...about(plan), ...(outcome.warning ? { warning: outcome.warning } : {}),
           ...(outcome.kind === 'existing' ? { note: 'The branch already had this open pull request. It has the current commits; its title and description were left as they are.' } : {}),
@@ -144,7 +146,7 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
     try {
       if (tool === PULL_REQUEST_CHECK) return await check(own.cwd, raw);
       const refused = refusal(own.id, own.readOnly);
-      return refused ? { status: 'refused', error: refused } : await create(own.cwd, raw);
+      return refused ? { status: 'refused', error: refused } : await create(own, raw);
     } catch (error) {
       if (error instanceof z.ZodError) return { status: 'invalid', error: error.issues.map(issue => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ').slice(0, 1_000) };
       const { code, message, url } = toFailure(error);

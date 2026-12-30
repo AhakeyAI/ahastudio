@@ -1,4 +1,4 @@
-import type { ForgeCredentialSource, ForgeFailure, ForgePullRequestSummary } from '../types';
+import type { ForgeCredentialSource, ForgeFailure, ForgeLinkedPullRequest, ForgePullRequestSummary } from '../types';
 
 export type ForgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent';
 
@@ -31,6 +31,23 @@ export function reviewLabel(pr: Pick<ForgePullRequestSummary, 'reviewDecision' |
     ? `${pr.unresolvedThreads}${pr.unresolvedIncomplete ? '+' : ''} 条未解决`
     : pr.unresolvedIncomplete ? '可能还有未解决评论' : '';
   return [decision, threads].filter(Boolean).join(' · ');
+}
+
+/** How a linked pull request looks where only its number fits: the most pressing thing gives the colour. */
+export function linkedPullRequestLook({ repo, number, pullRequest: pr, failure }: ForgeLinkedPullRequest): { tone: ForgeTone; title: string } {
+  const stale = failure ? `${pr ? '状态可能已过时：' : ''}${failureText(failure)}` : '';
+  if (!pr) return { tone: 'neutral', title: [`${repo}#${number}`, stale].filter(Boolean).join('\n') };
+  const state = pullRequestStateLabel(pr);
+  const checks = checksLabel(pr);
+  const review = reviewLabel(pr);
+  const tone = pr.state !== 'open' ? state.tone
+    : checks?.tone === 'danger' ? 'danger' : pr.reviewDecision === 'changes_requested' ? 'warning' : checks?.tone ?? state.tone;
+  return { tone, title: [`${repo}#${number} ${pr.title}`, [state.label, checks?.label, review].filter(Boolean).join(' · '), stale].filter(Boolean).join('\n') };
+}
+
+/** Links are kept as GitHub spells the name; what was typed or read from a remote may differ in case. */
+export function isLinkTo(link: ForgeLinkedPullRequest | undefined, repo: string, number: number): boolean {
+  return link?.number === number && link.repo.toLowerCase() === repo.toLowerCase();
 }
 
 /** The failure as one sentence, with the time the host will answer again when it named one. */
