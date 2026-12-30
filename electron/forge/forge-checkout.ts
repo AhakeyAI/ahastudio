@@ -12,20 +12,49 @@ export interface ForgeCheckout { cwd: string; created: boolean }
 
 const FETCH_MS = 120_000;
 
+const opening = new Map<string, Promise<ForgeCheckout>>();
+
+/** Two clicks at once would both add the same worktree; the second takes the first one's answer. */
+function once(key: string, open: () => Promise<ForgeCheckout>): Promise<ForgeCheckout> {
+  let running = opening.get(key);
+  if (!running) {
+    running = open().finally(() => opening.delete(key));
+    opening.set(key, running);
+  }
+  return running;
+}
+
 /** `folders`: where the person works; the first one that belongs to the repository of the branch is used. */
-export async function openCheckout({ repo, headRepo, headBranch, number }: ForgePullRequestRef, folders: readonly string[]): Promise<ForgeCheckout> {
+export function openCheckout(pr: ForgePullRequestRef, folders: readonly string[]): Promise<ForgeCheckout> {
+  return once(`pr:${pr.headRepo.toLowerCase()}:${pr.headBranch}`, () => checkOut(pr, folders));
+}
+
+/** The worktree of an issue's branch: the one it has already, or a new one from the repository's default branch. */
+export function openIssueCheckout(issue: Pick<ForgeIssueDetail, 'repo' | 'number' | 'title' | 'defaultBranch'>, folders: readonly string[]): Promise<ForgeCheckout> {
+  return once(`issue:${issue.repo.toLowerCase()}:${issue.number}`, () => checkOutIssue(issue, folders));
+}
+
+async function checkOut({ repo, headRepo, headBranch, number }: ForgePullRequestRef, folders: readonly string[]): Promise<ForgeCheckout> {
   const branch = validateGitRefName(headBranch);
   if (!branch) throw new ForgeError('git_error', '分支名无效');
   const { cwd, remote } = await findRepository(headRepo, repo.path, folders);
   const { held, place } = await placeFor(cwd, name => name === branch, `pr-${number}`);
   if (held) return held;
   await fetchBranch(cwd, remote, branch);
-  const local = await readGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]) !== null;
-  return addAt(cwd, place, local ? { branch } : { newBranch: branch, startPoint: `${remote}/${branch}` });
+  const local = await readGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+  if (local !== null) await fastForward(cwd, branch, local.trim(), `refs/remotes/${remote}/${branch}`);
+  return addAt(cwd, place, local !== null ? { branch } : { newBranch: branch, startPoint: `${remote}/${branch}` });
 }
 
-/** The worktree of an issue's branch: the one it has already, or a new one from the repository's default branch. */
-export async function openIssueCheckout(issue: Pick<ForgeIssueDetail, 'repo' | 'number' | 'title' | 'defaultBranch'>, folders: readonly string[]): Promise<ForgeCheckout> {
+/** A branch left over from an earlier look is brought up to date; one with commits of its own is left as it is. */
+async function fastForward(cwd: string, branch: string, from: string, tracking: string): Promise<void> {
+  const to = (await readGit(cwd, ['rev-parse', '--verify', '--quiet', `${tracking}^{commit}`]))?.trim();
+  if (!to || to === from || await readGit(cwd, ['merge-base', '--is-ancestor', from, to]) === null) return;
+  // Only reached for a branch no worktree holds, and only if it has not moved meanwhile.
+  await runGitCommand(['update-ref', `refs/heads/${branch}`, to, from], { cwd });
+}
+
+async function checkOutIssue(issue: Pick<ForgeIssueDetail, 'repo' | 'number' | 'title' | 'defaultBranch'>, folders: readonly string[]): Promise<ForgeCheckout> {
   const { cwd, remote } = await findRepository(issue.repo, issue.repo, folders);
   const { held, place } = await placeFor(cwd, name => isIssueBranch(name, issue.number), `issue-${issue.number}`);
   if (held) return held;

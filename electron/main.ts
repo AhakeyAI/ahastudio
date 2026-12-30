@@ -18,6 +18,7 @@ import { PERSISTENCE_FATAL_CHANNEL, registerDiagnosticsIpc, type PersistenceFata
 import { CrashBreadcrumbs, recordCrashBreadcrumb, setCrashBreadcrumbs } from './diagnostics/crash-breadcrumbs.js';
 import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger } from './diagnostics/runtime-logger.js';
 import { redactText, registerSecretProvider } from './diagnostics/redaction.js';
+import { plainText } from './forge/forge-log-extractor.js';
 import {
   PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, requireWithinDeadline,
   resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
@@ -2237,7 +2238,7 @@ async function startApp() {
       const repos = workstreamStore.getWorkstream(workstreamId)?.repos ?? [];
       const known = await Promise.all(repos.map(({ rootPath }) => fetchRepositories(rootPath).catch((): string[] => [])));
       const repoId = repos.find((_, index) => known[index].includes(repo.toLowerCase()))?.repoId ?? null;
-      const { taskId, created } = await workstreamService.personImportTask(workstreamId, { title, notes, url, repoId, label: `Issue ${repo}#${number}` });
+      const { taskId, created } = await workstreamService.personImportTask(workstreamId, { title: redactText(plainText(title)), notes, url, repoId, label: `Issue ${repo}#${number}` });
       return { taskId, created, note: created && !repoId ? '这个 Workstream 里没有 Issue 所在的仓库' : null };
     },
     redact: redactText,

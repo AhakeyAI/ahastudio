@@ -19,7 +19,7 @@ export interface CreatePullRequestInput {
   head: ForgeRepoBranch; base: ForgeRepoBranch;
   title: string; body: string; draft: boolean;
   /** Pushes `sourceOid` instead of `syncRemote`. */
-  push?(input: { sourceOid: string; remote: string; branch: string }): Promise<{ ok: true } | { ok: false; error: string }>;
+  push?(input: { sourceOid: string; remote: string; branch: string; defaultBranch?: string | null }): Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 /** GitHub may show a write a moment after it accepted it. */
@@ -72,6 +72,15 @@ export async function remoteRepositories(cwd: string): Promise<Set<string>> {
   return new Set(repos.flatMap(repo => repo && isSupportedForgeHost(repo.host) ? [repo.path.toLowerCase()] : []));
 }
 
+/** The GitHub repository a local branch stands for: the one it tracks, else `origin`, else the only remote. */
+export async function targetRepository(cwd: string, branch: string): Promise<string | null> {
+  const names = (await readGit(cwd, ['remote']) ?? '').split(/\r?\n/).filter(Boolean);
+  const tracked = await readGit(cwd, ['config', '--get', `branch.${branch}.remote`]);
+  const name = tracked && names.includes(tracked) ? tracked : names.includes('origin') ? 'origin' : names.length === 1 ? names[0] : null;
+  const repo = name ? parseForgeRemote(await readGit(cwd, ['remote', 'get-url', name]) ?? '') : null;
+  return repo && isSupportedForgeHost(repo.host) ? repo.path.toLowerCase() : null;
+}
+
 export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, call: Call): Promise<ForgeCreatePlan> {
   const checkout = await readyTarget(input.cwd, input.remote);
   const target = { ...checkout, branch: input.branch ?? checkout.branch };
@@ -101,6 +110,7 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
     head: { ...place, oid: head },
     base,
     defaultBranch: chosen.defaultBranch,
+    headDefaultBranch: onGitHub.defaultBranch,
     baseRepos: candidates.map(({ repo }) => repo),
     push: await pushState(cwd, head, onGitHub.oid),
     // Upstream and push rules say nothing about one commit pushed to one named branch.
@@ -138,8 +148,9 @@ export async function readChanges(cwd: string, forkPoint: string, head: string):
 }
 
 /** Why the pull request cannot be created as planned, or null when it can. */
-export function planProblem({ head, base, push, pushIssue, commits, commitsStale }: ForgeCreatePlan): string | null {
+export function planProblem({ head, base, push, pushIssue, commits, commitsStale, headDefaultBranch }: ForgeCreatePlan): string | null {
   if (head.repo === base.repo && head.branch === base.branch) return '当前分支就是目标分支，请先新建一个分支，或换一个目标分支。';
+  if (push === 'needed' && head.branch === headDefaultBranch) return `提交 PR 不会推送到默认分支 ${head.branch}。请先新建一个分支。`;
   if (push === 'diverged') return 'GitHub 上的分支有本地没有的提交，需要先拉取并处理好。不要强制推送。';
   if (push === 'needed' && pushIssue) return `分支还不能推送：${pushIssue}。`;
   if (commits === 0 && !commitsStale) return `目标分支 ${base.branch} 已经包含这些提交，没有可以提交的内容。`;
@@ -191,8 +202,9 @@ export async function createPullRequest(github: GitHubAdapter, input: CreatePull
 
   let warning: string | undefined;
   if (onGitHub.oid !== target.head) {
+    if (place.branch === onGitHub.defaultBranch) throw new ForgeError('rejected', `不会推送到默认分支 ${place.branch}`);
     const { tracking, upstream, push } = target.targets;
-    const pushed = input.push ? await input.push({ sourceOid: target.head, remote: input.remote, branch: place.branch }) : await ports.push({
+    const pushed = input.push ? await input.push({ sourceOid: target.head, remote: input.remote, branch: place.branch, defaultBranch: onGitHub.defaultBranch }) : await ports.push({
       cwd: input.cwd, identity: input.identity, remote: input.remote, stamp: input.stamp,
       action: upstream && tracking === push ? 'push' : 'publishBranch',
     }, call.signal);

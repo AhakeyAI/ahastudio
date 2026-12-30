@@ -127,7 +127,7 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   // The code review page names the conversation, leads there and back, and manages the link.
   const center = page.getByRole('region', { name: '代码审查' });
   const owners = center.locator('.crv-owners');
-  await page.keyboard.press('ControlOrMeta+Shift+r');
+  await page.keyboard.press('Control+Shift+R');
   await center.getByText('Work in its own tree').first().click();
   await owners.getByRole('button', { name: 'own worktree 按分支' }).waitFor();
   await owners.getByRole('button', { name: '关联到…' }).click();
@@ -150,7 +150,7 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   await page.getByRole('menuitem', { name: /own worktree/ }).click();
   await owners.getByRole('button', { name: 'own worktree', exact: true }).waitFor();
   await own().getByText('#8').waitFor();
-  await page.keyboard.press('ControlOrMeta+Shift+r');
+  await page.keyboard.press('Control+Shift+R');
 
   // Another branch in the main checkout changes nothing, and neither does a restart.
   await git(ctx, ['switch', '-c', 'other'], repo);
@@ -180,7 +180,7 @@ spec('13-forge-links', 'a pull request linked to a conversation stays on its sid
   });
   const workstream = page.locator('.ws-row-wrap').first();
   await workstream.locator('.forge-chip', { hasText: '#8' }).waitFor();
-  await page.keyboard.press('ControlOrMeta+Shift+r');
+  await page.keyboard.press('Control+Shift+R');
   const review = page.getByRole('region', { name: '代码审查' });
   await review.getByText('Work in its own tree').first().click();
   await shot(page, '03b-review-workstream');

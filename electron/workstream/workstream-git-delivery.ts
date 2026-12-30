@@ -159,7 +159,9 @@ export type PullRequestSource = { problem: string } | {
   fixed: boolean;
   base: string;
   note: string | null;
-  push(input: { sourceOid: string; remote: string; branch: string }): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** The remote it was pushed to before. */
+  remote?: string;
+  push(input: { sourceOid: string; remote: string; branch: string; defaultBranch?: string | null }): Promise<{ ok: true } | { ok: false; error: string }>;
 };
 
 export interface WorkstreamDeliveryReview {
@@ -519,6 +521,7 @@ export class WorkstreamGitDelivery {
     const caller = { workstreamId: ws.id, role: 'orchestrator', handle: ORCHESTRATOR_HANDLE, agentId: ws.orchestratorAgentId, sessionId: null, swarmId: null } as WorkstreamCaller;
     return {
       cwd: record.worktreePath, branch: record.remoteBranch ?? record.integrationBranch, fixed: Boolean(record.remoteBranch), base: review.targetBranch,
+      ...(record.remoteBranch && record.remoteIdentity ? { remote: record.remoteIdentity.name } : {}),
       note: review.needsUpdate ? `${review.targetBranch} has newer commits than the integration; the pull request may conflict.` : null,
       push: async (input) => {
         try {

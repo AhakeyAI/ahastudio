@@ -1066,7 +1066,7 @@ export class GitDeliveryEngine {
    * The push behind a pull request the person asked for in this turn. Their request stands in for the ceiling and
    * the remote allowlist, never for a protected branch, the integration HEAD or a branch that is not this integration's.
    */
-  async pushForPullRequest(args: { sourceOid: string; remote: string; branch: string }): Promise<PinnedPushResult> {
+  async pushForPullRequest(args: { sourceOid: string; remote: string; branch: string; defaultBranch?: string | null }): Promise<PinnedPushResult> {
     return withGitScopeLock(this.scopeKey(), async () => {
       const scope = this.ports.scope();
       this.mutable(scope, '推送整合分支');
@@ -1081,20 +1081,24 @@ export class GitDeliveryEngine {
       const branch = shortBranchName(args.branch);
       const identity = await readRemoteIdentity(cwd, args.remote);
       if (!branch || !identity) refuse('operation_rejected', '远程不存在、有多个推送地址，或分支名无效。', { reason: 'remote_unconfirmed' });
-      const defaultBranch = shortBranchName(await resolveRemoteDefaultBranch(cwd, identity.name));
-      if ([shortBranchName(record.targetRef), defaultBranch, ...scope.config?.protectedBranches ?? [], ...scope.config?.allowedTargetBranches ?? []].includes(branch)) {
+      // What GitHub says and what the clone recorded; the latter is missing in a repository that was not cloned.
+      const defaults = [await resolveRemoteDefaultBranch(cwd, identity.name), args.defaultBranch].map(shortBranchName).filter(Boolean);
+      const own = branch === record.integrationBranch || branch === record.remoteBranch;
+      if (!own && !defaults.length) refuse('permission_denied', `无法确认 ${identity.name} 的默认分支，没有推送。`, { reason: 'unconfirmed_destination' });
+      if ([shortBranchName(record.targetRef), ...defaults, ...scope.config?.protectedBranches ?? [], ...scope.config?.allowedTargetBranches ?? []].includes(branch)) {
         refuse('permission_denied', `不能推送到 ${branch}：它是默认分支、受保护分支或交付目标。`, { reason: 'protected_destination' });
       }
       const destinationRef = `refs/heads/${branch}`;
-      if (branch !== record.integrationBranch && branch !== record.remoteBranch) {
+      if (!own) {
         const existing = await remoteBranchOid(cwd, identity.name, destinationRef);
         if (existing === undefined) refuse('operation_rejected', '无法读取远程分支，没有推送。', { reason: 'remote_unconfirmed' });
-        if (existing && existing !== sourceOid) refuse('operation_rejected', `远程已有分支 ${branch}，请换一个名字。`, { reason: 'branch_taken' });
+        if (existing) refuse('operation_rejected', `远程已有分支 ${branch}，请换一个名字。`, { reason: 'branch_taken' });
       }
       const pending: GitPendingAction = {
         operationId: this.newId(), kind: 'push', expectedSourceOid: sourceOid, expectedTargetOid: null, headOid: sourceOid,
         mergeHeadOid: null, startedAt: this.now(), remote: identity.name, destinationRef, branch: record.integrationBranch, remoteUrl: identity.url,
       };
+      const previousBranch = record.remoteBranch;
       const staged = await this.stageIntegration((next) => {
         if (next.pendingAction || next.headOid !== sourceOid) refuse('operation_rejected', '整合状态在检查期间变化了，请重新调用。', { reason: 'stale_integration' });
         next.remoteIdentity = identity;
@@ -1103,7 +1107,14 @@ export class GitDeliveryEngine {
       });
       const result = await pushPinnedCommit({ cwd, remote: identity.name, sourceOid, destinationRef });
       const unknown = !result.ok && result.status === 'unknown';
-      await this.settleIntegration(staged, (next) => { if (!unknown) next.pendingAction = null; }, unknown);
+      await this.settleIntegration(staged, (next) => {
+        if (unknown) return;
+        next.pendingAction = null;
+        // A refused name is not this integration's: the next submission may choose another.
+        if (result.ok) return;
+        if (previousBranch) next.remoteBranch = previousBranch;
+        else delete next.remoteBranch;
+      }, unknown);
       const actor = this.ports.actor();
       if (result.ok) {
         this.ports.clearIssues?.({ kind: 'auth_failed', actorId: actor.agentId });

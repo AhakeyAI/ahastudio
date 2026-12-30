@@ -69,7 +69,8 @@ export class ForgeWatch {
   async load(): Promise<void> {
     await this.alerts.load();
     for (const { owner, link } of await this.deps.storage.readForgeLinks()) {
-      if (!isOwner(owner)) continue;
+      // Linked while this was reading: the newer choice stands.
+      if (!isOwner(owner) || this.links.has(owner)) continue;
       const read = readLink(link);
       if (read && this.deps.exists(owner)) this.links.set(owner, read);
       else await this.deps.storage.saveForgeLink({ owner, link: null });
@@ -101,9 +102,12 @@ export class ForgeWatch {
 
   /** The conversation or Workstream is gone. */
   async forget(owner: ForgeLinkOwner): Promise<void> {
-    if (!this.links.delete(owner)) return;
-    this.publish();
-    await this.deps.storage.saveForgeLink({ owner, link: null });
+    const others = this.derived.filter(({ id }) => owner !== `session:${id}`);
+    const derived = others.length !== this.derived.length;
+    this.derived = others;
+    const linked = this.links.delete(owner);
+    if (linked || derived) this.publish();
+    if (linked) await this.deps.storage.saveForgeLink({ owner, link: null });
   }
 
   /** The pull request a Workstream or conversation was linked to on purpose. */

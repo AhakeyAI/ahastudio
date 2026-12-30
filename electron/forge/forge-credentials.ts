@@ -74,7 +74,8 @@ export class ForgeCredentials {
 
   /** Keeps a token out of the logs from now on. */
   protect(token: string): void {
-    this.seen.add(token);
+    // A stray `GH_TOKEN=a` would otherwise mask that letter everywhere and refuse every description containing it.
+    if (token.length >= 8) this.seen.add(token);
   }
 
   /** Every token used since the app started; an old one may still turn up in a late log line. */

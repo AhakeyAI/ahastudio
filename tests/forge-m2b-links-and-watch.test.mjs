@@ -122,6 +122,18 @@ test('a link taken away stays away, and a missing pull request links nothing', a
   assert.deepEqual([...w.stored.keys()], ['session:alone']);
 });
 
+test('a closed conversation loses the pull request its branch gave it at once', async () => {
+  const w = world();
+  w.pulls.set(5, pr(5));
+  w.branches.set('C:/wt', 5);
+  const watch = w.start();
+  await watch.tick();
+  assert.deepEqual(Object.keys(watch.snapshot()), ['session:alone']);
+  w.sessions = w.sessions.filter(({ id }) => id !== 'alone');
+  await watch.forget('session:alone');
+  assert.deepEqual([watch.snapshot(), w.pushed.at(-1)], [{}, {}]);
+});
+
 test('deleting a conversation or Workstream removes its link, also one that was missed while the app was closed', async () => {
   const w = world();
   w.pulls.set(5, pr(5));

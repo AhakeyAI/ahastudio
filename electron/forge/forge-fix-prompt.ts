@@ -68,7 +68,8 @@ export function buildFixPrompt(detail: ForgePullRequestDetail, { checks, comment
 
   const writers = [
     ...checks.map(({ check, failure }) => () => {
-      const name = check.group ? `${check.group} / ${check.name}` : check.name;
+      // Whoever writes the workflow names the check, at any length.
+      const name = headBytes(check.group ? `${check.group} / ${check.name}` : check.name, 400);
       const head = `## 失败的检查：${name}${check.url ? `\n${check.url}` : ''}\n`;
       const found = failure ? describeFailure(failure, share - Buffer.byteLength(head) - 40, outside) : null;
       const why = !failure ? '这个检查只报告结果，请打开链接查看详情。'

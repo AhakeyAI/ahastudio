@@ -85,7 +85,13 @@ export class ForgeHttp {
         this.remember(cacheKey, cached);
         return cached.text;
       }
-      if (!response.ok) throw failure(response, await readText(response), credential, limitedUntil);
+      if (!response.ok) {
+        const text = await readText(response);
+        // A secondary limit may say nothing but its sentence: back off all the same.
+        let until = limitedUntil;
+        if (!until && response.status === 403 && /secondary rate limit/i.test(text)) this.blocked.set(account, until = now() + DEFAULT_BACKOFF_MS);
+        throw failure(response, text, credential, until);
+      }
       const content = await readBody(response);
       const etag = response.headers.get('etag');
       if (cache && method === 'GET' && etag && typeof content === 'string' && content.length <= MAX_CACHED_CHARS) this.remember(cacheKey, { etag, text: content });
@@ -123,10 +129,12 @@ export class ForgeHttp {
   /** Records how long the host asked to be left alone; returns that time when this response was refused for it. */
   private noteLimits(response: Response, account: string, bucket: string, now: number): number | null {
     const refused = response.status === 403 || response.status === 429;
-    const retryAfter = Number(response.headers.get('retry-after'));
-    if (refused && retryAfter > 0) {
-      this.blocked.set(account, now + retryAfter * 1000);
-      return now + retryAfter * 1000;
+    // Seconds, or the date HTTP also allows.
+    const after = response.headers.get('retry-after') ?? '';
+    const retryAfter = /^\s*\d+\s*$/.test(after) ? now + Number(after) * 1000 : Date.parse(after);
+    if (refused && retryAfter > now) {
+      this.blocked.set(account, retryAfter);
+      return retryAfter;
     }
     if (response.headers.get('x-ratelimit-remaining') === '0') {
       const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
@@ -191,7 +199,6 @@ function failure(response: Response, text: string, { source }: ForgeCredential, 
   const { status } = response;
   if (status === 401) return new ForgeError('unauthorized', `${SOURCE_LABEL[source]} 已失效或被撤销，请更新后重试`, { source });
   if (limitedUntil) return rateLimited(limitedUntil);
-  if (status === 403 && /secondary rate limit/i.test(text)) return rateLimited();
   const sso = response.headers.get('x-github-sso');
   if (status === 403 && sso) {
     const url = /url=(https:\/\/github\.com\/[^\s;,]+)/.exec(sso)?.[1];

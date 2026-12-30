@@ -87,6 +87,8 @@ test('credentials: app token, then GH_TOKEN, GITHUB_TOKEN and gh; every one is k
   assert.deepEqual(order, [['app', token('app')], ['GH_TOKEN', token('env1')], ['GITHUB_TOKEN', token('env2')], ['gh', token('gh')], ['gh', token('gh')]]);
   assert.equal(ghCalls, 1, 'gh is not started again within a minute');
   assert.deepEqual(credentials.secrets(), ['app', 'env1', 'env2', 'gh'].map(token));
+  credentials.protect('a');
+  assert.equal(credentials.secrets().length, 4, 'a value that short would mask ordinary text');
 });
 
 test('credentials: an unreadable or malformed earlier source stops the search; a gh failure is not remembered', async () => {
@@ -169,6 +171,14 @@ test('http: rate limits pause requests until the host allows them again', async 
 
   reply = () => json({}, { status: 429 });
   await assert.rejects(rest('d'), fails('rate_limited', { retryAt: now + 60_000 }));
+
+  reply = () => json({ message: 'You have exceeded a secondary rate limit.' }, { status: 403 });
+  await assert.rejects(rest('e'), fails('rate_limited', { retryAt: now + 60_000 }));
+  reply = () => json({ ok: 1 });
+  await assert.rejects(graphql('e'), fails('rate_limited'));
+
+  reply = () => json({}, { status: 429, headers: { 'retry-after': new Date(now + 90_000).toUTCString() } });
+  await assert.rejects(rest('f'), fails('rate_limited', { retryAt: Math.floor((now + 90_000) / 1000) * 1000 }));
 });
 
 test('http: failures are told apart, and none of them quotes the response or the token', async () => {

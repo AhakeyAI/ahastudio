@@ -6,7 +6,7 @@ import { pushState, readGit, readyTarget, type CreatePullRequestInput, type Push
 import { ForgeError, type ForgePullRequestSummary, type ForgePushState } from './forge-types.js';
 
 /** A checkout, or the integration of a Workstream: that one names its branch on GitHub and brings its own push. */
-export type FixSource = { problem: string } | { cwd: string; branch?: string; push?: NonNullable<CreatePullRequestInput['push']> };
+export type FixSource = { problem: string } | { cwd: string; branch?: string; remote?: string; push?: NonNullable<CreatePullRequestInput['push']> };
 
 export async function readPushState(source: FixSource, pr: ForgePullRequestSummary): Promise<ForgePushState> {
   return (await inspect(source, pr)).state;
@@ -29,7 +29,7 @@ async function inspect(source: FixSource, pr: ForgePullRequestSummary): Promise<
   if (pr.state !== 'open') return blocked('这个 PR 已经关闭或合并。');
   let target: Awaited<ReturnType<typeof readyTarget>>;
   try {
-    target = await readyTarget(source.cwd);
+    target = await readyTarget(source.cwd, source.remote);
   } catch (error) {
     if (error instanceof ForgeError) return blocked(`${error.message}。`);
     throw error;

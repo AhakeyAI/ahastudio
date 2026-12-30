@@ -10,6 +10,8 @@ const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
 
 /** The bridge opens links for the main window only; the settings window hands them on itself. */
 async function openPage(url: string) {
+  // `openLink` also opens local paths.
+  if (!/^https?:\/\//i.test(url)) return;
   const opened = await window.vibeMeet.shellPty.openLink?.({ target: url }).catch(() => null);
   if (!opened?.ok) window.open(url);
 }

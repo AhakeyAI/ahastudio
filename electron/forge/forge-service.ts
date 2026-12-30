@@ -1,7 +1,7 @@
 import type { MergedPullRequest } from '../git/git-merge-proof.js';
 import { syncRemote } from '../git/git-remotes.js';
 import {
-  branchTarget, createPlan, createPullRequest, remoteRepositories, type CreatePlanInput, type CreatePullRequestInput, type PushBranch,
+  branchTarget, createPlan, createPullRequest, remoteRepositories, targetRepository, type CreatePlanInput, type CreatePullRequestInput, type PushBranch,
 } from './forge-create.js';
 import { cleanForgeToken, type ForgeCredentials } from './forge-credentials.js';
 import { isSupportedForgeHost } from './forge-remote.js';
@@ -149,7 +149,8 @@ export class ForgeService {
 
   /**
    * The pull request as proof that its branch was delivered: read now, never from memory, and only when it went from
-   * a repository this checkout pushes to into the same one or the one it was forked from.
+   * a repository this checkout pushes to into the one its target branch stands for, or the one that was forked from.
+   * A merge into some other remote of the checkout delivers nothing.
    */
   async mergedPullRequest(ref: ForgePullRequestRef, cwd: string): Promise<MergedPullRequest | null> {
     const pr = await this.pullRequestSummary(ref);
@@ -157,8 +158,10 @@ export class ForgeService {
     const own = await remoteRepositories(cwd);
     const [head, base] = [pr.headRepo.toLowerCase(), pr.repo.path.toLowerCase()];
     if (!own.has(head)) return null;
-    if (head !== base && !own.has(base)) {
-      const { parent } = await this.read(['parent', head], call => this.github.head(pr.headRepo, pr.headBranch, call));
+    const target = await targetRepository(cwd, pr.baseBranch);
+    if (!target) return null;
+    if (base !== target) {
+      const { parent } = await this.read(['parent', target], call => this.github.head(target, pr.baseBranch, call));
       if (parent?.repo.toLowerCase() !== base) return null;
     }
     return { url: pr.url, number: pr.number, baseBranch: pr.baseBranch, headOid: pr.headOid };

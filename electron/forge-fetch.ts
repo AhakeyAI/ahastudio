@@ -23,7 +23,12 @@ export const forgeFetch: ForgeFetch = (url, init) => new Promise((resolve, rejec
   request.on('redirect', (status, _method, location) => {
     settled = true;
     release();
-    resolve(new Response(null, { status, headers: { location } }));
+    try {
+      resolve(new Response(null, { status, headers: { location } }));
+    } catch (error) {
+      // Thrown inside an event handler it would take the main process down.
+      reject(error);
+    }
     // Not following a manual redirect cancels the request.
   });
   request.on('response', response => {

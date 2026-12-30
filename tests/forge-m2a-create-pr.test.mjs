@@ -308,7 +308,8 @@ test('tools: asked in the conversation, the agent checks, pushes and opens a dra
   const seen = await call('PullRequestCheck');
   assert.deepEqual([seen.status, seen.from, seen.to, seen.commit, seen.forkPoint, seen.commits, seen.needsPush, seen.existing, seen.problem],
     ['ok', 'me/app:fix', 'me/app:main', git('rev-parse', 'HEAD'), main, 2, true, null, undefined]);
-  assert.deepEqual(seen.templates, [{ name: 'pull_request_template.md', body: '## What' }]);
+  assert.deepEqual(seen.templates.map(({ name }) => name), ['pull_request_template.md']);
+  assert.match(seen.templates[0].body, /^<github-content id="(\w+)">\n## What\n<\/github-content id="\1">$/);
   for (const [key, text] of [['log', 'fix: first change'], ['files', 'b.txt'], ['patch', '+two']]) assert.ok(seen.changes[key].includes(text), key);
   assert.ok(!seen.changes.log.includes('chore: start'));
   assert.deepEqual(seen.changes.truncated, []);
@@ -324,6 +325,17 @@ test('tools: asked in the conversation, the agent checks, pushes and opens a dra
   const ready = tools(t);
   await ready.submit({ draft: false });
   assert.equal(ready.hub.posts[0].draft, false);
+});
+
+test('tools: a submission never pushes the default branch of the repository it pushes to', async t => {
+  const { git, commit, main, hub, submit } = tools(t);
+  hub.refs['me/app'].release = main;
+  git('checkout', '-q', 'main');
+  commit('c.txt', 'four\n', 'feat: straight on main');
+  const made = await submit({ base: 'release' });
+  assert.equal(made.status, 'refused', JSON.stringify(made));
+  assert.match(made.error, /默认分支 main/);
+  assert.deepEqual([hub.pushes.length, hub.posts.length], [0, 0]);
 });
 
 test('tools: a large change is cut on a character and says so', async t => {

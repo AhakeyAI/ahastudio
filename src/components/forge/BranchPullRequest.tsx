@@ -4,6 +4,7 @@ import { useForgeLinks } from '../../hooks/useForgeLinks';
 import { checksLabel, failureText, isLinkTo, pullRequestStateLabel, reviewLabel, solvedInSettings } from '../../lib/forge-model';
 import type { ForgeBranchStatus } from '../../types';
 import { SpinnerFrame } from '../ui';
+import { openWebPage } from './ForgeMarkdown';
 import { linkPullRequest, unlinkPullRequest } from './LinkedPullRequest';
 
 // Coming back to the window re-reads the status, but not on every quick switch.
@@ -67,7 +68,6 @@ export function BranchPullRequest({ cwd, branch, revision }: {
   const status = answer?.scope === scope ? answer.status : null;
   if (!status) return null;
 
-  const open = (url: string) => void window.vibeMeet.shellPty.openLink?.({ target: url });
   const refresh = (
     <button type="button" className="wrp-icon-btn" title="刷新 PR 状态" aria-label="刷新 PR 状态" disabled={loading} onClick={() => void read()}>
       <SpinnerFrame spinning={loading}><RotateCw size={12} aria-hidden="true" /></SpinnerFrame>
@@ -83,7 +83,7 @@ export function BranchPullRequest({ cwd, branch, revision }: {
       <div className="wrp-pr is-muted" role="status">
         <GitPullRequest size={13} aria-hidden="true" />
         <span className="wrp-pr-text" title={failureText(failure)}>{failureText(failure)}</span>
-        {failure.url && <button type="button" className="wrp-link" onClick={() => open(failure.url!)}>去授权</button>}
+        {failure.url && <button type="button" className="wrp-link" onClick={() => openWebPage(failure.url)}>去授权</button>}
         {solvedInSettings(failure) && (
           <button type="button" className="wrp-link" onClick={() => void window.vibeMeet.settingsWindow.open('forge')}>设置</button>
         )}
@@ -107,7 +107,7 @@ export function BranchPullRequest({ cwd, branch, revision }: {
   const place = viewed?.startsWith('workstream:') ? 'Workstream' : '对话';
   return (
     <div className="wrp-pr" role="group" aria-label={`PR #${pr.number}`}>
-      <button type="button" className="wrp-pr-main" title={`${pr.title}\n在浏览器中打开 ${pr.repo.path}#${pr.number}`} onClick={() => open(pr.url)}>
+      <button type="button" className="wrp-pr-main" title={`${pr.title}\n在浏览器中打开 ${pr.repo.path}#${pr.number}`} onClick={() => openWebPage(pr.url)}>
         <GitPullRequest size={13} aria-hidden="true" />
         <span className="wrp-pr-number">#{pr.number}</span>
         <span className="wrp-pr-text">{pr.title}</span>

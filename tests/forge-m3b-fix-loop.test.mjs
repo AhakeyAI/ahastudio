@@ -330,6 +330,25 @@ test('a checkout of the branch is reused, or made as a worktree that can push', 
   await assert.rejects(openCheckout(pr, [w.root]), /先克隆/);
 });
 
+test('a branch left behind is brought up to date, and two openings at once share one worktree', { timeout: 120_000 }, async t => {
+  const w = hub(t);
+  const pr = { repo: { host: 'github.com', path: 'me/app' }, number: 7, headRepo: 'me/app', headBranch: 'feat' };
+  git(w.repo, 'checkout', '-q', 'main');
+  git(w.repo, 'branch', '-q', '-f', 'feat', 'main');
+  assert.notEqual(git(w.repo, 'rev-parse', 'feat').trim(), w.hubRef('feat'));
+  const [made, same] = await Promise.all([openCheckout(pr, [w.repo]), openCheckout(pr, [w.repo])]);
+  assert.deepEqual(same, made);
+  assert.equal(git(made.cwd, 'rev-parse', 'HEAD').trim(), w.hubRef('feat'));
+
+  // Commits of its own are never dropped.
+  git(w.repo, 'worktree', 'remove', '--force', made.cwd);
+  git(w.repo, 'checkout', '-q', 'feat');
+  const mine = w.commit(w.repo, 'mine.txt');
+  git(w.repo, 'checkout', '-q', 'main');
+  const again = await openCheckout(pr, [w.repo]);
+  assert.equal(git(again.cwd, 'rev-parse', 'HEAD').trim(), mine);
+});
+
 // ---- what the page offers, and where it sends it
 
 async function renderer(name) {

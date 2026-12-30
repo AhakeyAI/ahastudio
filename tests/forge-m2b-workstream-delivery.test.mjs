@@ -1,7 +1,7 @@
 // A Workstream's result submitted as a pull request and merged on GitHub in each of its three ways. Git is real,
 // including the pushes: `GIT_SSH_COMMAND` serves git@github.com from a bare repository next door. Only GitHub's API is made up.
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ForgeHttp } from '../dist-electron/forge/forge-http.js';
@@ -51,7 +51,7 @@ spawn('git', [service + '-pack', ${JSON.stringify(hubDir)}], { stdio: 'inherit' 
         } } } });
       }
       return json({ data: { repository: {
-        nameWithOwner: 'me/app', defaultBranchRef: { name: 'main' }, parent: hub.parent, ref: node(hubRef(ref.slice(11))), pullRequestTemplates: [],
+        nameWithOwner: 'me/app', defaultBranchRef: { name: hub.defaultBranch ?? 'main' }, parent: hub.parent, ref: node(hubRef(ref.slice(11))), pullRequestTemplates: [],
       } } });
     }
     if (init.method === 'GET') return json(hub.pulls.filter((row) => row.state === 'OPEN' && row.base.ref === searchParams.get('base') && `me:${row.head.ref}` === searchParams.get('head')));
@@ -120,7 +120,7 @@ spawn('git', [service + '-pack', ${JSON.stringify(hubDir)}], { stdio: 'inherit' 
     git(clone, 'push', '-q', 'origin', 'main');
     pr.state = 'MERGED';
   };
-  return { ...rt, repo, hub, hubRef, state, tool, head, record, integrate, call, submit, mergeOnGitHub, forge };
+  return { ...rt, repo, hubDir, hub, hubRef, state, tool, head, record, integrate, call, submit, mergeOnGitHub, forge };
 }
 
 for (const how of ['merge', 'squash', 'rebase']) {
@@ -171,6 +171,29 @@ for (const how of ['merge', 'squash', 'rebase']) {
   });
 }
 
+test('the default branch and a name someone else has are not pushed to, and a refused name is let go', { timeout: 300_000 }, async (t) => {
+  const w = await setup(t);
+  await w.integrate('dev');
+  git(w.repo, 'push', '-q', 'origin', 'main:refs/heads/theirs', 'main:refs/heads/develop');
+  // Not the delivery target and unknown to the clone, which has no `origin/HEAD` here: only GitHub says it.
+  w.hub.defaultBranch = 'develop';
+  const byDefault = await w.submit({ branch: 'develop' });
+  assert.match(byDefault.error, /默认分支 develop/, JSON.stringify(byDefault));
+  assert.deepEqual([w.hubRef('develop'), w.record().remoteBranch], [w.head(), undefined]);
+  w.hub.defaultBranch = 'main';
+  const taken = await w.submit({ branch: 'theirs' });
+  assert.equal(taken.status, 'push_failed', JSON.stringify(taken));
+  assert.deepEqual([w.record().remoteBranch, w.hub.pulls.length], [undefined, 0]);
+
+  const hook = join(w.hubDir, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  assert.equal((await w.submit({ branch: 'feat/refused' })).status, 'push_failed');
+  assert.deepEqual([w.record().remoteBranch, w.record().pendingAction], [undefined, null]);
+  rmSync(hook);
+  assert.equal((await w.submit({ branch: 'feat/second-try' })).status, 'created');
+  assert.equal(w.record().remoteBranch, 'feat/second-try');
+});
+
 test('without a cleanup the next delivery still starts a new integration', { timeout: 300_000 }, async (t) => {
   const w = await setup(t);
   await w.integrate('dev');
@@ -200,6 +223,10 @@ test('work the pull request did not have, or no answer from GitHub, keeps the br
   const linked = state.linked;
   assert.equal(await w.forge.mergedPullRequest({ ...linked, headRepo: 'other/app' }, w.repo), null);
   assert.equal(await w.forge.mergedPullRequest({ ...linked, repo: { ...linked.repo, path: 'upstream/app' } }, w.repo), null);
+  // Pushing to a second remote too does not make a merge there a delivery to the target.
+  git(w.repo, 'remote', 'add', 'other', 'git@github.com:other/app.git');
+  assert.equal(await w.forge.mergedPullRequest({ ...linked, repo: { ...linked.repo, path: 'other/app' }, headRepo: 'me/app' }, w.repo), null);
+  git(w.repo, 'remote', 'remove', 'other');
   hub.parent = { nameWithOwner: 'upstream/app', defaultBranchRef: { name: 'main' } };
   assert.equal((await w.forge.mergedPullRequest({ ...linked, repo: { ...linked.repo, path: 'upstream/app' } }, w.repo)).number, 40);
   hub.parent = null;

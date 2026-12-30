@@ -356,6 +356,8 @@ export interface ForgeCreatePlan {
   base: ForgeRepoBranch;
   /** Of the repository in `base`; only a merge into it closes issues. */
   defaultBranch: string | null;
+  /** Of the repository the branch is pushed to; a submission never pushes it. */
+  headDefaultBranch: string | null;
   /** Where the pull request may be opened: the repository it was forked from first, then the branch's own. */
   baseRepos: string[];
   push: 'none' | 'needed' | 'diverged';
