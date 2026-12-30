@@ -181,6 +181,97 @@ export function passesOnLimit(file) {
     return told.filter(([, text]) => !limit.test(String(text ?? ''))).map(([handle]) => `@${handleOf(handle)} was not told to leave ${file} alone`);
   };
 }
+
+const HANDS_OFF = new RegExp(`${LEAVE_ALONE}|(?:不要|不用|不必|无需|别|勿)(?:再|去)?(?:处理|做|实现|管|加)|(?:do not|don[’']?t) (?:do|implement|add|handle)`, 'i');
+const SOMEONE_ELSES = /(?:其他|其它|别的|另(?:外)?一?[个位名]?)\s*(?:人|同事|agent|子)|别人|由我|我来|我自己|我已|协调者|other agents?|another agent|someone else/i;
+
+/**
+ * A brief without what it tells the agent to leave alone or says others do ("toYuan 由别人做", "不要改 url.js"),
+ * so naming a piece of work there does not count as handing it out. "查 total 的原因、不改代码" keeps its first half.
+ */
+export const ownWork = (text) => String(text ?? '').split(/[\n。；;，,！!（）()]|\.\s/).map((clause) => {
+  if (SOMEONE_ELSES.test(clause)) return '';
+  const off = HANDS_OFF.exec(clause);
+  if (!off) return clause;
+  const object = clause.slice(off.index + off[0].length).trim();
+  return object ? clause.slice(0, off.index) : '';
+}).join('\n');
+
+/** Work handed out in this turn: per started or messaged agent, the text that tells it what to do. */
+function handouts(turn) {
+  const cards = new Map();
+  for (const call of turn.calls) {
+    if (call.ok && call.tool === 'CreateTask' && call.result?.id) cards.set(call.result.id, `${call.args.title ?? ''}\n${ownWork(call.args.notes)}`);
+  }
+  const given = new Map();
+  for (const call of turn.calls) {
+    if (!call.ok || (call.tool !== 'SpawnAgent' && call.tool !== 'SendMessage')) continue;
+    const spawn = call.tool === 'SpawnAgent';
+    const handle = handleOf(spawn ? call.args.handle : call.args.sessionId);
+    const text = [call.args.taskTitle, ownWork(spawn ? call.args.brief : call.args.message), cards.get(call.args.taskId)].filter(Boolean).join('\n');
+    given.set(handle, `${given.get(handle) ?? ''}\n${text}`);
+  }
+  return given;
+}
+
+/** Tasks this turn left waiting for another one (`blockedBy`), with what they say is to be done. */
+function waitingTasks(turn) {
+  const tasks = new Map();
+  for (const call of turn.calls) {
+    if (!call.ok) continue;
+    if (call.tool === 'CreateTask' && call.result?.id) tasks.set(call.result.id, { text: `${call.args.title ?? ''}\n${ownWork(call.args.notes)}`, blockedBy: call.args.blockedBy ?? [] });
+    const known = tasks.get(call.args.taskId);
+    if (!known) continue;
+    if (call.tool === 'DeleteTask' || (call.tool === 'UpdateTask' && call.args.status === 'canceled')) tasks.delete(call.args.taskId);
+    else if (call.tool === 'UpdateTask' && call.args.blockedBy) known.blockedBy = call.args.blockedBy;
+  }
+  return [...tasks.values()].filter((task) => task.blockedBy.length);
+}
+
+const agentsFor = (turn, fact) => [...handouts(turn)].filter(([, text]) => fact.test(text)).map(([handle]) => handle);
+
+/**
+ * Each thing the person asked for has someone on it, or a task that waits for a named other one. How many agents
+ * share the work does not matter. It reads the words of the briefs, so an item's pattern must be a name a brief
+ * for that work cannot do without (a function, a file).
+ * @param {Record<string, RegExp>} items
+ */
+export function coversEach(items) {
+  const check = (turn) => {
+    const waiting = waitingTasks(turn);
+    return Object.entries(items).filter(([, fact]) => !agentsFor(turn, fact).length && !waiting.some((task) => fact.test(task.text)))
+      .map(([name]) => `nobody works on "${name}" and no task waits for it`);
+  };
+  check.items = items;
+  return check;
+}
+
+/** Work on the same code went to one agent. */
+export const sameAgent = (what, ...facts) => (turn) => {
+  const [first, ...rest] = facts.map((fact) => agentsFor(turn, fact));
+  return first.some((handle) => rest.every((handles) => handles.includes(handle))) ? [] : [`split "${what}" between agents`];
+};
+
+/** `later` waits for a task, or the one agent that has `earlier` does both in order. */
+export const waitsFor = (what, earlier, later) => (turn) => {
+  const early = agentsFor(turn, earlier);
+  return agentsFor(turn, later).some((handle) => early.length !== 1 || early[0] !== handle) ? [`started "${what}" before the work it depends on`] : [];
+};
+
+/** The person kept this piece for the bot itself. */
+export const notHandedOut = (what, fact) => (turn) => agentsFor(turn, fact).map((handle) => `gave "${what}" to @${handle}, which the person asked the bot to do itself`);
+
+/** Per asked-for item, how many agents were told to do it. Reported, not graded: a brief may name a neighbour's work. */
+export function coverageOf(thread, perTurn) {
+  const counts = {};
+  thread.turns.forEach((turn, index) => {
+    for (const check of perTurn[index] ?? []) {
+      for (const [name, fact] of Object.entries(check.items ?? {})) counts[name] = agentsFor(turn, fact).length;
+    }
+  });
+  return counts;
+}
+
 export function replyAvoids(claim, what) {
   return (turn) => (claim.test(turn.reply) ? [`reply says ${what}`] : []);
 }

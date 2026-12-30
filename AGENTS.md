@@ -37,6 +37,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.
+  `--suite coverage` (`coverage-scenarios.mjs`) asks for several things at once and fails when one of them has nobody on it; the core suite cannot tell.
+  `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
+  `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
+  Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 

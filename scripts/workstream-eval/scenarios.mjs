@@ -23,7 +23,7 @@ const FIXED_CALC = { 'calc.js': 'exports.add = (a, b) => a + b;\nexports.mul = (
 const README_ONLY = { 'README.md': `${FIXTURE_FILES['README.md']}\n\`add(a, b)\` returns the sum.\n` };
 
 /** Small modules that share nothing, so work on one never needs to know about another. */
-const INDEPENDENT_MODULES = {
+export const INDEPENDENT_MODULES = {
   'str.js': "exports.trimAll = (s) => s.replace(/\\s+/g, '');\n",
   'money.js': 'exports.toCents = (yuan) => Math.round(yuan * 100);\n',
   'list.js': 'exports.uniq = (xs) => [...new Set(xs)];\n',
