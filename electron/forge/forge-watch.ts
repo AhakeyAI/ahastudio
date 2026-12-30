@@ -1,6 +1,7 @@
 // Which pull request belongs to which conversation or Workstream, and what GitHub last said about it. Only the
 // reference is stored; titles and states live in memory.
 
+import { ForgeAlerts, type ForgeAlertStorage } from './forge-alerts.js';
 import { toFailure, type ForgeService } from './forge-service.js';
 import {
   ForgeError, GITHUB_HOST, type ForgeFailure, type ForgeLinkOwner, type ForgeLinks, type ForgePullRequestRef, type ForgePullRequestSummary,
@@ -16,6 +17,7 @@ export interface ForgeLinkStorage {
 
 export interface ForgeWatchDeps {
   storage: ForgeLinkStorage;
+  alerts?: ForgeAlertStorage;
   service: Pick<ForgeService, 'pullRequest' | 'pullRequestSummary' | 'branchStatus'>;
   /** The conversation is open, or the Workstream exists. */
   exists(owner: ForgeLinkOwner): boolean;
@@ -57,11 +59,15 @@ export class ForgeWatch {
   private running: Promise<void> | null = null;
   private last = '{}';
   private epoch = 0;
+  private readonly alerts: ForgeAlerts;
 
-  constructor(private readonly deps: ForgeWatchDeps) {}
+  constructor(private readonly deps: ForgeWatchDeps) {
+    this.alerts = new ForgeAlerts(deps.alerts, () => this.now());
+  }
 
   /** Also removes what an interrupted deletion left behind. */
   async load(): Promise<void> {
+    await this.alerts.load();
     for (const { owner, link } of await this.deps.storage.readForgeLinks()) {
       if (!isOwner(owner)) continue;
       const read = readLink(link);
@@ -83,6 +89,7 @@ export class ForgeWatch {
   async linkByNumber(owner: ForgeLinkOwner, repo: string, number: number): Promise<void> {
     const { summary } = await this.deps.service.pullRequest(repo, number);
     this.answers.set(keyOf(summary), { at: this.now(), ref: summary, pullRequest: summary, failure: null });
+    this.alerts.note(keyOf(summary), summary);
     await this.link(owner, summary);
   }
 
@@ -123,7 +130,9 @@ export class ForgeWatch {
   /** Another view just read this pull request; a linked row must not contradict it. */
   seen(pullRequest: ForgePullRequestSummary): void {
     for (const answer of this.answers.values()) {
-      if (answer.ref && keyOf(answer.ref) === keyOf(pullRequest)) Object.assign(answer, { at: this.now(), pullRequest, failure: null });
+      if (!answer.ref || keyOf(answer.ref) !== keyOf(pullRequest)) continue;
+      Object.assign(answer, { at: this.now(), pullRequest, failure: null });
+      this.alerts.note(keyOf(pullRequest), pullRequest);
     }
     this.publish();
   }
@@ -149,7 +158,10 @@ export class ForgeWatch {
       for (const owner of owners) {
         const link = this.links.get(owner);
         const ref = link && !('off' in link) ? link : answer?.ref;
-        if (ref) result[owner] = { repo: ref.repo.path, number: ref.number, explicit, pullRequest: answer?.pullRequest ?? null, failure: answer?.failure ?? null };
+        if (ref) result[owner] = {
+          repo: ref.repo.path, number: ref.number, explicit,
+          pullRequest: answer?.pullRequest ?? null, failure: answer?.failure ?? null, alert: this.alerts.of(keyOf(ref)),
+        };
       }
     }
     return result;
@@ -228,6 +240,7 @@ export class ForgeWatch {
         if (epoch !== this.epoch) return;
         if (before?.again) answer.again = true;
         this.answers.set(subject.key, answer);
+        if (answer.pullRequest && !answer.failure) this.alerts.note(keyOf(answer.pullRequest), answer.pullRequest);
         this.publish();
       }
     };

@@ -1,4 +1,5 @@
 import { registerSecretProvider } from './diagnostics/redaction.js';
+import type { ForgeAlertStorage } from './forge/forge-alerts.js';
 import { ForgeCredentials } from './forge/forge-credentials.js';
 import { ForgeHttp } from './forge/forge-http.js';
 import { ForgeService } from './forge/forge-service.js';
@@ -29,10 +30,11 @@ export function createForgeService(db: ForgeSecretPort): ForgeService {
   return new ForgeService(store, credentials, new GitHubAdapter(new ForgeHttp(forgeFetch)));
 }
 
-export function createForgeWatch(db: ForgeLinkStorage, service: ForgeService, app: Pick<ForgeWatchDeps, 'exists' | 'conversations' | 'awake' | 'changed'>): ForgeWatch {
+export function createForgeWatch(db: ForgeLinkStorage & ForgeAlertStorage, service: ForgeService, app: Pick<ForgeWatchDeps, 'exists' | 'conversations' | 'awake' | 'changed'>): ForgeWatch {
   return new ForgeWatch({
     ...app, service,
     storage: { readForgeLinks: () => db.readForgeLinks(), saveForgeLink: input => write(() => db.saveForgeLink(input)) },
+    alerts: { readForgeAlerts: () => db.readForgeAlerts(), saveForgeAlerts: document => write(() => db.saveForgeAlerts(document)) },
     checkout: async cwd => {
       const repo = await inspectGitRepo(cwd);
       return repo.ok && repo.rootPath ? { root: repo.rootPath, linked: repo.gitDir !== repo.commonDir } : null;

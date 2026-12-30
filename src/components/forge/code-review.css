@@ -134,10 +134,43 @@
 .crv-checks { margin: 5px 0 0; padding: 0; list-style: none; }
 .crv-checks li { display: flex; gap: 7px; padding: 3px 0; }
 .crv-checks li > span:first-child { display: inline-flex; flex: none; padding-top: 2px; }
-.crv-checks li > :last-child { min-width: 0; color: var(--workspace-ink); overflow-wrap: anywhere; }
+.crv-checks li > :nth-child(2) { flex: 1; min-width: 0; color: var(--workspace-ink); overflow-wrap: anywhere; }
 .crv-labels { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .crv-labels li { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border: 1px solid var(--workspace-line); border-radius: var(--radius-pill); }
 .crv-labels i { width: 7px; height: 7px; border-radius: 50%; background: var(--workspace-muted); }
+
+.crv-thread-bar { display: flex; align-items: center; padding-right: 8px; background: var(--workspace-hover-subtle); }
+.crv-thread-bar .crv-thread-head { flex: 1; min-width: 0; background: transparent; }
+.crv-checks .crv-icon-btn { flex: none; width: 20px; height: 20px; color: var(--workspace-muted); }
+.crv-fix-checks { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; }
+.crv-local { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; margin: 1px 0 7px 21px; color: var(--workspace-muted); font-size: var(--fs-label); line-height: 1.5; }
+.crv-local[data-kind='ready'] > span { color: var(--status-warning-ink); }
+.crv-local .crv-link { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-meta); }
+
+/* ---- Fix request: a portal, so nothing above applies ---- */
+.fixd p { margin: 0; }
+.fixd-items { flex: 0 1 auto; min-height: 90px; max-height: min(46vh, 430px); overflow-y: auto; margin: 0 -8px; }
+.fixd fieldset { position: relative; min-width: 0; margin: 0 0 10px; padding: 0; border: 0; }
+.fixd legend { padding: 4px 8px; color: var(--ink-muted); font-size: var(--fs-dense); }
+.fixd-all { position: absolute; top: 4px; right: 8px; padding: 0; border: 0; background: transparent; color: var(--accent-text); font: inherit; font-size: var(--fs-dense); cursor: pointer; }
+.fixd-item { display: flex; gap: 9px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; }
+.fixd-item:hover { background: var(--bg-hover); }
+.fixd-item input { flex: none; width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--accent); }
+.fixd-item > span { flex: 1; min-width: 0; }
+.fixd-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.fixd-item-head strong { min-width: 0; color: var(--ink-strong); font-weight: 500; overflow-wrap: anywhere; }
+.fixd-item-head small { color: var(--ink-muted); font-size: var(--fs-label); }
+.fixd-item-head small[data-outside] { color: var(--status-warning-ink); }
+.fixd-excerpt { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; color: var(--ink-muted); font-size: var(--fs-dense); line-height: 1.5; overflow-wrap: anywhere; }
+.fixd-target { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 12px; }
+.fixd-target > :last-child:not(:nth-child(2)) { grid-column: 2; }
+.fixd-choice { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; max-width: 100%; }
+.fixd-choice > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fixd-choice small { color: var(--ink-muted); font-size: var(--fs-label); }
+.fixd-warning { display: flex; gap: 6px; color: var(--status-warning-ink); font-size: var(--fs-dense); line-height: 1.5; }
+.fixd-warning svg { flex: none; margin-top: 3px; }
+.fixd-error { color: var(--status-danger-ink); font-size: var(--fs-dense); }
+.fixd-note { flex: 1; display: flex; align-items: center; gap: 7px; color: var(--ink-muted); font-size: var(--fs-dense); }
 
 /* ---- Changes ---- */
 .crv-files { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(180px, 28%, 280px) minmax(0, 1fr); }

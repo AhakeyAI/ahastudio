@@ -27,17 +27,17 @@ const item = (number, more = {}) => ({
   author: 'octo', state: 'open', draft: false, createdAt: now, updatedAt: now, checks: 'passing', ...more,
 });
 const list = (items, more = {}) => ({ items, total: items.length, cursor: null, ...more });
-const comment = (id, body) => ({ id, author: 'ann', body, at: now, url: `https://github.com/octo/demo/pull/1#${id}` });
+const comment = (id, body) => ({ id, author: 'ann', relation: 'member', body, at: now, url: `https://github.com/octo/demo/pull/1#${id}` });
 const detail = {
   summary: {
     repo: { host: 'github.com', path: 'octo/demo' }, number: 1, headRepo: 'fork/demo', headBranch: 'feat/demo', title: 'Change number 1',
     url: 'https://github.com/octo/demo/pull/1', state: 'open', draft: false, headOid: 'a'.repeat(40), baseBranch: 'main',
-    checks: { state: 'failing', total: 2, failed: 1, pending: 0 }, reviewDecision: 'changes_requested', unresolvedThreads: 1, unresolvedIncomplete: false,
+    checks: { state: 'failing', total: 2, failed: 1, pending: 0 }, reviewDecision: 'changes_requested', unresolvedThreads: 1, unresolvedIncomplete: false, failedChecks: ['lint'], openThreads: ['t1'],
   },
   body: '## Why\n\nBecause **it** matters. ![shot](https://example.com/shot.png)\n\n<img src=x onerror="window.__pwned = 1"><script>window.__pwned = 1</script>\n\n[local](file:///C:/Windows/notepad.exe) [site](https://example.com/page)',
   author: 'octo', createdAt: now, updatedAt: now, additions: 5, deletions: 2, changedFiles: 2, conflicting: true,
   labels: [{ name: 'bug', color: '#ff0000' }], reviewers: [{ name: 'ann', state: 'changes_requested' }],
-  checkRuns: [{ name: 'unit', group: 'CI', state: 'passed', url: null }, { name: 'lint', group: 'CI', state: 'failed', url: 'https://ci.example/lint' }], checkRunsOmitted: 0,
+  checkRuns: [{ id: 'run:1', name: 'unit', group: 'CI', state: 'passed', url: null }, { id: 'run:2', name: 'lint', group: 'CI', state: 'failed', url: 'https://ci.example/lint' }], checkRunsOmitted: 0,
   activity: [
     { kind: 'event', id: 'opened', event: 'opened', author: 'octo', at: now },
     { kind: 'thread', id: 't1', at: now, path: 'src/a.ts', line: 4, resolved: false, outdated: false, omitted: 0, comments: [comment('c1', 'Please rename this')] },

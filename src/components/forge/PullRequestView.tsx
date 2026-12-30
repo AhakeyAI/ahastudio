@@ -1,15 +1,18 @@
 import {
   Ban, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleX, ExternalLink, GitCommitHorizontal, GitMerge, GitPullRequest,
-  GitPullRequestClosed, GitPullRequestDraft, MessageSquare, MinusCircle, RotateCw, TriangleAlert, type LucideIcon,
+  GitPullRequestClosed, GitPullRequestDraft, MessageSquare, MinusCircle, RotateCw, TriangleAlert, Wrench, type LucideIcon,
 } from 'lucide-react';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { FixActions } from '../../hooks/useFixDelivery';
 import { useForgeRead } from '../../hooks/useForgeRead';
 import {
   CHECK_LABELS, checkCounts, EVENT_LABELS, groupActivity, REVIEWER_LABELS, sortChecks, timeAgo, type ActivityRow, type PullRequestRef,
 } from '../../lib/code-review-model';
+import { fixItems } from '../../lib/fix-model';
 import { checksLabel, failureText, pullRequestStateLabel, reviewLabel } from '../../lib/forge-model';
-import type { ForgeCheck, ForgeComment, ForgeLinkOwner, ForgePullRequestDetail } from '../../types';
+import type { ForgeCheck, ForgeComment, ForgePullRequestDetail } from '../../types';
 import { Button, LoadingSpinner, SpinnerFrame } from '../ui';
+import { FixDialog } from './FixDialog';
 import { Avatar, FailureNotice } from './forge-parts';
 import { ForgeMarkdown, openWebPage, WebLink } from './ForgeMarkdown';
 import { PullRequestFiles } from './PullRequestFiles';
@@ -17,10 +20,25 @@ import { PullRequestOwners } from './PullRequestOwners';
 
 type Tab = 'overview' | 'files';
 
-export function PullRequestView({ target, onOpenOwner }: { target: PullRequestRef; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
+/** Asks an agent to fix these; `can` says which ids there is something to do about. */
+const Fixing = createContext<{ can: (id: string) => boolean; start: (ids: readonly string[]) => void }>({ can: () => false, start: () => {} });
+
+function FixButton({ id, label }: { id: string; label: string }) {
+  const { can, start } = useContext(Fixing);
+  if (!can(id)) return null;
+  return <button type="button" className="crv-icon-btn" title="让 Agent 修复" aria-label={`让 Agent 修复${label}`} onClick={() => start([id])}><Wrench size={12} /></button>;
+}
+
+export function PullRequestView({ target, actions }: { target: PullRequestRef; actions: FixActions }) {
   const [tab, setTab] = useState<Tab>('overview');
   const detail = useForgeRead<ForgePullRequestDetail>(`${target.repo}#${target.number}`, () => window.vibeMeet.forge?.pullRequest(target));
   const { data, failure, loading, refresh } = detail;
+  const [fixing, setFixing] = useState<readonly string[] | null>(null);
+  const items = useMemo(() => (data?.summary.state === 'open' ? fixItems(data) : []), [data]);
+  const fixes = useMemo(() => {
+    const ids = new Set(items.map(({ id }) => id));
+    return { can: (id: string) => ids.has(id), start: setFixing };
+  }, [items]);
 
   if (!data) {
     return (
@@ -34,6 +52,7 @@ export function PullRequestView({ target, onOpenOwner }: { target: PullRequestRe
     { id: 'files', label: <>差异 <span className="crv-add">+{data.additions}</span> <span className="crv-del">-{data.deletions}</span></> },
   ];
   return (
+    <Fixing.Provider value={fixes}>
     <main className="crv-detail" aria-label={`PR #${target.number}`}>
       <header className="crv-bar">
         <div className="crv-tabs" role="tablist" aria-label="PR 内容">
@@ -46,15 +65,22 @@ export function PullRequestView({ target, onOpenOwner }: { target: PullRequestRe
         <button type="button" className="crv-icon-btn" title="刷新" aria-label="刷新 PR" disabled={loading} onClick={refresh}>
           <SpinnerFrame spinning={loading}><RotateCw size={14} /></SpinnerFrame>
         </button>
+        {items.length > 0 && (
+          <Button size="sm" onClick={() => setFixing(items.filter(({ suggested }) => suggested).map(({ id }) => id))}><Wrench size={13} aria-hidden="true" />让 Agent 修复…</Button>
+        )}
         <Button variant="outline" size="sm" onClick={() => openWebPage(data.summary.url)}><ExternalLink size={13} aria-hidden="true" />在 GitHub 打开</Button>
       </header>
-      {tab === 'overview' ? <Overview detail={data} onOpenOwner={onOpenOwner} />
+      {tab === 'overview' ? <Overview detail={data} actions={actions} onChanged={refresh} />
         : <PullRequestFiles target={target} headOid={data.summary.headOid} total={data.changedFiles} url={data.summary.url} />}
     </main>
+    {fixing && <FixDialog pullRequest={data.summary} items={items} picked={fixing} actions={actions} onClose={() => setFixing(null)} />}
+    </Fixing.Provider>
   );
 }
 
-function Overview({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
+interface OverviewProps { detail: ForgePullRequestDetail; actions: FixActions; onChanged: () => void }
+
+function Overview({ detail, actions, onChanged }: OverviewProps) {
   const { summary } = detail;
   const fork = summary.headRepo !== summary.repo.path;
   return (
@@ -84,7 +110,7 @@ function Overview({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onO
           </ol>
         </Fold>
       </div>
-      <Facts detail={detail} onOpenOwner={onOpenOwner} />
+      <Facts detail={detail} actions={actions} onChanged={onChanged} />
     </div>
   );
 }
@@ -155,12 +181,15 @@ function Thread({ thread }: { thread: Extract<ActivityRow, { kind: 'thread' }> }
   const [open, setOpen] = useState(!thread.resolved);
   return (
     <li className="crv-card">
+      <div className="crv-thread-bar">
       <button type="button" className="crv-thread-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
         <code>{thread.path}{thread.line ? `:${thread.line}` : ''}</code>
         {thread.outdated && <small>已过期</small>}
         <small data-tone={thread.resolved ? 'success' : 'warning'}>{thread.resolved ? '已解决' : '未解决'}</small>
       </button>
+      <FixButton id={thread.id} label={`代码评审 ${thread.path}`} />
+      </div>
       {open && thread.comments.map((comment) => <Comment key={comment.id} comment={comment} />)}
       {open && thread.omitted > 0 && <p className="crv-note">还有 {thread.omitted} 条回复，<WebLink url={thread.comments[0].url}>到 GitHub 查看</WebLink>。</p>}
     </li>
@@ -175,6 +204,7 @@ function Comment({ comment, note, tone }: { comment: ForgeComment; note?: string
         <strong>{comment.author}</strong>
         {note && <small data-tone={tone === 'approved' ? 'success' : tone === 'changes_requested' ? 'danger' : 'neutral'}>{note}</small>}
         <When at={comment.at} />
+        <FixButton id={comment.id} label={` ${comment.author} 的评论`} />
         <button type="button" className="crv-icon-btn" title="在 GitHub 打开" aria-label="在 GitHub 打开这条评论" onClick={() => openWebPage(comment.url)}><ExternalLink size={12} /></button>
       </header>
       {comment.body.trim() && <ForgeMarkdown text={comment.body} />}
@@ -188,7 +218,7 @@ function When({ at }: { at: string }) {
 
 const STATE_ICONS = { open: GitPullRequest, merged: GitMerge, closed: GitPullRequestClosed } as const;
 
-function Facts({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onOpenOwner: (owner: ForgeLinkOwner) => void }) {
+function Facts({ detail, actions, onChanged }: OverviewProps) {
   const { summary, reviewers, labels } = detail;
   const state = pullRequestStateLabel(summary);
   const StateIcon = summary.state === 'open' && summary.draft ? GitPullRequestDraft : STATE_ICONS[summary.state];
@@ -201,7 +231,7 @@ function Facts({ detail, onOpenOwner }: { detail: ForgePullRequestDetail; onOpen
       {review && <p><MessageSquare size={14} aria-hidden="true" />{review}</p>}
 
       <h3>关联</h3>
-      <PullRequestOwners pullRequest={summary} onOpen={onOpenOwner} />
+      <PullRequestOwners pullRequest={summary} onOpen={actions.open} onPushed={onChanged} />
 
       <h3>审查者</h3>
       {reviewers.length ? reviewers.map((reviewer) => (
@@ -234,6 +264,8 @@ const CHECK_TONES: Record<ForgeCheck['state'], string> = {
 function Checks({ detail }: { detail: ForgePullRequestDetail }) {
   const summary = checksLabel(detail.summary);
   const [open, setOpen] = useState(detail.summary.checks.state === 'failing');
+  const { can, start } = useContext(Fixing);
+  const failed = detail.checkRuns.filter(({ id, state }) => state === 'failed' && can(id)).map(({ id }) => id);
   if (!summary) return <p className="crv-muted">没有检查</p>;
   if (!detail.checkRuns.length) return <p data-tone={summary.tone}>{summary.label}</p>;
   return (
@@ -254,12 +286,14 @@ function Checks({ detail }: { detail: ForgePullRequestDetail }) {
               <li key={`${index}:${name}`} title={`${name}：${CHECK_LABELS[check.state]}`}>
                 <span data-tone={CHECK_TONES[check.state]}><Icon size={13} aria-label={CHECK_LABELS[check.state]} /></span>
                 <WebLink url={check.url}>{name}</WebLink>
+                <FixButton id={check.id} label={`检查 ${name}`} />
               </li>
             );
           })}
           {detail.checkRunsOmitted > 0 && <li className="crv-muted">还有 {detail.checkRunsOmitted} 项未显示</li>}
         </ul>
       )}
+      {failed.length > 1 && <button type="button" className="crv-link crv-fix-checks" onClick={() => start(failed)}><Wrench size={12} aria-hidden="true" />修复 {failed.length} 项失败的检查</button>}
     </>
   );
 }

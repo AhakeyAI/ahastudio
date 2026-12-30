@@ -17,7 +17,7 @@ import { appWindowSenderPolicy, createIpcGuard, mainWindowSenderPolicy, stopStat
 import { PERSISTENCE_FATAL_CHANNEL, registerDiagnosticsIpc, type PersistenceFatalState } from './ipc/diagnostics.js';
 import { CrashBreadcrumbs, recordCrashBreadcrumb, setCrashBreadcrumbs } from './diagnostics/crash-breadcrumbs.js';
 import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger } from './diagnostics/runtime-logger.js';
-import { registerSecretProvider } from './diagnostics/redaction.js';
+import { redactText, registerSecretProvider } from './diagnostics/redaction.js';
 import {
   PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, requireWithinDeadline,
   resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
@@ -74,7 +74,8 @@ import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { createForgeService, createForgeWatch } from './forge-host.js';
 import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
-import { findPlaces } from './forge/forge-places.js';
+import { openCheckout } from './forge/forge-checkout.js';
+import { findPlaces, sharesCheckout } from './forge/forge-places.js';
 import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -2206,6 +2207,16 @@ async function startApp() {
       ...workstreamStore.listWorkstreams().filter((ws) => ws.status !== 'archived')
         .map((ws) => ({ owner: `workstream:${ws.id}` as const, cwds: ws.repos.map((repo) => repo.rootPath) })),
     ]),
+    fixSource: async (owner) => {
+      const id = owner.slice(owner.indexOf(':') + 1);
+      if (owner.startsWith('workstream:')) return workstreamService.git.pullRequestSource(id);
+      const info = openConversation(id);
+      if (!info) return { problem: '这个对话已经不存在。' };
+      const working = agentSessions.list().filter((other) => other.status === 'running' || other.status === 'starting' || other.handoff).map((other) => other.cwd);
+      return await sharesCheckout(info.cwd, working) ? { problem: '这个目录里有对话正在运行，或已交给终端，等它结束后再推送。' } : { cwd: info.cwd };
+    },
+    openCheckout,
+    redact: redactText,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     isAppWindow: isAppWindowSender,
     credentialsChanged: () => { forgeWatch.reset(); forgeChanged(); },

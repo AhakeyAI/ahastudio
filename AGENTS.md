@@ -291,7 +291,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `SETTINGS_SEARCH_ENTRIES` and the same `settingId` on its row; a new section also goes into `SettingsSection` and `SETTINGS_SECTION_IDS`
   (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
   Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
-- GitHub (`electron/forge/`, `github.com` only; writes nothing except pull requests the person asks for): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
+- GitHub (`electron/forge/`, `github.com` only; writes nothing except pull requests the person asks for and fixes they push): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
   never replaced by another account), `forge-http.ts` (one host per credential, ETag, rate limits), `github-adapter.ts` + `github-reviews.ts`
   (GraphQL reads and their mapping), `forge-service.ts`. Creating a pull request (`forge-create.ts`): look for an open one, push with `syncRemote`, wait until
   GitHub shows the commit, then one POST that is never repeated: an unclear answer is settled by looking, and stays `unknown` when GitHub cannot be asked.
@@ -306,9 +306,14 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   integration gets `deliveredByPr`, never `finalizedOid`: nobody may push or finalize the target because of it, and the next `prepare` starts a new one. Squash and rebase merges are
   proven by `merged-pull-request` in `git-merge-proof.ts`: read live, same repository and target, branch tip equal to the merged head. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
   `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows;
-  `PullRequestOwners` links, unlinks and opens the conversations of a pull request, `forge-places.ts` tells which work in its repository), `src/lib/{forge,code-review,link-owners}-model.ts`,
+  `PullRequestOwners` links, unlinks and opens the conversations of a pull request, `forge-places.ts` tells which work in its repository), `src/lib/{forge,code-review,link-owners,fix}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
-  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links}.spec.mjs`.
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links,14-forge-fix}.spec.mjs`.
+  Fix loop: `forge-fix-prompt.ts` drafts the request from failed checks (`forge-log-extractor.ts`: annotations, then the failed step's log) and comments, redacted, at most 28 KiB, everything
+  GitHub said inside a numbered `<github-content>` block. No sentence outside the block may name a pull request, and `withoutGitHubContent` drops the block before a message counts as asking for one.
+  `useFixDelivery` only fills a composer (linked conversation, another in the repository, or a new one in the worktree `forge-checkout.ts` finds or makes); an Orchestrator gets its own wording.
+  Outside users' comments are never preselected. `forge-push.ts` is the person's 「推送修复」: exactly the commit they saw, forward only, to the pull request's branch, refused while a writer runs in that
+  checkout; it changes no delivery ceiling. `forge-alerts.ts` tells once per check on a head and per open thread (the first look is the baseline) and feeds the Activity Center.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

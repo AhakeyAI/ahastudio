@@ -2574,6 +2574,18 @@ export interface ForgePullRequestSummary extends ForgePullRequestRef {
   unresolvedThreads: number | null;
   /** The pull request has more threads than were read, so the count is a lower bound. */
   unresolvedIncomplete: boolean;
+  /** Names of the checks that failed; null when the credential may not read checks. */
+  failedChecks: string[] | null;
+  /** Unresolved threads somebody else started; null when the credential may not read them. */
+  openThreads: string[] | null;
+}
+
+/** What went wrong with a linked pull request since the person last knew. */
+export interface ForgeAlert {
+  at: number;
+  checks: string[];
+  threads: number;
+  changesRequested: boolean;
 }
 
 /** `session:<id>` or `workstream:<id>`. */
@@ -2589,6 +2601,7 @@ export interface ForgeLinkedPullRequest {
   pullRequest: ForgePullRequestSummary | null;
   /** Why the last read failed. */
   failure: ForgeFailure | null;
+  alert: ForgeAlert | null;
 }
 
 export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
@@ -2644,6 +2657,8 @@ export interface ForgeReviewer {
 }
 
 export interface ForgeCheck {
+  /** `run:<check run id>`, or `status:<name>` for a service that only reports a state. */
+  id: string;
   name: string;
   /** The workflow it belongs to. */
   group: string | null;
@@ -2651,9 +2666,13 @@ export interface ForgeCheck {
   url: string | null;
 }
 
+/** How the author of a comment relates to the repository; `outside` is everyone who may not write to it. */
+export type ForgeRelation = 'self' | 'owner' | 'member' | 'collaborator' | 'outside';
+
 export interface ForgeComment {
   id: string;
   author: string;
+  relation: ForgeRelation;
   /** Untrusted Markdown. */
   body: string;
   at: string;
@@ -2693,6 +2712,31 @@ export interface ForgePullRequestDetail {
   activityIncomplete: boolean;
 }
 
+/** What the person picked to have fixed, by the ids of the pull request's checks, threads, comments and reviews. */
+export interface ForgeFixRequest {
+  repo: string;
+  number: number;
+  checks: string[];
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export interface ForgeFixPrompt {
+  text: string;
+  included: number;
+  total: number;
+  /** What could not be read, such as an expired log. */
+  notes: string[];
+}
+
+/** Commits of a checkout compared with the pull request on GitHub, read now. */
+export type ForgePushState =
+  | { kind: 'ready'; head: string; ahead: number; uncommitted: number }
+  | { kind: 'up-to-date'; uncommitted: number }
+  | { kind: 'behind' | 'diverged' }
+  | { kind: 'blocked'; reason: string };
+
 export interface ForgeFileChange {
   path: string;
   previousPath: string | null;
@@ -2729,6 +2773,13 @@ export interface ForgeApi {
   links(opts: { viewed: ForgeLinkOwner | null }): Promise<ForgeReply<ForgeLinks>>;
   link(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<void>>;
   unlink(opts: { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  /** A draft asking an agent to fix the picked checks and comments, read again from GitHub. */
+  fixPrompt(request: ForgeFixRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  pushState(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<ForgePushState>>;
+  /** `head`: the commit the person saw as not pushed yet. */
+  pushFixes(opts: { owner: ForgeLinkOwner; repo: string; number: number; head: string }): Promise<ForgeReply<void>>;
+  /** Finds or creates a checkout of the pull request's branch among the repositories in `folders`. */
+  openCheckout(opts: { repo: string; number: number; folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
   /** Which conversations and Workstreams work in a checkout of one of these repositories. */
   places(opts: { repos: string[] }): Promise<ForgeReply<ForgePlace[]>>;
   onLinksChanged(cb: (links: ForgeLinks) => void): () => void;

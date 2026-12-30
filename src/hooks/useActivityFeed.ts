@@ -24,6 +24,7 @@ import { inferMainRepoFromAutoWorktree } from '../lib/terminal-lineage';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { workstreamClient } from '../lib/workstream-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
+import { useForgeLinks } from './useForgeLinks';
 import type { AgentSessionInfo, WorkerTimelineSnapshot, WorkstreamAgentView, WorkstreamSnapshot } from '../types';
 
 /** Idle conversations whose last turn the open center reads, newest first. */
@@ -142,6 +143,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const dismissedKeys = useSyncExternalStore(activityDismissals.subscribe, activityDismissals.getSnapshot);
+  const { links: pullRequests } = useForgeLinks();
   const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const gitState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
   const [timelineRev, setTimelineRev] = useState(0);
@@ -315,11 +317,12 @@ export function useActivityFeed({ expanded, terminals, projects }: {
       sessionMarks: (id) => sessionMarks.get(id),
       projectOf: (cwd) => resolveProjectFolder(cwd, folders),
       gitDelivery,
+      pullRequests,
       now: Date.now(),
     });
     // timelineRev / marksRev stand for store reads the deps cannot see.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, stableTerminals, loadedWorkstreams, wsState.snapshot, projectsKey, timelineRev, marksRev, gitDelivery]);
+  }, [sessions, stableTerminals, loadedWorkstreams, wsState.snapshot, projectsKey, timelineRev, marksRev, gitDelivery, pullRequests]);
 
   const visible = useMemo(() => visibleItems(build.items, dismissedKeys), [build.items, dismissedKeys]);
   const counts = useMemo(() => activityCounts(visible), [visible]);

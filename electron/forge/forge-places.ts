@@ -1,3 +1,4 @@
+import { relative } from 'node:path';
 import { inspectGitRepo } from '../git/git-service.js';
 import { remoteRepositories } from './forge-create.js';
 import type { ForgeLinkOwner, ForgePlace } from './forge-types.js';
@@ -19,6 +20,16 @@ export async function findPlaces(repos: readonly string[], candidates: readonly 
     const folder = folders.get(cwd);
     return folder && [...folder.repos].some(repo => wanted.has(repo)) ? [{ owner, cwd, branch: folder.branch }] : [];
   }));
+}
+
+/** Whether one of `cwds` lies in the same checkout as `cwd`. */
+export async function sharesCheckout(cwd: string, cwds: readonly string[]): Promise<boolean> {
+  const rootOf = async (folder: string) => {
+    const repo = await inspectGitRepo(folder).catch(() => null);
+    return repo?.ok ? repo.rootPath ?? null : null;
+  };
+  const root = await rootOf(cwd);
+  return root !== null && (await Promise.all([...new Set(cwds)].map(rootOf))).some(other => other !== null && relative(other, root) === '');
 }
 
 async function inspectFolder(cwd: string): Promise<{ repos: Set<string>; branch: string | null } | null> {

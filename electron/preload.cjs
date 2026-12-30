@@ -312,6 +312,10 @@ const api = {
     link: (opts) => ipcRenderer.invoke('forge:link', opts),
     unlink: (opts) => ipcRenderer.invoke('forge:unlink', opts),
     places: (opts) => ipcRenderer.invoke('forge:places', opts),
+    fixPrompt: (request) => ipcRenderer.invoke('forge:fix-prompt', request),
+    pushState: (opts) => ipcRenderer.invoke('forge:push-state', opts),
+    pushFixes: (opts) => ipcRenderer.invoke('forge:push-fixes', opts),
+    openCheckout: (opts) => ipcRenderer.invoke('forge:open-checkout', opts),
     onLinksChanged: (cb) => {
       const listener = (_event, links) => cb(links);
       ipcRenderer.on('forge:links-changed', listener);

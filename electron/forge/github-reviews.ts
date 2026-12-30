@@ -1,8 +1,8 @@
-import type { GraphqlError, PullRequestNode, Rollup } from './github-adapter.js';
+import type { GraphqlError, PullRequestNode } from './github-adapter.js';
 import {
   GITHUB_HOST,
   type ForgeActivity, type ForgeCheck, type ForgeComment, type ForgeFileChange, type ForgePullRequestDetail,
-  type ForgePullRequestItem, type ForgePullRequestList, type ForgePullRequestQuery, type ForgeReviewer, type ForgeReviewSection,
+  type ForgePullRequestItem, type ForgePullRequestList, type ForgePullRequestQuery, type ForgeRelation, type ForgeReviewer, type ForgeReviewSection,
 } from './forge-types.js';
 
 export const FILES_PER_PAGE = 100;
@@ -63,7 +63,7 @@ export function toList(page: ListPage | null | undefined): ForgePullRequestList 
   };
 }
 
-const COMMENT = 'id body createdAt url author { login }';
+const COMMENT = 'id body createdAt url viewerDidAuthor authorAssociation author { login }';
 
 export const DETAIL = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -85,7 +85,7 @@ export const DETAIL = `query($owner: String!, $name: String!, $number: Int!) {
         statusContextCountsByState { state count }
         nodes {
           __typename
-          ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
+          ... on CheckRun { databaseId name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
           ... on StatusContext { context state targetUrl }
         }
       } } } } }
@@ -111,9 +111,12 @@ export const DETAIL = `query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
-interface CommentNode { id: string; body: string; createdAt: string; url: string; author: Actor | null }
-interface CheckNode {
+interface CommentNode {
+  id: string; body: string; createdAt: string; url: string; author: Actor | null; viewerDidAuthor?: boolean; authorAssociation?: string;
+}
+export interface CheckNode {
   __typename: string;
+  databaseId?: number;
   name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null;
   checkSuite?: { workflowRun: { workflow: { name: string } } | null } | null;
   context?: string; state?: string; targetUrl?: string | null;
@@ -125,8 +128,8 @@ interface TimelineNode extends Partial<CommentNode> {
   actor?: Actor | null;
   commit?: { oid: string; messageHeadline: string; committedDate: string; author: { name: string | null; user: Actor | null } | null };
 }
-interface Nodes<T> { nodes: (T | null)[] }
-export interface DetailNode extends Omit<PullRequestNode, 'reviewThreads' | 'commits'> {
+export interface Nodes<T> { nodes: (T | null)[] }
+export interface DetailNode extends Omit<PullRequestNode, 'reviewThreads'> {
   body: string; createdAt: string; updatedAt: string; additions: number; deletions: number; changedFiles: number;
   mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN'; headRefName: string;
   author: Actor | null; headRepository: { nameWithOwner: string } | null;
@@ -137,7 +140,7 @@ export interface DetailNode extends Omit<PullRequestNode, 'reviewThreads' | 'com
     id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number | null;
     comments: Nodes<CommentNode> & { totalCount: number };
   }> & { pageInfo: { hasNextPage: boolean } }) | null;
-  commits: Nodes<{ commit: { statusCheckRollup: (Rollup & { contexts: Nodes<CheckNode> | null }) | null } | null }> | null;
+  commits: PullRequestNode['commits'];
   timelineItems: (Nodes<TimelineNode> & { pageInfo: { hasPreviousPage: boolean } }) | null;
 }
 
@@ -147,6 +150,7 @@ type DetailExtras = Omit<ForgePullRequestDetail, 'summary'>;
 export function toDetail(pr: DetailNode, errors: readonly GraphqlError[]): DetailExtras {
   const threads = present(pr.reviewThreads);
   const contexts = pr.commits?.nodes[0]?.commit?.statusCheckRollup?.contexts;
+  const checkRuns = present(contexts).map(toCheck);
   const requested = present(pr.reviewRequests).map(({ requestedReviewer }): ForgeReviewer => (
     { name: requestedReviewer?.login ?? requestedReviewer?.name ?? '无权查看的审查者', state: 'requested' }));
   // Someone asked again after a review is waiting, whatever they said before.
@@ -177,8 +181,8 @@ export function toDetail(pr: DetailNode, errors: readonly GraphqlError[]): Detai
     conflicting: pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING',
     labels: present(pr.labels).map(({ name, color }) => ({ name, color: /^[0-9a-f]{6}$/i.test(color) ? `#${color}` : null })),
     reviewers: [...requested, ...reviewed],
-    checkRuns: present(contexts).map(toCheck),
-    checkRunsOmitted: Math.max(0, (contexts?.totalCount ?? 0) - present(contexts).length),
+    checkRuns,
+    checkRunsOmitted: Math.max(0, (contexts?.totalCount ?? 0) - checkRuns.length),
     activity: activity.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)),
     activityIncomplete: Boolean(pr.timelineItems?.pageInfo.hasPreviousPage || pr.reviewThreads?.pageInfo.hasNextPage)
       || errors.some(error => error.path?.includes('timelineItems') || error.path?.includes('reviewThreads')),
@@ -210,12 +214,23 @@ function toActivity(node: TimelineNode): ForgeActivity[] {
 }
 
 function toComment(node: CommentNode): ForgeComment {
-  return { id: node.id, author: loginOf(node.author), body: node.body, at: node.createdAt, url: node.url };
+  return { id: node.id, author: loginOf(node.author), relation: relationOf(node), body: node.body, at: node.createdAt, url: node.url };
 }
 
+/** Someone who contributed before, or a bot, still cannot write to the repository. */
+function relationOf({ viewerDidAuthor, authorAssociation = '' }: Partial<CommentNode>): ForgeRelation {
+  if (viewerDidAuthor) return 'self';
+  return ({ OWNER: 'owner', MEMBER: 'member', COLLABORATOR: 'collaborator' } as Record<string, ForgeRelation>)[authorAssociation] ?? 'outside';
+}
+
+/** The names of the checks that failed; a cancelled one usually only made room for a newer run. */
+export const failedNames = (nodes: Partial<Nodes<CheckNode>> | null | undefined): string[] =>
+  present(nodes).map(toCheck).filter(check => check.state === 'failed').map(check => check.name);
+
 function toCheck(node: CheckNode): ForgeCheck {
-  if (node.__typename === 'StatusContext') return { name: node.context ?? '', group: null, state: checkState(node.state), url: webUrl(node.targetUrl) };
+  if (node.__typename === 'StatusContext') return { id: `status:${node.context ?? ''}`, name: node.context ?? '', group: null, state: checkState(node.state), url: webUrl(node.targetUrl) };
   return {
+    id: `run:${node.databaseId ?? node.name ?? ''}`,
     name: node.name ?? '',
     group: node.checkSuite?.workflowRun?.workflow.name ?? null,
     state: node.status === 'COMPLETED' ? checkState(node.conclusion) : 'pending',
@@ -246,7 +261,7 @@ function webUrl(url: string | null | undefined): string | null {
 }
 
 const loginOf = (actor: Actor | null | undefined): string => actor?.login ?? 'ghost';
-const present = <T>(connection: Nodes<T> | null | undefined): T[] => (connection?.nodes ?? []).flatMap(node => (node === null ? [] : [node]));
+const present = <T>(connection: Partial<Nodes<T>> | null | undefined): T[] => (connection?.nodes ?? []).flatMap(node => (node === null ? [] : [node]));
 
 export interface FileRow {
   filename: string; previous_filename?: string; status: string; additions: number; deletions: number; patch?: string;

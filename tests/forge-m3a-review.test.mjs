@@ -70,13 +70,13 @@ const detailNode = (more = {}) => ({
   reviewRequests: { nodes: [{ requestedReviewer: { login: 'ann' } }, { requestedReviewer: { name: 'Core team' } }, { requestedReviewer: null }] },
   latestReviews: { nodes: [{ state: 'APPROVED', author: { login: 'ann' } }, { state: 'CHANGES_REQUESTED', author: { login: 'bob' } }, { state: 'PENDING', author: { login: 'me' } }] },
   reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [
-    { id: 't1', isResolved: false, isOutdated: true, path: 'a.ts', line: null, comments: { totalCount: 5, nodes: [comment('c1', 4), comment('c2', 6)] } },
+    { id: 't1', isResolved: false, isOutdated: true, path: 'a.ts', line: null, comments: { totalCount: 5, nodes: [comment('c1', 4, { authorAssociation: 'MEMBER' }), comment('c2', 6, { viewerDidAuthor: true, authorAssociation: 'OWNER' })] } },
   ] },
   commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE', contexts: {
     totalCount: 4, checkRunCountsByState: [{ state: 'SUCCESS', count: 1 }, { state: 'FAILURE', count: 1 }], statusContextCountsByState: [{ state: 'PENDING', count: 1 }],
     nodes: [
-      { __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://ci.example/1', checkSuite: { workflowRun: { workflow: { name: 'CI' } } } },
-      { __typename: 'CheckRun', name: 'lint', status: 'IN_PROGRESS', conclusion: null, detailsUrl: 'file:///C:/evil.exe', checkSuite: null },
+      { __typename: 'CheckRun', databaseId: 120, name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://ci.example/1', checkSuite: { workflowRun: { workflow: { name: 'CI' } } } },
+      { __typename: 'CheckRun', databaseId: 121, name: 'lint', status: 'IN_PROGRESS', conclusion: null, detailsUrl: 'file:///C:/evil.exe', checkSuite: null },
       { __typename: 'StatusContext', context: 'deploy', state: 'ERROR', targetUrl: 'javascript:alert(1)' },
     ],
   } } } }] },
@@ -101,15 +101,18 @@ test('detail: reviewers, checks and activity are told apart, and only web links 
   assert.deepEqual(detail.reviewers.map(({ name, state }) => `${name}:${state}`),
     ['ann:requested', 'Core team:requested', '无权查看的审查者:requested', 'bob:changes_requested']);
   assert.deepEqual(detail.checkRuns, [
-    { name: 'unit', group: 'CI', state: 'passed', url: 'https://ci.example/1' },
-    { name: 'lint', group: null, state: 'pending', url: null },
-    { name: 'deploy', group: null, state: 'failed', url: null },
+    { id: 'run:120', name: 'unit', group: 'CI', state: 'passed', url: 'https://ci.example/1' },
+    { id: 'run:121', name: 'lint', group: null, state: 'pending', url: null },
+    { id: 'status:deploy', name: 'deploy', group: null, state: 'failed', url: null },
   ]);
   assert.equal(detail.checkRunsOmitted, 1);
   // Oldest first; empty comment-only reviews, unsent drafts and unknown entries are left out.
   assert.deepEqual(detail.activity.map(({ id }) => id), ['k1', 'opened', 't1', 'i1', 'r2', 'e1']);
   const thread = detail.activity.find(({ kind }) => kind === 'thread');
   assert.deepEqual([thread.omitted, thread.outdated, thread.resolved, thread.line], [3, true, false, null]);
+  assert.deepEqual(thread.comments.map(({ relation }) => relation), ['member', 'self']);
+  assert.equal(detail.activity.find(({ id }) => id === 'i1').relation, 'outside');
+  assert.deepEqual([detail.summary.failedChecks, detail.summary.openThreads], [['deploy'], ['t1']]);
   assert.equal(detail.activityIncomplete, false);
 });
 

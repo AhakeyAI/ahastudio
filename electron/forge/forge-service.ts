@@ -5,12 +5,14 @@ import {
 } from './forge-create.js';
 import { cleanForgeToken, type ForgeCredentials } from './forge-credentials.js';
 import { isSupportedForgeHost } from './forge-remote.js';
+import { buildFixPrompt, type FixSelection } from './forge-fix-prompt.js';
+import { pushFixes, readPushState, type FixSource } from './forge-push.js';
 import type { ForgeStore } from './forge-store.js';
 import type { GitHubAdapter } from './github-adapter.js';
 import {
   ForgeError, GITHUB_HOST, type ForgeAccount, type ForgeBranchStatus, type ForgeCreateOutcome, type ForgeCreatePlan, type ForgeCredential, type ForgeFailure,
   type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery, type ForgePullRequestRef,
-  type ForgePullRequestSummary,
+  type ForgeFixPrompt, type ForgeFixRequest, type ForgePullRequestSummary, type ForgePushState,
 } from './forge-types.js';
 
 export interface ForgeServicePorts {
@@ -89,6 +91,33 @@ export class ForgeService {
 
   pullRequestFiles(repo: string, number: number, page: number): Promise<ForgeFilePage> {
     return this.read(['files', repo, number, page], call => this.github.files(repo, number, page, call));
+  }
+
+  /** Reads everything again: what is on screen may be older than what the person wants fixed. */
+  async fixPrompt({ repo, number, checks, comments, coordinator }: ForgeFixRequest, redact: (text: string) => string): Promise<ForgeFixPrompt> {
+    const detail = await this.pullRequest(repo, number);
+    const wanted = new Set([...checks, ...comments]);
+    const picked = detail.checkRuns.filter(check => wanted.has(check.id));
+    const failures = await Promise.all(picked.map(async ({ id, group }) => {
+      const run = /^run:(\d+)$/.exec(id)?.[1];
+      return run ? this.read(['check', repo, id], call => this.github.checkFailure(repo, Number(run), group !== null, call)) : null;
+    }));
+    const selection: FixSelection = {
+      coordinator,
+      checks: picked.map((check, index) => ({ check, failure: failures[index] })),
+      comments: detail.activity.flatMap(item => item.kind !== 'commit' && item.kind !== 'event' && wanted.has(item.id) ? [item] : []),
+    };
+    if (!selection.checks.length && !selection.comments.length) throw new ForgeError('not_found', '选中的内容已经不在了，请刷新后重新选择');
+    return buildFixPrompt(detail, selection, redact);
+  }
+
+  async pushState(source: FixSource, repo: string, number: number): Promise<ForgePushState> {
+    return readPushState(source, (await this.pullRequest(repo, number)).summary);
+  }
+
+  /** The person's click. Pushes exactly the commit they saw, and only on top of what GitHub has right now. */
+  async pushFixes(source: FixSource, repo: string, number: number, head: string): Promise<void> {
+    await pushFixes(source, (await this.pullRequest(repo, number)).summary, head, this.ports.push);
   }
 
   async createPlan(input: CreatePlanInput): Promise<ForgeCreatePlan> {

@@ -1,16 +1,23 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
+import type { ForgeCheckout } from '../forge/forge-checkout.js';
+import type { FixSource } from '../forge/forge-push.js';
 import { toFailure, type ForgeService } from '../forge/forge-service.js';
-import type { ForgeFailure, ForgeLinkOwner, ForgePlace } from '../forge/forge-types.js';
+import type { ForgeFailure, ForgeLinkOwner, ForgePlace, ForgePullRequestRef } from '../forge/forge-types.js';
 import type { ForgeWatch } from '../forge/forge-watch.js';
 import { fromTopFrame, senderIdOf } from './validators.js';
 
 export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
 
 export interface ForgeIpcDeps {
-  service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus' | 'pullRequests' | 'pullRequest' | 'pullRequestFiles'>;
-  watch: Pick<ForgeWatch, 'view' | 'snapshot' | 'seen' | 'linkByNumber' | 'unlink'>;
+  service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus' | 'pullRequests' | 'pullRequest' | 'pullRequestFiles'
+    | 'fixPrompt' | 'pushState' | 'pushFixes'>;
+  watch: Pick<ForgeWatch, 'view' | 'snapshot' | 'seen' | 'linkByNumber' | 'unlink' | 'nudge'>;
   places(repos: string[]): Promise<ForgePlace[]>;
+  /** Where a conversation or Workstream would push its fixes from, or why it may not right now. */
+  fixSource(owner: ForgeLinkOwner): Promise<FixSource>;
+  openCheckout(pullRequest: ForgePullRequestRef, folders: string[]): Promise<ForgeCheckout>;
+  redact(text: string): string;
   isMainWindow(webContentsId: number): boolean;
   /** The main window or the standalone settings window. */
   isAppWindow(webContentsId: number): boolean;
@@ -23,6 +30,7 @@ const HOST = z.string().min(1).max(255);
 const REPO = z.string().max(200).regex(/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/);
 const NUMBER = z.number().int().positive().max(2_147_483_647);
 const OWNER = z.string().max(256).regex(/^(?:session|workstream):./).transform(owner => owner as ForgeLinkOwner);
+const IDS = z.array(z.string().min(1).max(300)).max(200);
 const LIST = z.object({
   sections: z.array(z.enum(['mine', 'requested', 'team'])).min(1).max(3).refine(list => new Set(list).size === list.length),
   text: z.string().max(200),
@@ -31,7 +39,7 @@ const LIST = z.object({
 }).strict().refine(query => !query.cursor || query.sections.length === 1);
 
 /** Person-only. A token goes in through `save-token` and never comes back out. */
-export function registerForgeIpc({ service, watch, places, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
+export function registerForgeIpc({ service, watch, places, fixSource, openCheckout, redact, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
   const channels: string[] = [];
   const handle = <T extends z.ZodTypeAny>(
     channel: string, allowed: (id: number) => boolean, schema: T, run: (input: z.infer<T>) => Promise<unknown>,
@@ -81,5 +89,15 @@ export function registerForgeIpc({ service, watch, places, isMainWindow, isAppWi
   handle('forge:link', isMainWindow, z.object({ owner: OWNER, repo: REPO, number: NUMBER }).strict(), ({ owner, repo, number }) => watch.linkByNumber(owner, repo, number));
   handle('forge:unlink', isMainWindow, z.object({ owner: OWNER }).strict(), ({ owner }) => watch.unlink(owner));
   handle('forge:places', isMainWindow, z.object({ repos: z.array(REPO).min(1).max(2) }).strict(), ({ repos }) => places(repos));
+  handle('forge:fix-prompt', isMainWindow, z.object({ repo: REPO, number: NUMBER, checks: IDS, comments: IDS, coordinator: z.boolean().optional() }).strict(), request => service.fixPrompt(request, redact));
+  handle('forge:push-state', isMainWindow, z.object({ owner: OWNER, repo: REPO, number: NUMBER }).strict(),
+    async ({ owner, repo, number }) => service.pushState(await fixSource(owner), repo, number));
+  handle('forge:push-fixes', isMainWindow, z.object({ owner: OWNER, repo: REPO, number: NUMBER, head: z.string().regex(/^[0-9a-f]{40,64}$/) }).strict(),
+    async ({ owner, repo, number, head }) => {
+      await service.pushFixes(await fixSource(owner), repo, number, head);
+      watch.nudge();
+    });
+  handle('forge:open-checkout', isMainWindow, z.object({ repo: REPO, number: NUMBER, folders: z.array(z.string().min(1).max(4096)).max(100) }).strict(),
+    async ({ repo, number, folders }) => openCheckout((await service.pullRequest(repo, number)).summary, folders));
   return () => { for (const channel of channels) ipcMain.removeHandler(channel); };
 }

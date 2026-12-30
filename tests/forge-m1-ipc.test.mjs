@@ -27,13 +27,19 @@ function setup(t, overrides = {}) {
       pullRequests: record('pullRequests', { sections: {}, incomplete: false }),
       pullRequest: record('pullRequest', { summary: 'summary' }),
       pullRequestFiles: record('pullRequestFiles', { files: [], more: false }),
+      fixPrompt: record('fixPrompt', { text: '', included: 0, total: 0, notes: [] }),
+      pushState: record('pushState', { kind: 'up-to-date', uncommitted: 0 }),
+      pushFixes: record('pushFixes'),
       ...overrides,
     },
     watch: {
       view: owner => { calls.push(['view', owner]); }, snapshot: () => ({}), seen: pullRequest => { calls.push(['seen', pullRequest]); },
-      linkByNumber: record('linkByNumber'), unlink: record('unlink'),
+      linkByNumber: record('linkByNumber'), unlink: record('unlink'), nudge: () => { calls.push(['nudge']); },
     },
     places: record('places', []),
+    fixSource: async owner => ({ cwd: owner }),
+    openCheckout: record('openCheckout', { cwd: 'C:/wt', created: true }),
+    redact: text => text,
     isMainWindow: id => id === MAIN,
     isAppWindow: id => id === MAIN || id === SETTINGS,
     credentialsChanged: () => { announced += 1; },
@@ -109,7 +115,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 11);
+  assert.equal(handlers.size, 15);
   dispose();
   assert.equal(handlers.size, 0);
 });
@@ -158,4 +164,24 @@ test('linking and unlinking belong to the main window and take only a conversati
   ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
   assert.equal((await invoke('forge:unlink', { owner: 'session:a' }, { id: SETTINGS })).failure.code, 'forbidden');
   assert.deepEqual(calls, expected);
+});
+
+test('fixing and pushing are the main window\'s, and a push names the commit the person saw', async t => {
+  const { invoke, calls } = setup(t);
+  const head = 'a'.repeat(40);
+  const push = { owner: 'session:a', repo: 'octo/demo', number: 7, head };
+  const fix = { repo: 'octo/demo', number: 7, checks: ['run:1'], comments: ['t1'] };
+  assert.equal((await invoke('forge:push-fixes', push)).ok, true);
+  assert.deepEqual(calls, [['pushFixes', { cwd: 'session:a' }, 'octo/demo', 7, head], ['nudge']]);
+  assert.equal((await invoke('forge:push-state', { owner: 'workstream:w', repo: 'octo/demo', number: 7 })).ok, true);
+  assert.equal((await invoke('forge:fix-prompt', fix)).ok, true);
+  assert.equal((await invoke('forge:open-checkout', { repo: 'octo/demo', number: 7, folders: ['C:/repo'] })).ok, true);
+  assert.deepEqual(calls.at(-1), ['openCheckout', 'summary', ['C:/repo']]);
+  const before = calls.length;
+  for (const [channel, input] of [
+    ['forge:push-fixes', { ...push, head: 'HEAD' }], ['forge:push-fixes', { ...push, force: true }], ['forge:push-fixes', { ...push, owner: 'agent:a' }],
+    ['forge:fix-prompt', { ...fix, checks: Array(201).fill('x') }], ['forge:open-checkout', { repo: 'octo/..', number: 7, folders: [] }],
+  ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
+  for (const [channel, input] of [['forge:push-fixes', push], ['forge:fix-prompt', fix]]) assert.equal((await invoke(channel, input, { id: SETTINGS })).failure.code, 'forbidden');
+  assert.equal(calls.length, before);
 });

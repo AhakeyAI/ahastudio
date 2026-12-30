@@ -7,6 +7,7 @@ import type { ControlPlaneMount } from '../agent-runtime/control-plane.js';
 import { isWidgetMessage } from '../agent-runtime/widget-message.js';
 import { FULL_GIT_OID, validateGitRefName } from '../git/git-exec.js';
 import { planProblem, readChanges, type CreatePullRequestInput } from './forge-create.js';
+import { withoutGitHubContent } from './forge-fix-prompt.js';
 import { toFailure, type ForgeService } from './forge-service.js';
 import {
   GITHUB_HOST, type ForgeCreatedPullRequest, type ForgeCreatePlan, type ForgeLinkOwner, type ForgePullRequestRef,
@@ -132,7 +133,7 @@ export function createForgeMcp(deps: ForgeMcpDeps) {
   function refusal(id: string, readOnly: boolean): string | null {
     if (readOnly) return '这个对话是只读的，不能推送或创建 PR。请让本人先切换权限。';
     const turn = deps.turn(id);
-    if (turn?.origin !== 'person' || isWidgetMessage(turn.prompt) || !ASKS_FOR_ONE.test(turn.prompt)) {
+    if (turn?.origin !== 'person' || isWidgetMessage(turn.prompt) || !ASKS_FOR_ONE.test(withoutGitHubContent(turn.prompt))) {
       return '没有创建：只有本人在这一轮的消息里亲自要求提交 PR 时才可以。请告诉本人改动已准备好，回复「提交 PR」就会提交。不要改用其他方式推送。';
     }
     return null;

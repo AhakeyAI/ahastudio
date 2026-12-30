@@ -1,9 +1,11 @@
 import { ChevronDown, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, RotateCw, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type { FixActions } from '../../hooks/useFixDelivery';
 import { useForgeRead } from '../../hooks/useForgeRead';
+import { reviewMemory as memory } from '../../lib/code-review-memory';
 import { parsePullRequestRef, refKey, REVIEW_SECTIONS, timeAgo, type PullRequestRef } from '../../lib/code-review-model';
 import { failureText } from '../../lib/forge-model';
-import type { ForgeFailure, ForgeLinkOwner, ForgePullRequestItem, ForgePullRequestList, ForgePullRequestLists, ForgeReviewSection } from '../../types';
+import type { ForgeFailure, ForgePullRequestItem, ForgePullRequestList, ForgePullRequestLists, ForgeReviewSection } from '../../types';
 import { LoadingSpinner, Segmented, SpinnerFrame } from '../ui';
 import { Avatar, FailureNotice, OpenForgeSettings } from './forge-parts';
 import { PullRequestView } from './PullRequestView';
@@ -14,14 +16,11 @@ const PREVIEW_ROWS = 5;
 const SEARCH_DELAY_MS = 350;
 type ListState = 'open' | 'closed';
 
-// The page is unmounted while closed; it comes back where the person left it.
-const memory: { selected: PullRequestRef | null; state: ListState } = { selected: null, state: 'open' };
-
-export function CodeReviewCenter({ onClose, onOpenSettings, onOpenOwner }: {
+export function CodeReviewCenter({ onClose, onOpenSettings, actions }: {
   onClose: () => void;
   onOpenSettings: () => void;
-  /** Shows the conversation or Workstream a pull request belongs to. */
-  onOpenOwner: (owner: ForgeLinkOwner) => void;
+  /** How the page reaches conversations and Workstreams. */
+  actions: FixActions;
 }) {
   const [selected, setSelected] = useState(memory.selected);
   const [state, setState] = useState(memory.state);
@@ -48,6 +47,8 @@ export function CodeReviewCenter({ onClose, onOpenSettings, onOpenOwner }: {
     window.vibeMeet.forge?.pullRequests({ sections: REVIEW_SECTIONS.map(({ id }) => id), text, state }));
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // A dialog of the page bubbles through React, not through the DOM.
+    if (!event.currentTarget.contains(event.target as Node)) return;
     if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
       if (input) setInput('');
       else onClose();
@@ -99,7 +100,7 @@ export function CodeReviewCenter({ onClose, onOpenSettings, onOpenOwner }: {
           {lists.data?.incomplete && <p className="crv-note">GitHub 没有返回全部结果，可能有组织未授权当前账号。</p>}
         </div>
       </aside>
-      {selected ? <PullRequestView key={refKey(selected)} target={selected} onOpenOwner={onOpenOwner} /> : (
+      {selected ? <PullRequestView key={refKey(selected)} target={selected} actions={actions} /> : (
         <div className="crv-empty">
           <GitPullRequest size={26} aria-hidden="true" />
           <strong>选择一个 Pull Request</strong>

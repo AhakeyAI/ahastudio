@@ -1,6 +1,7 @@
 import { rateLimited, type ForgeHttp } from './forge-http.js';
+import type { Annotation, CheckFailure, FailedStep } from './forge-log-extractor.js';
 import {
-  DETAIL, FILES_PER_PAGE, listQuery, stateOf, toDetail, toFile, toList, type DetailNode, type FileRow, type ListPage,
+  DETAIL, failedNames, FILES_PER_PAGE, listQuery, stateOf, toDetail, toFile, toList, type CheckNode, type DetailNode, type FileRow, type ListPage, type Nodes,
 } from './github-reviews.js';
 import {
   ForgeError, GITHUB_HOST,
@@ -31,11 +32,12 @@ const SUMMARY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       title url state isDraft headRefOid baseRefName reviewDecision
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts {
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments(first: 1) { nodes { viewerDidAuthor } } } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) {
         totalCount
         checkRunCountsByState { state count }
         statusContextCountsByState { state count }
+        nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } }
       } } } } }
     }
   }
@@ -72,12 +74,13 @@ interface CandidateRepo { nameWithOwner: string; open: { nodes: (Candidate | nul
 interface StateCount { state: string; count: number }
 export interface Rollup {
   state: string;
-  contexts: { totalCount: number; checkRunCountsByState: StateCount[] | null; statusContextCountsByState: StateCount[] | null } | null;
+  contexts: (Partial<Nodes<CheckNode>> & { totalCount: number; checkRunCountsByState: StateCount[] | null; statusContextCountsByState: StateCount[] | null }) | null;
 }
+interface ThreadNode { id: string; isResolved: boolean; comments?: Nodes<{ viewerDidAuthor?: boolean }> | null }
 export interface PullRequestNode {
   title: string; url: string; state: 'OPEN' | 'CLOSED' | 'MERGED'; isDraft: boolean; headRefOid: string; baseRefName: string;
   reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
-  reviewThreads: { pageInfo: { hasNextPage: boolean }; nodes: ({ isResolved: boolean } | null)[] } | null;
+  reviewThreads: { pageInfo: { hasNextPage: boolean }; nodes: (ThreadNode | null)[] } | null;
   commits: { nodes: ({ commit: { statusCheckRollup: Rollup | null } | null } | null)[] } | null;
 }
 
@@ -201,6 +204,33 @@ export class GitHubAdapter {
     return { files: rows.map(toFile), more: rows.length === FILES_PER_PAGE };
   }
 
+  /** Why a check failed: its annotations and report and, for GitHub Actions, the failed steps with the end of the log. */
+  async checkFailure(path: string, runId: number, actions: boolean, call: Call): Promise<CheckFailure> {
+    const { owner, name } = ownerAndName(path);
+    const repo = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+    const problems: ForgeError[] = [];
+    // One missing part, such as an expired log, must not hide the others.
+    const part = <T>(work: Promise<T>): Promise<T | null> => work.catch(error => {
+      if (!(error instanceof ForgeError) || !PARTIAL.has(error.code)) throw error;
+      problems.push(error);
+      return null;
+    });
+    const [annotations, run, job, log] = await Promise.all([
+      part(this.http.json<Annotation[]>({ url: `${repo}/check-runs/${runId}/annotations?per_page=50`, ...call })),
+      actions ? null : part(this.http.json<{ output?: { title?: string | null; summary?: string | null; text?: string | null } }>({ url: `${repo}/check-runs/${runId}`, ...call })),
+      actions ? part(this.http.json<{ steps?: (FailedStep & { conclusion: string | null })[] }>({ url: `${repo}/actions/jobs/${runId}`, ...call })) : null,
+      actions ? part(this.http.tail({ url: `${repo}/actions/jobs/${runId}/logs`, ...call })) : null,
+    ]);
+    return {
+      annotations: Array.isArray(annotations) ? annotations : [],
+      report: [run?.output?.title, run?.output?.summary, run?.output?.text].filter(Boolean).join('\n\n'),
+      steps: (job?.steps ?? []).filter(step => step.conclusion === 'failure' || step.conclusion === 'timed_out'),
+      log,
+      logMissing: actions && !log,
+      forbidden: problems.some(problem => problem.code === 'forbidden'),
+    };
+  }
+
   private async graphql<T>(query: string, variables: Record<string, unknown>, call: Call): Promise<{ data: T | null; errors: GraphqlError[] }> {
     if (call.credential.host !== GITHUB_HOST) throw new ForgeError('unsupported_host', '暂不支持该托管平台');
     const reply = await this.http.json<{ data?: T | null; errors?: GraphqlError[] } | null>(
@@ -228,6 +258,8 @@ function summarize(ref: ForgePullRequestRef, pr: PullRequestNode, errors: readon
     reviewDecision: pr.reviewDecision ? pr.reviewDecision.toLowerCase() as ForgePullRequestSummary['reviewDecision'] : null,
     unresolvedThreads: threads ? threads.nodes.filter(node => node && !node.isResolved).length : null,
     unresolvedIncomplete: threads?.pageInfo.hasNextPage ?? false,
+    failedChecks: refused('commits') ? null : failedNames(pr.commits?.nodes[0]?.commit?.statusCheckRollup?.contexts),
+    openThreads: threads ? threads.nodes.flatMap(node => node && !node.isResolved && !node.comments?.nodes?.[0]?.viewerDidAuthor ? [node.id] : []) : null,
   };
 }
 
@@ -246,6 +278,7 @@ function ownerAndName(path: string): { owner: string; name: string } {
   return { owner, name };
 }
 
+const PARTIAL = new Set(['not_found', 'forbidden', 'bad_response', 'server_error', 'timeout']);
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED', 'COMPLETED']);
 const FAILED = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 

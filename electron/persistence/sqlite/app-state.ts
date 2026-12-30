@@ -259,6 +259,13 @@ export function appRepository(db: DatabaseSync, root: string) {
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },
+    /** What the person was already told about their linked pull requests. */
+    readForgeAlerts(): Json | null {
+      return read('forge:alerts').document;
+    },
+    saveForgeAlerts(document: Json) {
+      immediate(db, () => { save('forge:alerts', read('forge:alerts').revision, document); });
+    },
     /** Which template a Workstream was created from; it cannot be worked out later. */
     saveWorkstreamTemplate({ workstreamId, template }: { workstreamId: string; template: { id: string; version: number } | null }) {
       const domain = templatePrefix + workstreamId;

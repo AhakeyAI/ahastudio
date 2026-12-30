@@ -99,6 +99,7 @@ import { formatShortcut } from './ui';
 import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerDrafts } from '../lib/composer-drafts';
 import { ConversationFolders, TerminalStart } from './launcher/EmptySessionAgentSwitcher';
+import { reviewMemory } from '../lib/code-review-memory';
 import { composerFocusRequests, launchReadyTerminal, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
@@ -975,9 +976,12 @@ export function LocalTerminalWorkspace({
     const draft = composerDrafts.get(sessionId);
     return Boolean(draft.text.trim() || draft.attachments.length);
   };
-  const openConversation = async (provider: AgentDriverId, cwd: string) => {
+  const openConversation = async (provider: AgentDriverId, cwd: string): Promise<string | null> => {
     const res = await launchDesktopSession({ provider, cwd });
-    if (!res.ok) return void toast.error(res.error);
+    if (!res.ok) {
+      toast.error(res.error);
+      return null;
+    }
     const { windows: open, activeWindowId } = stageWindowStore.getSnapshot();
     const shown = [activeWindowId, splitStateRef.current.secondaryId];
     for (const win of abandonedEmptyTabs(open, agentSessionClient.getOverview(), { shown, hasDraft })) {
@@ -985,6 +989,18 @@ export function LocalTerminalWorkspace({
       timelineSnapshotStore.forget(win.workerId!);
       void stageWindowStore.closeWindow(win.id);
     }
+    return res.sessionId ?? null;
+  };
+  /** The person's default agent; says so when there is none. `desktopOnly`: a terminal cannot take a draft. */
+  const defaultAgent = async (desktopOnly = false): Promise<LauncherAgent | null> => {
+    const ready = await launcherCatalog.ready();
+    const agents = launcherAgents(ready, 'session').filter((agent) =>
+      canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs) && (!desktopOnly || (agent.desktop && agent.driverId)));
+    const agent = agents.find((item) => item.id === resolveDefaultAgent(prefs.defaultSessionCli, agents, 'session'));
+    if (agent) return agent;
+    toast.error('没有找到可用的 Agent，请先安装并登录 Codex、Claude Code 等 CLI。');
+    quickStart?.onOpen();
+    return null;
   };
   /** 「新建对话」: opens the default agent in this folder right away, or returns to a conversation still empty there. */
   const startConversation = async (cwd: string | undefined) => {
@@ -993,14 +1009,8 @@ export function LocalTerminalWorkspace({
     try {
       dismissOverlay();
       setQuickJumpOpen(false);
-      const ready = await launcherCatalog.ready();
-      const agents = launcherAgents(ready, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
-      const agent = agents.find((item) => item.id === resolveDefaultAgent(prefs.defaultSessionCli, agents, 'session'));
-      if (!agent) {
-        toast.error('没有找到可用的 Agent，请先安装并登录 Codex、Claude Code 等 CLI。');
-        quickStart?.onOpen();
-        return;
-      }
+      const agent = await defaultAgent();
+      if (!agent) return;
       // An Orchestrator's internal folder is no project: fall back to the first known one, or ask.
       const path = (cwd && !isInternalFolder(cwd, internalCwds, directories) ? cwd : projectFolders[0]) ?? await pickCwd(defaultCwd);
       if (!path) return;
@@ -1197,6 +1207,11 @@ export function LocalTerminalWorkspace({
   /** Jumps from a page to where the work lives: its conversation, pane, or sub-agent tab. */
   const openActivityTarget = (target: ActivityTarget, from: 'activity' | 'review') => {
     if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
+    if (target.kind === 'pull-request') {
+      reviewMemory.selected = { repo: target.repo, number: target.number };
+      setCenter('review');
+      return;
+    }
     setCenter(null);
     setReturnTo(from);
     if (target.kind === 'pane') {
@@ -1256,6 +1271,19 @@ export function LocalTerminalWorkspace({
       kind: 'session', sessionId: id, cwd: session.cwd, provider: session.provider, title: session.title,
       workstreamId: session.workstreamId ?? null, orchestrator: session.sessionRole === 'orchestrator',
     }, 'review');
+  };
+
+  /** A conversation for the code review page, in a checkout that may be new to the app. */
+  const converseFromReview = async (cwd: string): Promise<string | null> => {
+    const agent = await defaultAgent(true);
+    if (!agent?.driverId) return null;
+    selectFolder(cwd, true);
+    const id = await openConversation(agent.driverId, cwd);
+    if (id) {
+      setCenter(null);
+      setReturnTo('review');
+    }
+    return id;
   };
 
   useActivityAttention({
@@ -2017,7 +2045,7 @@ export function LocalTerminalWorkspace({
         <div className="workspace-code-review">
           <RecoverableErrorBoundary boundaryId="code-review" title="代码审查出现了问题" className="is-fill">
             <Suspense fallback={null}>
-              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} onOpenOwner={openLinkOwner} />
+              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} actions={{ open: openLinkOwner, converse: converseFromReview, folders: projectFolders }} />
             </Suspense>
           </RecoverableErrorBoundary>
         </div>

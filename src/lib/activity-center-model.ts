@@ -3,6 +3,8 @@ import type {
   AgentSessionInfo,
   AgentSessionQuestion,
   AskUserQueueItem,
+  ForgeAlert,
+  ForgeLinks,
   GitDeliveryApprovalView,
   GitDeliverySnapshot,
   WorkerTimelineItem,
@@ -64,6 +66,7 @@ export type ActivityTarget =
       orchestrator: boolean;
     }
   | { kind: 'pane'; ptyId: string }
+  | { kind: 'pull-request'; repo: string; number: number }
   | { kind: 'workstream-agent'; workstreamId: string; agentId: string }
   | { kind: 'orchestrator'; workstreamId: string }
   | { kind: 'git-delivery'; workstreamId: string | null; swarmId: string | null; repoRootPath: string | null };
@@ -80,6 +83,7 @@ export type ActivityDetail =
   /** A decision of the whole Workstream: its objective, a team blueprint, or a finished result to merge. */
   | { kind: 'attention'; attention: WorkstreamAttention; workstreamId: string; readOnly: boolean }
   | { kind: 'terminal'; status: AgentPaneStatus }
+  | { kind: 'pull-request'; repo: string; number: number; alert: ForgeAlert }
   | { kind: 'outcome-unknown' }
   | { kind: 'queue-paused'; queued: number }
   | { kind: 'error'; message: string | null }
@@ -138,6 +142,8 @@ export interface ActivityInputs {
   projectOf?: (cwd: string) => string;
   /** Managed Git delivery snapshots of Workstreams and stand-alone Swarms. */
   gitDelivery?: readonly GitDeliveryActivityInput[];
+  /** Pull requests linked to conversations and Workstreams. */
+  pullRequests?: ForgeLinks;
   now: number;
 }
 
@@ -443,6 +449,28 @@ function attentionItems(inputs: ActivityInputs): ActivityItem[] {
   }))));
 }
 
+/** Linked pull requests with news the person has not dealt with; one row each, however many conversations share it. */
+function pullRequestItems(inputs: ActivityInputs): ActivityItem[] {
+  const rows = new Map<string, ActivityItem>();
+  for (const [owner, link] of Object.entries(inputs.pullRequests ?? {})) {
+    const { repo, number, alert, pullRequest } = link;
+    const id = `pull-request:${repo.toLowerCase()}#${number}`;
+    if (!alert || rows.has(id)) continue;
+    const ownerId = owner.slice(owner.indexOf(':') + 1);
+    const session = owner.startsWith('session:') ? inputs.sessions.find((item) => item.id === ownerId) : undefined;
+    const workstreamId = owner.startsWith('workstream:') ? ownerId : session?.workstreamId ?? null;
+    const ws = inputs.index?.workstreams.find((item) => item.id === workstreamId) ?? null;
+    const project = session ? resolveProject(session.cwd, inputs) : { key: `ws:${ownerId}`, label: ws?.title ?? repo };
+    rows.set(id, {
+      id, group: 'needs', statusLabel: alert.checks.length ? '检查失败' : '有新的评审意见', title: pullRequest?.title ?? `${repo}#${number}`,
+      projectKey: project.key, projectLabel: project.label, agentLabel: `PR #${number}`, cliId: null, at: alert.at,
+      cwd: session?.cwd ?? null, branch: pullRequest?.headBranch ?? null, workstreamId, workstreamTitle: ws?.title ?? null,
+      detail: { kind: 'pull-request', repo, number, alert }, target: { kind: 'pull-request', repo, number }, signature: `alert:${alert.at}`,
+    });
+  }
+  return [...rows.values()];
+}
+
 export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
   const items: ActivityItem[] = [];
   for (const session of inputs.sessions) {
@@ -460,6 +488,7 @@ export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
     items.push(...workstreamItems(snapshot, inputs));
   }
   items.push(...attentionItems(inputs));
+  items.push(...pullRequestItems(inputs));
   const gitIds = new Set<string>();
   for (const delivery of inputs.gitDelivery ?? []) {
     for (const item of gitDeliveryItems(delivery, inputs.now, inputs.projectOf)) {
@@ -661,9 +690,9 @@ export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, p
 // ---- Dismissal, filters, grouping ----
 
 export const dismissKey = (item: Pick<ActivityItem, 'id' | 'signature'>) => `${item.id}|${item.signature}`;
-/** Only settled rows can be cleared, and a result the person does not want to merge now: nothing waits for that. */
+/** Only settled rows can be cleared, and what nothing waits for: a result the person does not want to merge now, news about a pull request. */
 export const isDismissible = (item: Pick<ActivityItem, 'group'> & { detail?: ActivityDetail }) => item.group === 'error' || item.group === 'done'
-  || (item.detail?.kind === 'attention' && item.detail.attention.kind === 'deliver');
+  || item.detail?.kind === 'pull-request' || (item.detail?.kind === 'attention' && item.detail.attention.kind === 'deliver');
 
 export interface ActivityView {
   filter: ActivityFilter;

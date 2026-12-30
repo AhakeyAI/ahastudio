@@ -50,7 +50,7 @@ export async function branchTarget(cwd: string, remote?: string): Promise<Branch
   return { kind: 'ready', cwd: repo.rootPath, identity, repo: parsed, branch: targets.target ?? repo.branch, head: repo.head, targets };
 }
 
-async function readyTarget(cwd: string, remote?: string) {
+export async function readyTarget(cwd: string, remote?: string) {
   const target = await branchTarget(cwd, remote);
   if (target.kind !== 'ready') {
     if (target.kind === 'unsupported-host') throw new ForgeError('unsupported_host', '暂不支持该托管平台');
@@ -60,15 +60,15 @@ async function readyTarget(cwd: string, remote?: string) {
   return { ...target, head: target.head, remote: target.targets.push! };
 }
 
-const read = async (cwd: string, args: string[]) => {
+export const readGit = async (cwd: string, args: string[]) => {
   const result = await runGitCommand(args, { cwd, readOnly: true, maxBytes: 256 * 1024 });
   return result.exitCode === 0 && !result.truncated ? result.stdout.trim() : null;
 };
 
 /** The GitHub repositories the checkout pushes to, in lower case. */
 export async function remoteRepositories(cwd: string): Promise<Set<string>> {
-  const names = (await read(cwd, ['remote']) ?? '').split(/\r?\n/).filter(Boolean);
-  const repos = await Promise.all(names.map(async name => parseForgeRemote(await read(cwd, ['remote', 'get-url', '--push', name]) ?? '')));
+  const names = (await readGit(cwd, ['remote']) ?? '').split(/\r?\n/).filter(Boolean);
+  const repos = await Promise.all(names.map(async name => parseForgeRemote(await readGit(cwd, ['remote', 'get-url', '--push', name]) ?? '')));
   return new Set(repos.flatMap(repo => repo && isSupportedForgeHost(repo.host) ? [repo.path.toLowerCase()] : []));
 }
 
@@ -92,7 +92,7 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
   if (!baseInfo.oid) throw new ForgeError('not_found', `${base.repo} 没有分支 ${branch}`);
 
   const from = await forkPoint(cwd, head, base, baseInfo.oid, target.targets.remotes);
-  const count = from.oid ? Number(await read(cwd, ['rev-list', '--count', `${from.oid}..${head}`]) ?? NaN) : NaN;
+  const count = from.oid ? Number(await readGit(cwd, ['rev-list', '--count', `${from.oid}..${head}`]) ?? NaN) : NaN;
   return {
     identity: target.identity,
     stamp: target.targets.stamp,
@@ -145,23 +145,23 @@ export function planProblem({ head, base, push, pushIssue, commits, commitsStale
   return null;
 }
 
-async function pushState(cwd: string, head: string, remoteOid: string | null): Promise<ForgeCreatePlan['push']> {
+export async function pushState(cwd: string, head: string, remoteOid: string | null): Promise<ForgeCreatePlan['push']> {
   if (remoteOid === head) return 'none';
   if (!remoteOid) return 'needed';
   // Also "diverged" when GitHub has a commit this repository never fetched.
-  return await read(cwd, ['merge-base', '--is-ancestor', remoteOid, head]) === null ? 'diverged' : 'needed';
+  return await readGit(cwd, ['merge-base', '--is-ancestor', remoteOid, head]) === null ? 'diverged' : 'needed';
 }
 
 /** Where the branch left the base, without fetching: from GitHub's commit when it is here, else from the last fetch. */
 async function forkPoint(cwd: string, head: string, base: ForgeRepoBranch, baseOid: string, remotes: readonly string[]) {
   const mergeBase = async (ref: string) => {
-    const oid = await read(cwd, ['merge-base', ref, head]);
+    const oid = await readGit(cwd, ['merge-base', ref, head]);
     return oid && FULL_GIT_OID.test(oid) ? oid : null;
   };
   const current = await mergeBase(baseOid);
   if (current) return { oid: current, stale: false };
   for (const name of remotes) {
-    const path = parseForgeRemote(await read(cwd, ['remote', 'get-url', name]) ?? '')?.path;
+    const path = parseForgeRemote(await readGit(cwd, ['remote', 'get-url', name]) ?? '')?.path;
     if (path?.toLowerCase() !== base.repo.toLowerCase()) continue;
     const fetched = await mergeBase(`refs/remotes/${name}/${base.branch}`);
     if (fetched) return { oid: fetched, stale: true };

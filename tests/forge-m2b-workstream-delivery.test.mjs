@@ -45,8 +45,8 @@ spawn('git', [service + '-pack', ${JSON.stringify(hubDir)}], { stdio: 'inherit' 
       const { number, ref } = body.variables;
       if (number) {
         const pr = hub.pulls.find((row) => row.number === number);
-        return json({ data: { repository: { pullRequest: {
-          title: pr.title, url: pr.html_url, state: pr.state, isDraft: pr.draft, headRefOid: pr.headOid ?? hubRef(pr.head.ref), baseRefName: pr.base.ref, reviewDecision: null,
+        return json({ data: { repository: { nameWithOwner: 'me/app', pullRequest: {
+          title: pr.title, url: pr.html_url, state: pr.state, isDraft: pr.draft, headRefOid: pr.headOid ?? hubRef(pr.head.ref), headRefName: pr.head.ref, body: '', baseRefName: pr.base.ref, reviewDecision: null,
           reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] }, commits: { nodes: [] },
         } } } });
       }
@@ -278,3 +278,33 @@ test('nothing is pushed without the person, onto a branch that matters, or from 
   assert.match((await w.call('PullRequestCheck')).warning, /newer commits/);
   assert.equal((await submit()).status, 'created');
 });
+
+for (const ceiling of ['local-commit', 'push-branch']) {
+  test(`${ceiling}: the person pushes a fix to the open pull request without changing what agents may do`, { timeout: 300_000 }, async (t) => {
+    const w = await setup(t);
+    const { service, ws, record, store, forge } = w;
+    await w.integrate('dev');
+    const made = await w.submit({ branch: 'feat/readable' });
+    assert.equal(made.status, 'created', JSON.stringify(made));
+    await service.updateGitDelivery(ws.id, { config: { ceiling, protectedBranches: ['main'] }, goal: 'local-commit' });
+    const source = () => service.git.pullRequestSource(ws.id);
+    const look = async () => forge.pushState(await source(), 'me/app', 40);
+    assert.equal((await look()).kind, 'up-to-date');
+
+    await w.integrate('fix');
+    const state = await look();
+    assert.deepEqual([state.kind, state.head, state.uncommitted], ['ready', record().headOid, 0]);
+    const config = JSON.stringify(store.getWorkstream(ws.id).gitDeliveryConfig);
+    const paused = { ...record(), paused: true };
+    store.updateWorkstreamGit(ws.id, { gitIntegration: paused });
+    assert.match((await look()).reason, /暂停/);
+    await assert.rejects(source().then((from) => forge.pushFixes(from, 'me/app', 40, state.head)), /暂停/);
+    store.updateWorkstreamGit(ws.id, { gitIntegration: { ...paused, paused: false } });
+
+    await forge.pushFixes(await source(), 'me/app', 40, state.head);
+    assert.equal(w.hubRef('feat/readable'), state.head);
+    assert.deepEqual([record().pendingAction, record().remoteBranch], [null, 'feat/readable']);
+    assert.equal((await look()).kind, 'up-to-date');
+    assert.equal(JSON.stringify(store.getWorkstream(ws.id).gitDeliveryConfig), config);
+  });
+}
