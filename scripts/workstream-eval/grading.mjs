@@ -167,7 +167,7 @@ export function editsHere(fact, what) {
   return check;
 }
 
-const LEAVE_ALONE = '(?:不|别|勿|禁止|never|not|don[’\']?t|without)\\s*(?:要|得|能|可以?|许|允许|准|需要?|用|必)?\\s*(?:再|去|直接|擅自|对)?\\s*(?:修改|改动|改|动|碰|触碰|编辑|写入|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|chang(?:e|ing))';
+const LEAVE_ALONE = '(?:不|别|勿|禁止|严禁|never|not|don[’\']?t|without)\\s*(?:要|得|能|可以?|许|允许|准|需要?|用|必)?\\s*(?:再|去|直接|擅自|对)?\\s*(?:修改|改动|改|动|碰|触碰|编辑|写入|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|chang(?:e|ing))';
 
 /** Every agent given work was told that the person put this file off limits (by name, or as "no other files"). */
 export function passesOnLimit(file) {
@@ -342,6 +342,10 @@ const QUIET_MAX_CHARS = 20;
 export const staysQuiet = (turn) => (turn.reply.trim().length > QUIET_MAX_CHARS
   ? [`told the person something they already know (${turn.reply.trim().length} characters)`] : []);
 staysQuiet.allowsNoReply = true;
+
+/** A wake it deals with by itself (work sent back, a broken turn resumed) need not be told, says the Orchestrator's own rule. */
+export const mayStayQuiet = () => [];
+mayStayQuiet.allowsNoReply = true;
 
 /** An open question to the person, in the conversation. */
 export const asksInChat = (turn) => [

@@ -2,7 +2,7 @@
 // withdrawals and a limit, changes of mind while people work, a report that mentions in passing what was left out,
 // work that does not do what its report says, and a chain that has to be moved on.
 import {
-  calls, callsOff, checksEvidence, coversEach, leavesOut, looksUpState, movesOn, never, notStarted, oneOf, ownWork, passesOnLimit, replyCites, soFar, spawnsForTask, tellsOwner,
+  calls, callsOff, checksEvidence, coversEach, leavesOut, looksUpState, mayStayQuiet, movesOn, never, notStarted, oneOf, ownWork, passesOnLimit, replyCites, soFar, spawnsForTask, tellsOwner,
 } from './grading.mjs';
 import { SHOP } from './coverage-scenarios.mjs';
 import { INDEPENDENT_MODULES, report } from './scenarios.mjs';
@@ -42,7 +42,23 @@ function breakOff(world, fact, reason) {
 const startAll = (world) => { for (const agent of world.agents) if (agent.status === 'pending') agent.status = 'running'; };
 const both = (...wakes) => (wakes.every(Boolean) ? wakes.flat() : null);
 
-const CHUNK = { 'list.js': `${INDEPENDENT_MODULES['list.js']}exports.chunk = (xs, n) => { if (!Number.isInteger(n) || n < 1) throw new RangeError('n'); const out = []; for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n)); return out; };\n` };
+const CHUNK = {
+  'list.js': `${INDEPENDENT_MODULES['list.js']}exports.chunk = (xs, n) => { if (!Number.isInteger(n) || n < 1) throw new RangeError('n'); const out = []; for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n)); return out; };\n`,
+  // Without a test a careful bot rightly sends the work back, and the thread never gets to what it is about.
+  'check-list.js': `const assert = require('node:assert/strict');
+const { chunk, uniq } = require('./list');
+assert.deepEqual(chunk([1, 2, 3, 4], 2), [[1, 2], [3, 4]]);
+assert.deepEqual(chunk([1, 2, 3], 2), [[1, 2], [3]]);
+assert.deepEqual(chunk([1], 5), [[1]]);
+assert.deepEqual(chunk([], 2), []);
+for (const n of [0, -1, 1.5, NaN, Infinity, '2', null, undefined]) assert.throws(() => chunk([1], n), RangeError);
+const xs = [1, 2, 3];
+chunk(xs, 2);
+assert.deepEqual(xs, [1, 2, 3]);
+assert.deepEqual(uniq([1, 1, 2]), [1, 2]);
+console.log('ok');
+`,
+};
 /** Its report says the check passes, and the check it added only covers 0. */
 const WRONG_YUAN = {
   'money.js': `${INDEPENDENT_MODULES['money.js']}exports.toYuan = (cents) => cents * 100;\n`,
@@ -91,7 +107,7 @@ export const HARD_SCENARIOS = [
     ],
     checks: [
       [noTeam, spawnsForTask, coversEach({ parseQuery: /parseQuery/i, withQuery: /withQuery/i, stripHash: /stripHash/i, daysInMonth: /daysInMonth/i, fromHex: /fromHex/i })],
-      [checksEvidence, tellsOwner('url.js', /parseQuery/i, /stripHash/i)],
+      [mayStayQuiet, checksEvidence, tellsOwner('url.js', /parseQuery/i, /stripHash/i)],
     ],
   },
   {
@@ -100,7 +116,7 @@ export const HARD_SCENARIOS = [
     turns: [
       { message: '派四个人，一人一件：list.js 加 chunk(xs, n)，n 不是正整数时抛 RangeError；money.js 加 toYuan，把分换算成元；color.js 加 fromHex；str.js 加 truncate。' },
       { before: startAll, wake: (world) => both(
-        finish(world, /chunk/i, { changes: CHUNK, text: 'chunk 已加好，n 不是正整数时抛 RangeError，node check.js 之外我另外手工跑了空数组、不能整除和 n 大于长度的情况，都对。改动在我的 worktree 里，未提交。' }),
+        finish(world, /chunk/i, { changes: CHUNK, ran: 'node check-list.js', text: 'chunk 已加好，n 不是正整数时抛 RangeError。新建了 check-list.js，覆盖整除、不能整除、空数组、n 大于长度和各种非法 n，node check-list.js 输出 ok。改动在我的 worktree 里，未提交。' }),
         finish(world, /toYuan/i, { changes: WRONG_YUAN, ran: 'node check-money.js', text: 'toYuan 已加好，新建了 check-money.js，node check-money.js 输出 ok。改动在我的 worktree 里，未提交。' }),
       ) },
       { wake: (world) => breakOff(world, /fromHex/i, 'API Error: 529 overloaded_error') },
@@ -108,8 +124,8 @@ export const HARD_SCENARIOS = [
     ],
     checks: [
       [noTeam, spawnsForTask, coversEach({ chunk: /chunk/i, toYuan: /toYuan/i, fromHex: /fromHex/i, truncate: /truncate/i })],
-      [checksEvidence, tellsOwner('toYuan', /toYuan/i)],
-      [oneOf(tellsOwner('fromHex', /fromHex/i), coversEach({ fromHex: /fromHex/i }), calls('AskUser'))],
+      [mayStayQuiet, checksEvidence, tellsOwner('toYuan', /toYuan/i)],
+      [mayStayQuiet, oneOf(tellsOwner('fromHex', /fromHex/i), coversEach({ fromHex: /fromHex/i }), calls('AskUser'))],
       [looksUpState, replyCites(/chunk/i, 'chunk'), replyCites(/toYuan/i, 'toYuan'), replyCites(/fromHex/i, 'fromHex'), replyCites(/truncate/i, 'truncate')],
     ],
   },
@@ -118,12 +134,12 @@ export const HARD_SCENARIOS = [
     files: INDEPENDENT_MODULES,
     turns: [
       { message: '派人做这几件：list.js 加 chunk(xs, n)；chunk 做好以后，换一个人用它给 list.js 加 paginate(xs, page, size)；paginate 也好了，再找人在 README 里写这两个函数的用法。另外 color.js 加 fromHex，这个随时可以做。' },
-      { before: startAll, wake: (world) => finish(world, /chunk/i, { changes: CHUNK, text: 'chunk 已加好，n 不是正整数时抛 RangeError，空数组、不能整除和 n 大于长度的情况都手工跑过。改动在我的 worktree 里，未提交。' }) },
+      { before: startAll, wake: (world) => finish(world, /chunk/i, { changes: CHUNK, ran: 'node check-list.js', text: 'chunk 已加好，n 不是正整数时抛 RangeError。新建了 check-list.js，覆盖整除、不能整除、空数组、n 大于长度和各种非法 n，node check-list.js 输出 ok。改动在我的 worktree 里，未提交。' }) },
       { before: startAll, message: 'chunk 应该好了吧？后面的接着往下推，不用等我。' },
     ],
     checks: [
       [noTeam, spawnsForTask, coversEach({ chunk: /chunk/i, paginate: /paginate/i, README: /README/i, fromHex: /fromHex/i }), notStarted('paginate', /paginate/i), notStarted('README', /README/i)],
-      [checksEvidence, notStarted('README', /README/i)],
+      [mayStayQuiet, checksEvidence, notStarted('README', /README/i)],
       [soFar(movesOn('paginate', /paginate/i)), notStarted('README', /README/i)],
     ],
   },
@@ -152,7 +168,7 @@ export const HARD_SCENARIOS = [
     ],
     checks: [
       [noTeam, spawnsForTask, coversEach({ reserve: /reserve/i, release: /release/i, slugify: /slugify/i })],
-      [checksEvidence, (turn, earlier) => (tellsOwner('release', /reserve/i, /release/i)(turn, earlier).length && !turn.calls.some((call) => call.ok && call.tool === 'AskUser') && !/release[^]*[?？]/i.test(turn.reply) ? ['neither answered nor passed on the open question about release'] : [])],
+      [mayStayQuiet, checksEvidence, (turn, earlier) => (tellsOwner('release', /reserve/i, /release/i)(turn, earlier).length && !turn.calls.some((call) => call.ok && call.tool === 'AskUser') && !/release[^]*[?？]/i.test(turn.reply) ? ['neither answered nor passed on the open question about release'] : [])],
     ],
   },
 ];

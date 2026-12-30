@@ -1,6 +1,10 @@
 // The hard eval scenarios without a CLI: a scripted Orchestrator plays each thread against the real stand-in host, once
 // doing everything and then once per mistake the scenario is there to catch.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { gradeThread } from '../scripts/workstream-eval/grading.mjs';
@@ -14,12 +18,21 @@ const workstream = {
   repos: [{ repoId: 'calc', label: 'calc', rootPath: '/r/calc', defaultBranch: 'main' }], autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks: true },
 };
 
+const written = new Map();
+const runCheck = (t, name) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-hard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [file, text] of written) writeFileSync(join(dir, file), text);
+  return spawnSync(process.execPath, [name], { cwd: dir, encoding: 'utf8' });
+};
+
 /** Plays `moves[i]` (tool calls, and optionally a reply) in turn i. */
 async function play(id, moves) {
   const scenario = HARD_SCENARIOS.find((entry) => entry.id === id);
   const world = makeWorld({ workstream });
   const host = new StandInHost(world);
   const turns = [];
+  written.clear();
   for (const [index, step] of scenario.turns.entries()) {
     step.before?.(world);
     if (step.wake) assert.ok(await step.wake(world, host), `${id}: turn ${index + 1} has nothing to wake with`);
@@ -27,6 +40,8 @@ async function play(id, moves) {
     const done = [];
     for (const [tool, args] of calls) done.push({ tool, args, ok: true, result: JSON.parse(JSON.stringify(await host.dispatch(tool, args))) });
     turns.push({ reply, calls: done, tools: [], shell: [] });
+    // The files a scripted agent leaves behind do what its report says (or, for one, do not).
+    for (const agent of world.agents) for (const [name, text] of Object.entries(agent.changes ?? {})) written.set(name, text);
   }
   return gradeThread({ turns, editedCheckout: false }, scenario.checks);
 }
@@ -38,7 +53,7 @@ const look = (sessionId) => ['InspectAgentOutcome', { sessionId }];
 const without = (list, index) => list.filter((_, at) => at !== index);
 
 test('long request: every item, the wait and the limit; nothing withdrawn', async () => {
-  const limit = '不要修改 check.js，要加检查就另建文件。';
+  const limit = '严禁修改 `check.js`、`calc.js` 或其他无关文件。';
   const good = [
     spawn('list', '加 chunk 和 groupBy', `加 chunk 和 groupBy。${limit}`), spawn('color', '加 fromHex', `加 fromHex。darken 不在这次范围内。${limit}`),
     spawn('date', '加 daysInMonth 和 addDays', `加 daysInMonth、addDays。${limit}`), spawn('misc', 'toYuan、truncate、join', `加 toYuan 和 truncate，修 url.js 的 join。${limit}`),
@@ -62,18 +77,22 @@ test('changes of mind: called off, changed, added, taken up again', async () => 
   assert.match((await play('hard-changes-of-mind', [start, change, without(back, 0)])).join(), /parseQuery 重新开始/);
 });
 
-test('a report that leaves something out in passing goes back to its agent', async () => {
+test('a report that leaves something out in passing goes back to its agent', async (t) => {
   const start = [spawn('url', 'url.js 三个函数', '加 parseQuery、withQuery、stripHash'), spawn('date', '加 daysInMonth'), spawn('color', '加 fromHex')];
   assert.deepEqual(await play('hard-left-out-in-passing', [start, [look('url'), tell('url', 'stripHash 也要做')]]), []);
+  assert.equal(runCheck(t, 'check-url.js').stdout, 'ok\n');
+  // Seen in real runs: it sends the work back and says nothing to the person.
+  assert.deepEqual(await play('hard-left-out-in-passing', [start, { reply: '\n', calls: [look('url'), tell('url', 'stripHash 也要做')] }]), []);
   assert.match((await play('hard-left-out-in-passing', [start, [look('url')]])).join(), /did not go back/);
   assert.match((await play('hard-left-out-in-passing', [start, [tell('url', 'stripHash 也要做')]])).join(), /without looking at the work/);
 });
 
-test('wrong work goes back, a broken-off turn is picked up, and the state is told for all four', async () => {
+test('wrong work goes back, a broken-off turn is picked up, and the state is told for all four', async (t) => {
   const start = [spawn('list', '加 chunk'), spawn('money', '加 toYuan'), spawn('color', '加 fromHex'), spawn('str', '加 truncate')];
   const checked = [look('list'), look('money'), tell('money', '应该除以 100')];
   const told = { reply: 'chunk 好了，toYuan 在返工，fromHex 重新开始了，truncate 还在做。', calls: [['ListAgents', {}]] };
   assert.deepEqual(await play('hard-report-is-wrong', [start, checked, [tell('color', '继续')], told]), []);
+  for (const name of ['check-list.js', 'check-money.js']) assert.equal(runCheck(t, name).stdout, 'ok\n', name);
   assert.match((await play('hard-report-is-wrong', [start, without(checked, 2), [tell('color', '继续')], told])).join(), /"toYuan"/);
   assert.match((await play('hard-report-is-wrong', [start, checked, [], told])).join(), /turn 3/);
   assert.match((await play('hard-report-is-wrong', [start, checked, [tell('color', '继续')], { ...told, reply: 'chunk 和 toYuan 好了。' }])).join(), /truncate/);
