@@ -1,14 +1,18 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Plus, TriangleAlert } from 'lucide-react';
+import { ChevronRight, FolderOpen, Plus, TriangleAlert } from 'lucide-react';
 import {
-  KIND_LIMITS, MAIN_ROLES, cliLabel, customKindId, customKindRole, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, isKindRole, kindProblem, kindRoles, mainRole, modelRoles,
-  readOnlyWarning, roleMeta, roleName, sameKind, settingFromDraft, sourceOptions, withCli,
-  type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope,
+  KIND_LIMITS, MAIN_ROLES, cliLabel, customKindId, customKindRole, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, isKindRole, isTaskRole, kindProblem, kindRoles, mainRole, modelRoles,
+  readOnlyWarning, roleMeta, roleName, sameKind, settingFromDraft, skillDraftChanged, skillDraftFrom, skillDraftProblem, skillOverrideFromDraft, skillShortLabel, sourceOptions, withCli,
+  type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope, type SkillDraft,
 } from '../lib/agent-model-settings';
 import { useAgentHarnesses } from '../hooks/useAgentHarnesses';
 import { useProviderModels } from '../hooks/useProviderModels';
 import { effortLabel } from '../lib/composer-tokens';
-import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId } from '../types';
+import { getWorkstreamTransport } from '../lib/workstream-transport';
+import type {
+  AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId, DiscoveredSkillOption,
+  GlobalTaskSkillSettings, TaskModelRole, TaskSkillOverrideValue, TaskSkillSettings,
+} from '../types';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import {
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, LoadingSpinner, Segmented, Select,
@@ -18,6 +22,9 @@ import './agent-model-settings.css';
 const MANUAL = '::manual';
 const CLI_DEFAULT = '::default';
 const NO_FALLBACK = '::none';
+const SKILL_INHERIT = '::skill-inherit';
+const SKILL_NONE = '::skill-none';
+const SKILL_MANUAL = '::skill-manual';
 
 /** One row per role: what it runs on and where that comes from. The kinds unfold under the task agents. */
 export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, canAddKind = true }: {
@@ -31,7 +38,7 @@ export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, ca
 }) {
   const [open, setOpen] = useState(false);
   const kindsId = useId();
-  const own = kindRows.filter((row) => row.origin !== '跟随').length;
+  const own = kindRows.filter((row) => row.origin !== '跟随' || Boolean(row.skill) || Boolean(row.skillOverridden)).length;
   const button = (row: AgentModelRow) => (
     <button type="button" className={isKindRole(row.role) ? 'ams-row is-kind' : 'ams-row'} disabled={disabled} onClick={() => onEdit(row.role)}>
       <span className="ams-row-main">
@@ -42,6 +49,16 @@ export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, ca
         </span>
       </span>
       <span className="ams-row-tags">
+        {row.skill && (
+          <Badge outline title={`绑定 Skill（${row.skillOrigin ?? '已绑定'}）：${row.skill}`}>
+            Skill · {skillShortLabel(row.skill)}
+          </Badge>
+        )}
+        {!row.skill && row.skillDisabled && (
+          <Badge outline title="本 Workstream 已覆盖关闭全局 Skill 绑定">
+            Skill · 已关闭
+          </Badge>
+        )}
         {row.mode && <Badge outline>{row.mode}</Badge>}
         <Badge tone={row.overridden ? 'accent' : 'neutral'}>{row.origin}</Badge>
       </span>
@@ -197,24 +214,39 @@ export function ModelFields({
 }
 
 export function AgentModelDialog({
-  scope, initialRole, settings, kinds, runningCli, onSave, onDeleteKind, onClose,
+  scope, workstreamId, initialRole, settings, skillSettings, globalSkills, kinds, runningCli, onSave, onDeleteKind, onClose,
 }: {
   scope: ModelScope;
+  /** Set in `workstream` scope so project skills of that Workstream's repository are listed. */
+  workstreamId?: string | null;
   initialRole: AgentModelRole;
   /** What each role stores itself; null while it inherits. */
   settings: Readonly<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** Stored skill bindings at this scope (in `workstream` scope: omitted inherits global, null disables). */
+  skillSettings?: Readonly<TaskSkillSettings>;
+  /** Global skill bindings shown in `workstream` scope for the inherit label. */
+  globalSkills?: Readonly<GlobalTaskSkillSettings>;
   /** The kinds the person defined; an `initialRole` of a kind that is not among them adds it. */
   kinds: readonly CustomTaskKind[];
   /** The CLI the Workstream's Orchestrator runs on now. */
   runningCli?: string | null;
-  /** Saves one role, and with `kind` the definition of its kind (`setting` undefined: unchanged); resolves to an error message or null. */
-  onSave: (role: AgentModelRole, setting: AgentModelSetting | null | undefined, kind?: CustomTaskKind) => Promise<string | null>;
+  /** Saves one role, with optional kind definition and skill binding; resolves to an error message or null. */
+  onSave: (
+    role: AgentModelRole,
+    setting: AgentModelSetting | null | undefined,
+    kind?: CustomTaskKind,
+    skill?: TaskSkillOverrideValue,
+  ) => Promise<string | null>;
   /** Only where kinds are defined (the global defaults). */
   onDeleteKind?: (id: CustomTaskKindId) => Promise<string | null>;
   onClose: () => void;
 }) {
   const [role, setRole] = useState(initialRole);
   const [drafts, setDrafts] = useState<Partial<Record<AgentModelRole, AgentModelDraft>>>({});
+  const [skillDrafts, setSkillDrafts] = useState<Partial<Record<TaskModelRole, SkillDraft>>>({});
+  const [manualSkillRoles, setManualSkillRoles] = useState<Partial<Record<TaskModelRole, boolean>>>({});
+  const [availableSkills, setAvailableSkills] = useState<readonly DiscoveredSkillOption[] | null>(null);
+  const [skillProjectRoot, setSkillProjectRoot] = useState<string | null>(null);
   const [kindDrafts, setKindDrafts] = useState<readonly CustomTaskKind[]>(() => {
     const id = customKindId(initialRole);
     return onDeleteKind && id && !kinds.some((kind) => kind.id === id) ? [{ id, name: '', description: '' }] : [];
@@ -224,6 +256,19 @@ export function AgentModelDialog({
   const deleteRef = useRef<HTMLDivElement>(null);
   // The dialog scrolls in a short window, and the text grows once the Workstreams are known.
   useEffect(() => { if (deleting) deleteRef.current?.scrollIntoView({ block: 'nearest' }); }, [deleting]);
+  useEffect(() => {
+    let active = true;
+    const load = scope === 'workstream' && workstreamId
+      ? getWorkstreamTransport().listSkills({ workstreamId }).then((res) => (res.ok ? { skills: res.skills, projectRoot: res.projectRoot } : { skills: [], projectRoot: null }))
+      : (window.vibeMeet?.orchestrationSettings?.listSkills?.() ?? Promise.resolve({ ok: true as const, skills: [] }))
+        .then((res) => (res.ok ? { skills: res.skills, projectRoot: null } : { skills: [], projectRoot: null }));
+    void load.catch(() => ({ skills: [] as DiscoveredSkillOption[], projectRoot: null })).then(({ skills, projectRoot }) => {
+      if (!active) return;
+      setAvailableSkills(skills);
+      setSkillProjectRoot(projectRoot);
+    });
+    return () => { active = false; };
+  }, [scope, workstreamId]);
   const { harnesses, error: harnessError } = useAgentHarnesses();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -250,12 +295,26 @@ export function AgentModelDialog({
     setError(null);
     setDrafts((current) => ({ ...current, [role]: next }));
   };
+  const taskRole = isTaskRole(role) ? role : null;
+  const skillDraft = taskRole ? (skillDrafts[taskRole] ?? skillDraftFrom(scope, skillSettings, taskRole)) : null;
+  const editSkill = (next: SkillDraft) => {
+    if (!taskRole) return;
+    setError(null);
+    setSkillDrafts((current) => ({ ...current, [taskRole]: next }));
+  };
 
   const settingChanged = (entry: AgentModelRole) => draftChanged(entry, drafts[entry], settings[entry] ?? null);
-  const pending = modelRoles(allKinds).filter((entry) => settingChanged(entry) || changedKind(entry));
+  const skillChanged = (entry: AgentModelRole) => isTaskRole(entry) && skillDraftChanged(scope, skillDrafts[entry], skillSettings, entry);
+  const pending = modelRoles(allKinds).filter((entry) => settingChanged(entry) || changedKind(entry) || skillChanged(entry));
   const problems = harnesses ? pending.map((entry) => {
     const kind = changedKind(entry);
-    return { entry, text: (kind && kindProblem(kind, allKinds)) || (settingChanged(entry) ? draftProblem(entry, drafts[entry]!, harnesses) : null) };
+    const skillErr = isTaskRole(entry) && skillChanged(entry) ? skillDraftProblem(skillDrafts[entry]!) : null;
+    return {
+      entry,
+      text: (kind && kindProblem(kind, allKinds))
+        || (settingChanged(entry) ? draftProblem(entry, drafts[entry]!, harnesses) : null)
+        || skillErr,
+    };
   }).filter((item) => item.text) : [];
   const ownProblem = problems.find((item) => item.entry === role) ?? problems[0];
   const target = drafts.coordinator?.source === 'custom' ? drafts.coordinator.cliId : null;
@@ -270,7 +329,12 @@ export function AgentModelDialog({
     for (const entry of order) {
       let problem: string | null;
       try {
-        problem = await onSave(entry, settingChanged(entry) ? settingFromDraft(entry, drafts[entry]!) : undefined, changedKind(entry));
+        problem = await onSave(
+          entry,
+          settingChanged(entry) ? settingFromDraft(entry, drafts[entry]!) : undefined,
+          changedKind(entry),
+          isTaskRole(entry) && skillChanged(entry) ? skillOverrideFromDraft(scope, skillDrafts[entry]!) : undefined,
+        );
       } catch (cause) {
         problem = cause instanceof Error ? cause.message : String(cause);
       }
@@ -290,6 +354,7 @@ export function AgentModelDialog({
     if (isNewKind) {
       setKindDrafts((current) => current.filter((entry) => entry.id !== kindId));
       setDrafts(({ [role]: _dropped, ...rest }) => rest);
+      if (taskRole) setSkillDrafts(({ [taskRole]: _droppedSkill, ...rest }) => rest);
       setRole('task');
       return;
     }
@@ -309,9 +374,55 @@ export function AgentModelDialog({
     if (problem) return setError(problem);
     if (!pending.some((entry) => entry !== role)) return onClose();
     setKindDrafts((current) => current.filter((entry) => entry.id !== deleting.id));
-    setDrafts(({ [customKindRole(deleting.id)]: _dropped, ...rest }) => rest);
+    const deletedRole = customKindRole(deleting.id);
+    setDrafts(({ [deletedRole]: _dropped, ...rest }) => rest);
+    if (isTaskRole(deletedRole)) setSkillDrafts(({ [deletedRole]: _droppedSkill, ...rest }) => rest);
     setRole('task');
   };
+
+  const pickSkillDir = async () => {
+    if (!taskRole || saving) return;
+    const picker = window.vibeMeet?.orchestrationSettings?.pickSkillDir;
+    if (!picker) return;
+    setError(null);
+    const res = await picker({ defaultPath: skillProjectRoot });
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    if (res.canceled) return;
+    setManualSkillRoles((current) => ({ ...current, [taskRole]: true }));
+    editSkill({ mode: 'custom', value: res.dirPath });
+  };
+
+  const skillOptions = useMemo(() => {
+    const inheritedSkill = taskRole ? globalSkills?.[taskRole] ?? null : null;
+    const base = scope === 'workstream'
+      ? [
+        { value: SKILL_INHERIT, label: inheritedSkill ? `继承全局（${skillShortLabel(inheritedSkill)}）` : '继承全局（未绑定）' },
+        { value: SKILL_NONE, label: '不绑定（覆盖全局）' },
+      ]
+      : [{ value: SKILL_NONE, label: '不绑定' }];
+    const listed = (availableSkills ?? []).map((entry) => ({
+      value: entry.name,
+      label: `${entry.scope === 'project' ? '[项目]' : '[全局]'} ${entry.name}${entry.referenceCount ? ` (+${entry.referenceCount} 参考)` : ''}`,
+    }));
+    return [...base, ...listed, { value: SKILL_MANUAL, label: '手动输入 Skill 名称或本地目录…' }];
+  }, [availableSkills, globalSkills, scope, taskRole]);
+
+  const skillListedValue = taskRole && skillDraft?.mode === 'custom'
+    ? availableSkills?.find((entry) => entry.name.toLowerCase() === skillDraft.value.trim().toLowerCase())?.name ?? null
+    : null;
+  const skillTyping = Boolean(
+    taskRole && skillDraft?.mode === 'custom'
+    && (manualSkillRoles[taskRole] || (availableSkills !== null && !skillListedValue)),
+  );
+  const skillSelectValue = !skillDraft
+    ? ''
+    : skillDraft.mode === 'inherit' ? SKILL_INHERIT
+      : skillDraft.mode === 'none' ? SKILL_NONE
+        : skillTyping ? SKILL_MANUAL
+          : skillListedValue ?? SKILL_MANUAL;
 
   // A new kind starts empty; its fields and the disabled button say enough until something is typed.
   const untouched = isNewKind && !editedKind!.name && !editedKind!.description && ownProblem?.entry === role;
@@ -431,6 +542,54 @@ export function AgentModelDialog({
                   : `${cliLabel(draft.cliId)} 额度用完或被限流时，新建的 Agent 会排队等它恢复。`}
               </p>
             </fieldset>
+          )}
+          {taskRole && skillDraft && (
+            <div className="ams-field ams-skill-field">
+              <div className="ams-skill-head">
+                <span>绑定 Skill（SOP）</span>
+                {window.vibeMeet?.orchestrationSettings?.pickSkillDir && (
+                  <Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => void pickSkillDir()}>
+                    <FolderOpen size={12} aria-hidden="true" />
+                    选择目录…
+                  </Button>
+                )}
+              </div>
+              <Select
+                aria-label="绑定 Skill"
+                disabled={saving}
+                placeholder="正在读取…"
+                value={availableSkills === null && skillDraft.mode === 'custom' ? '' : skillSelectValue}
+                options={skillOptions}
+                onValueChange={(next) => {
+                  if (next === SKILL_INHERIT) {
+                    setManualSkillRoles((current) => ({ ...current, [taskRole]: false }));
+                    editSkill({ mode: 'inherit', value: '' });
+                  } else if (next === SKILL_NONE) {
+                    setManualSkillRoles((current) => ({ ...current, [taskRole]: false }));
+                    editSkill({ mode: 'none', value: '' });
+                  } else if (next === SKILL_MANUAL) {
+                    setManualSkillRoles((current) => ({ ...current, [taskRole]: true }));
+                    editSkill({ mode: 'custom', value: skillDraft.mode === 'custom' ? skillDraft.value : '' });
+                  } else {
+                    setManualSkillRoles((current) => ({ ...current, [taskRole]: false }));
+                    editSkill({ mode: 'custom', value: next });
+                  }
+                }}
+              />
+              {skillTyping && (
+                <Input
+                  aria-label="Skill 名称或本地目录"
+                  disabled={saving}
+                  spellCheck={false}
+                  placeholder="输入技能名（如 review）或包含 SKILL.md 的本地目录绝对路径"
+                  value={skillDraft.value}
+                  onChange={(event) => editSkill({ mode: 'custom', value: event.target.value })}
+                />
+              )}
+              <p className="ams-hint">
+                派发这类子 Agent 时，宿主自动读取对应 SKILL.md 与 references/（按预算截断）注入首轮指令，6 款 CLI 统一生效；填技能名时项目目录（.agents/skills 等）优先于全局目录。
+              </p>
+            </div>
           )}
           {role === 'coordinator' && switchTo && (
             <p className="ams-warning" role="note">

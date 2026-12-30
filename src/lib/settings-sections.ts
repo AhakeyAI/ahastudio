@@ -48,7 +48,7 @@ const ROWS: readonly SettingsSearchEntry[] = [
   { settingId: 'voice-polish', section: 'voice-input', title: '语音整理', keywords: ['润色', '书面语', 'api key', 'base url', '模型'] },
   { settingId: 'voice-lock', section: 'voice-input', title: '声纹锁', keywords: ['录入声纹', '只听我', 'voice lock'] },
   { settingId: 'cli-list', section: 'cli-agents', title: 'CLI 列表与登录', keywords: ['检测', '安装', '检查更新', '账号', '启动参数', '环境变量', '默认 agent'] },
-  { settingId: 'agent-models', section: 'agent-defaults', title: 'Agent 模型', keywords: ['协调者', 'task agent', '思考等级', '备用', '任务类型', 'model'] },
+  { settingId: 'agent-models', section: 'agent-defaults', title: 'Agent 模型', keywords: ['协调者', 'task agent', '思考等级', '备用', '任务类型', 'model', 'skill', 'sop', '技能'] },
   { settingId: 'default-permission', section: 'agent-defaults', title: '默认权限', keywords: ['审批', '询问', '完全访问', '代审', 'permission'] },
   { settingId: 'swarm-auto-team', section: 'collaboration', title: '普通对话自动组队', keywords: ['swarm', 'teamwork'] },
   { settingId: 'workstream-auto-team', section: 'collaboration', title: 'Workstream 自动组队', keywords: ['swarm', 'orchestrator'] },

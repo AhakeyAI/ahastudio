@@ -2145,9 +2145,9 @@ export class AgentSessionManager {
     if (!known || !workstreamId) return null;
     const now = this.deps.subAgentModelGuidance?.(workstreamId) ?? '';
     if (now === known.told && !(contextRenewed && now !== known.launched)) return null;
-    const body = now || 'The person removed their sub-agent model settings: cli / model / effort are yours to choose, and SpawnAgent `kind` takes research | review | test | other.';
+    const body = now || 'The person removed their sub-agent model settings and SOP skill bindings: cli / model / effort are yours to choose, no task kind auto-injects a SKILL.md, and SpawnAgent `kind` takes research | review | test | other.';
     return {
-      text: `[Host notice, not from the person] The settings for sub-agent models and task kinds changed. This replaces what your instructions said about them:\n${body}\n\n`,
+      text: `[Host notice, not from the person] The settings for sub-agent models, task kinds and SOP skills changed. This replaces what your instructions said about them:\n${body}\n\n`,
       accepted: () => { known.told = now; },
     };
   }

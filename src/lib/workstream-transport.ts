@@ -4,9 +4,12 @@ import type {
   AgentTurnAttachment,
   AskUserQueueItem,
   CliSkillStatus,
+  DiscoveredSkillOption,
   NewWorkstreamInput,
   OrchestratorRolloverMode,
   SharedDocComment,
+  TaskModelRole,
+  TaskSkillOverrideValue,
   SharedSpaceDocument,
   SwarmMode,
   TrustedCommand,
@@ -88,6 +91,8 @@ export interface WorkstreamTransport {
   /** Models of the coordinator, task agents and Swarm members in this Workstream only. */
   agentModels(input: { workstreamId: string }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
   setAgentModel(input: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  setTaskSkill(input: { workstreamId: string; role: TaskModelRole; value: TaskSkillOverrideValue }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  listSkills(input: { workstreamId: string }): Promise<TransportResult<{ skills: DiscoveredSkillOption[]; projectRoot: string | null }>>;
   objective(input: { workstreamId: string }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
   setObjective(input: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
   objectiveAction(input: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
@@ -171,6 +176,8 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   rolloverOrchestrator: via('rolloverOrchestrator'),
   agentModels: via('agentModels'),
   setAgentModel: via('setAgentModel'),
+  setTaskSkill: via('setTaskSkill'),
+  listSkills: via('listSkills'),
   objective: via('objective'),
   setObjective: via('setObjective'),
   objectiveAction: via('objectiveAction'),

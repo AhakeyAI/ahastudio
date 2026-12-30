@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useWorkstreamAgentModels } from '../../hooks/useWorkstreamAgentModels';
-import { roleName, storedSettings, workstreamKindRows, workstreamModelRows } from '../../lib/agent-model-settings';
+import { isTaskRole, roleName, storedSettings, workstreamKindRows, workstreamModelRows } from '../../lib/agent-model-settings';
 import type { AgentModelRole } from '../../types';
 import { AgentModelDialog, AgentModelRows } from '../AgentModelEditor';
 import { Button } from '../ui';
@@ -17,7 +17,7 @@ export function WorkstreamSettingsTab({ workstreamId, network, locked, onNotify 
   locked: boolean;
   onNotify?: (message: string) => void;
 }) {
-  const { view, error, save } = useWorkstreamAgentModels(workstreamId);
+  const { view, error, save, saveSkill } = useWorkstreamAgentModels(workstreamId);
   const [editing, setEditing] = useState<AgentModelRole | null>(null);
   return (
     <>
@@ -33,14 +33,24 @@ export function WorkstreamSettingsTab({ workstreamId, network, locked, onNotify 
         {editing && view && !locked && (
           <AgentModelDialog
             scope="workstream"
+            workstreamId={workstreamId}
             initialRole={editing}
             settings={storedSettings(view.override, view.kinds)}
+            skillSettings={view.skillOverride}
+            globalSkills={view.globalSkills}
             kinds={view.kinds}
             runningCli={view.orchestrator.cliId}
-            onSave={async (role, setting) => {
-              const problem = await save(role, setting ?? null);
-              if (!problem) onNotify?.(`模型设置已保存：${roleName(role, view.kinds)}`);
-              return problem;
+            onSave={async (role, setting, _kind, skill) => {
+              if (setting !== undefined) {
+                const problem = await save(role, setting);
+                if (problem) return problem;
+              }
+              if (skill && isTaskRole(role)) {
+                const problem = await saveSkill(role, skill);
+                if (problem) return problem;
+              }
+              onNotify?.(`设置已保存：${roleName(role, view.kinds)}`);
+              return null;
             }}
             onClose={() => setEditing(null)}
           />

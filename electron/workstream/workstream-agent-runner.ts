@@ -268,6 +268,8 @@ export interface WorkstreamAgentRunnerDeps {
   /** Installed headless CLIs; when given, spawning another CLI is refused. */
   availableClis?: () => readonly string[];
   buildPreamble?: (workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy) => string;
+  /** Optional skill SOP (`SKILL.md` + `references/**`) prepended to the first turn of a fresh thread (never passed via CLI argv). */
+  buildFirstTurnSkill?: (workstream: Workstream, agent: WorkstreamAgent) => string | null;
   onPermissionRequest?: (request: PendingPermissionRequest) => void;
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
   /** `reported`: the agent told the Orchestrator during the turn; `hostInterrupted`: the host asked for this interrupt. */
@@ -1263,8 +1265,9 @@ export class WorkstreamAgentRunner {
         const joined = messages.length === 1 ? messages[0]!.text : messages.map((m, i) => `(${i + 1}) ${m.text}`).join('\n\n');
         handoffBrief = brief?.text;
         const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
+        const skillSection = rt.needsPreamble ? this.deps.buildFirstTurnSkill?.(latestWorkstream, latestAgent)?.trim() || '' : '';
         prompt = rt.needsPreamble
-          ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}`
+          ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${skillSection ? `${skillSection}\n\n` : ''}${memory ?? ''}${body}`
           : `${memory ?? ''}${body}`;
         rt.reported = false;
         rt.turnKey = turnKey;
@@ -2582,13 +2585,14 @@ function setupNotesSection(notes: string | undefined): string[] {
 
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
 export function buildTaskAgentPreamble(
-  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string, opts: { inspectOnly?: boolean } = {},
+  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string, opts: { inspectOnly?: boolean; skillName?: string | null } = {},
 ): string {
   const listener = agent.role === 'listener';
   const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : '';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
     ...(task ?? agent.taskId ? [`Your task: ${task ? `${task.id} — ${task.title}` : agent.taskId}. Read it with ReadTask; keep its notes current with UpdateTask.`] : []),
+    ...(opts.skillName ? [`Assigned skill: "${opts.skillName}" — its full SKILL.md and references are attached in your first turn; follow its process while keeping all host worktree, permission and Git boundaries below.`] : []),
     `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : isolation}${opts.inspectOnly ? ' You were asked for as a read-only agent: inspect and report, do not edit files (your CLI cannot enforce it). It is a copy of the committed code, so uncommitted changes in the main checkout are not visible here.' : ''}`,
     '',
     'How to work:',

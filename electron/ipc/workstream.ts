@@ -8,7 +8,8 @@ import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
-import { AGENT_MODEL_ROLES, isAgentModelRole, taskModelRole, type AgentModelRole } from '../agent-runtime/model-settings.js';
+import { AGENT_MODEL_ROLES, BUILTIN_TASK_MODEL_ROLES, isAgentModelRole, isTaskModelRole, taskModelRole, type AgentModelRole, type TaskModelRole } from '../agent-runtime/model-settings.js';
+import { discoverSkills } from '../agent-runtime/skill-bundle.js';
 import type { IpcContext } from './context.js';
 import { forgetCommand, trustedCommands, workstreamCommandScope } from '../shared/person-trust.js';
 import { gitApprovalId, gitCeiling, gitDeliveryConfigSchema } from './swarm.js';
@@ -34,7 +35,7 @@ export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
   'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective', 'skill-status',
-  'delivery-review', 'trusted-commands',
+  'delivery-review', 'trusted-commands', 'list-skills',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -402,11 +403,16 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const models = service.agentModels;
     const kinds = models?.customKinds() ?? [];
     const role = (name: AgentModelRole) => models?.effective(id, name) ?? { setting: null, source: 'none' as const, followsTask: false };
+    const taskRoles: TaskModelRole[] = [...BUILTIN_TASK_MODEL_ROLES, ...kinds.map((kind) => taskModelRole(kind.id))];
+    const skillRole = (name: TaskModelRole) => models?.effectiveSkill(id, name) ?? { skill: null, source: 'none' as const };
     return {
       agentModels: {
         override: models?.override(id) ?? {},
         global: models?.global() ?? {},
         effective: Object.fromEntries([...AGENT_MODEL_ROLES, ...kinds.map((kind) => taskModelRole(kind.id))].map((name) => [name, role(name)])),
+        skillOverride: models?.skillOverride(id) ?? {},
+        globalSkills: models?.globalSkills() ?? {},
+        effectiveSkills: Object.fromEntries(taskRoles.map((name) => [name, skillRole(name)])),
         kinds,
         orchestrator: { cliId: service.orchestratorCli(id), sessionId: host.orchestratorSessionId(id) },
       },
@@ -426,6 +432,26 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     writable(input.workstreamId);
     await service.setAgentModel(input.workstreamId, input.role as AgentModelRole, input.setting);
     return agentModels(input.workstreamId);
+  });
+  secure('set-task-skill', z.object({
+    workstreamId,
+    role: z.string().max(40).refine(isTaskModelRole, 'unknown task role'),
+    value: z.discriminatedUnion('mode', [
+      z.object({ mode: z.literal('inherit') }).strict(),
+      z.object({ mode: z.literal('none') }).strict(),
+      z.object({ mode: z.literal('set'), skill: z.string().trim().min(1).max(512) }).strict(),
+    ]),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    const next = input.value.mode === 'inherit' ? undefined : input.value.mode === 'none' ? null : input.value.skill;
+    await service.setTaskSkill(input.workstreamId, input.role as TaskModelRole, next);
+    return agentModels(input.workstreamId);
+  });
+  secure('list-skills', z.object({ workstreamId }).strict(), (input) => {
+    const ws = service.store.getWorkstream(input.workstreamId);
+    const primaryRepo = ws?.repos.find((repo) => repo.repoId === ws.primaryRepoId) ?? ws?.repos[0];
+    const projectRoot = primaryRepo?.rootPath ?? ws?.orchestratorCwd ?? null;
+    return { skills: discoverSkills({ projectRoot }), projectRoot };
   });
   // The objective of one Workstream: only the person sets, resumes, confirms or removes it.
   const objective = (id: string) => ({ objective: service.objectiveView(id) });

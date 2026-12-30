@@ -173,6 +173,8 @@ const api = {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),
     taskKindUsage: (kind) => ipcRenderer.invoke('settings:task-kind-usage', kind),
+    listSkills: (opts) => ipcRenderer.invoke('settings:list-skills', opts),
+    pickSkillDir: (opts) => ipcRenderer.invoke('settings:pick-skill-dir', opts),
     onChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('settings:orchestration-changed', listener);
@@ -489,6 +491,8 @@ const api = {
     rolloverOrchestrator: (opts) => ipcRenderer.invoke('workstream:rollover-orchestrator', opts),
     agentModels: (opts) => ipcRenderer.invoke('workstream:agent-models', opts),
     setAgentModel: (opts) => ipcRenderer.invoke('workstream:set-agent-model', opts),
+    setTaskSkill: (opts) => ipcRenderer.invoke('workstream:set-task-skill', opts),
+    listSkills: (opts) => ipcRenderer.invoke('workstream:list-skills', opts),
     objective: (opts) => ipcRenderer.invoke('workstream:objective', opts),
     setObjective: (opts) => ipcRenderer.invoke('workstream:set-objective', opts),
     objectiveAction: (opts) => ipcRenderer.invoke('workstream:objective-action', opts),

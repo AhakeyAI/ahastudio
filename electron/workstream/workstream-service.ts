@@ -50,7 +50,11 @@ import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-po
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
-import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
+import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind, type TaskModelRole } from '../agent-runtime/model-settings.js';
+import {
+  discoverSkills, isSkillName, loadSkillBundle, resolveSkillDir,
+  type SkillBundleResult, type SkillSearchOptions,
+} from '../agent-runtime/skill-bundle.js';
 import { isWidgetMessage, WIDGET_MESSAGE_REFUSAL } from '../agent-runtime/widget-message.js';
 import type { AgentControl, WorkstreamAgentModels } from './workstream-agent-models.js';
 import { WorkstreamObjectiveLoop, type ObjectiveAction, type ObjectiveInput, type ObjectiveView, type WorkstreamObjectives } from './workstream-objective.js';
@@ -172,6 +176,8 @@ export interface WorkstreamServiceDeps {
   terminalsAt?: (path: string) => boolean;
   /** Merges into target branches the person made; in memory without it. */
   deliveries?: WorkstreamDeliveries;
+  /** Overrides user home/env roots for skill discovery & loading (primarily for deterministic tests). */
+  skillSearch?: Pick<SkillSearchOptions, 'homeDir' | 'env'>;
   now?: () => number;
 }
 
@@ -392,6 +398,8 @@ export class WorkstreamService {
   private readonly releaseTaskWakes: () => void;
   /** Agents whose in_review wake waits for the report of the same turn (agent id -> turn key). */
   private readonly awaitingReport = new Map<string, string>();
+  /** Fallback per-agent skill storage when `agentModels` is not wired (e.g. minimal unit tests). */
+  private readonly ephemeralAgentSkills = new Map<string, string>();
   /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
   readonly git: WorkstreamGitDelivery;
   private readonly ownsSpace: boolean;
@@ -484,9 +492,12 @@ export class WorkstreamService {
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
-      buildPreamble: (ws, agent, policy) =>
-        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id),
-          { inspectOnly: Boolean(this.deps.agentModels?.control(ws.id, agent.id).inspectOnly) }),
+      buildPreamble: (ws, agent, policy) => {
+        const skillName = this.agentSkillDisplayName(ws, agent);
+        return buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id),
+          { inspectOnly: Boolean(this.deps.agentModels?.control(ws.id, agent.id).inspectOnly), skillName });
+      },
+      buildFirstTurnSkill: (ws, agent) => this.buildAgentSkillPrompt(ws, agent),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       ...(deps.onDriverModels ? { onDriverModels: deps.onDriverModels } : {}),
@@ -1123,6 +1134,17 @@ export class WorkstreamService {
     this.store.notifyChanged(ws.id, 'agent-models');
   }
 
+  /** The person changes one task role's SKILL.md binding for this Workstream (`undefined`: inherit global, `null`: disable). */
+  async setTaskSkill(workstreamId: string, role: TaskModelRole, value: string | null | undefined): Promise<void> {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', '当前环境不支持 Skill 设置。');
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
+    await models.setSkill(ws.id, role, value);
+    this.store.notifyChanged(ws.id, 'agent-models');
+  }
+
   /** The CLI the Orchestrator runs on: its conversation's, or the recorded one before it has a conversation. */
   orchestratorCli(workstreamId: string): string {
     const ws = this.requireWorkstream(workstreamId);
@@ -1193,6 +1215,100 @@ export class WorkstreamService {
     return agent;
   }
 
+  private repoRootForSkill(ws: Workstream, repoId: string | null | undefined): string | null {
+    const repo = (repoId ? ws.repos.find((entry) => entry.repoId === repoId) : null)
+      ?? ws.repos.find((entry) => entry.repoId === ws.primaryRepoId)
+      ?? ws.repos[0];
+    return repo?.rootPath ?? ws.orchestratorCwd ?? null;
+  }
+
+  private agentSkillRef(workstreamId: string, agentId: string): string | null {
+    return this.deps.agentModels?.skillOf(workstreamId, agentId) ?? this.ephemeralAgentSkills.get(agentId) ?? null;
+  }
+
+  private agentSkillDisplayName(ws: Workstream, agent: WorkstreamAgent): string | null {
+    const ref = this.agentSkillRef(ws.id, agent.id);
+    if (!ref) return null;
+    if (isSkillName(ref)) return ref;
+    const projectRoot = this.repoRootForSkill(ws, agent.repoId) ?? agent.cwd;
+    const resolved = resolveSkillDir(ref, { projectRoot, ...this.deps.skillSearch, allowPath: true });
+    return resolved?.name ?? null;
+  }
+
+  private buildAgentSkillPrompt(ws: Workstream, agent: WorkstreamAgent): string | null {
+    const ref = this.agentSkillRef(ws.id, agent.id);
+    if (!ref) return null;
+    // Always resolve from the authoritative repository root (never the agent's writable worktree)
+    // so uncommitted project skills work for writable/inspectOnly agents and a sub-agent cannot
+    // tamper with its own SOP before HandoffAgent.
+    const projectRoot = this.repoRootForSkill(ws, agent.repoId) ?? agent.cwd;
+    const loaded = loadSkillBundle(ref, { projectRoot, ...this.deps.skillSearch, allowPath: true, cliId: agent.cliId });
+    return loaded.ok ? loaded.bundle.promptSection : null;
+  }
+
+  private resolveSpawnSkill(
+    ws: Workstream, repoId: string | null | undefined, kind: TaskKind | null, rawExplicitSkill: string | undefined, cliId: string,
+  ): { ref: string; explicit: boolean; loaded: SkillBundleResult } | null {
+    const projectRoot = this.repoRootForSkill(ws, repoId);
+    if (rawExplicitSkill !== undefined) {
+      if (!isSkillName(rawExplicitSkill)) {
+        throw new WorkstreamError('invalid_argument', 'SpawnAgent 的 skill 参数必须是技能名称（字母/数字开头，可含 . _ -，最多 64 字符，不能是路径）。');
+      }
+      const loaded = loadSkillBundle(rawExplicitSkill, { projectRoot, ...this.deps.skillSearch, allowPath: false, cliId });
+      if (!loaded.ok) {
+        if (loaded.missing) {
+          const available = discoverSkills({ projectRoot, ...this.deps.skillSearch }).map((entry) => entry.name);
+          const hint = available.length ? `当前可用：${available.slice(0, 20).join('、')}${available.length > 20 ? ' 等' : ''}` : '当前项目和全局目录中未发现任何技能';
+          throw new WorkstreamError('invalid_argument', `未找到 Skill「${rawExplicitSkill}」（${hint}）。`);
+        }
+        throw new WorkstreamError('operation_rejected', loaded.warning);
+      }
+      return { ref: rawExplicitSkill, explicit: true, loaded };
+    }
+    const boundRef = this.deps.agentModels?.effectiveSkill(ws.id, taskModelRole(kind)).skill ?? null;
+    if (!boundRef) return null;
+    const loaded = loadSkillBundle(boundRef, { projectRoot, ...this.deps.skillSearch, allowPath: true, cliId });
+    return { ref: boundRef, explicit: false, loaded };
+  }
+
+  private skillResultFields(skill: { ref: string; explicit: boolean; loaded: SkillBundleResult } | null): {
+    fields: Record<string, unknown>;
+    boardSuffix: string;
+    notes: string[];
+  } {
+    if (!skill) return { fields: {}, boardSuffix: '', notes: [] };
+    if (skill.loaded.ok) {
+      const { bundle } = skill.loaded;
+      const refsText = bundle.referencesIncluded.length ? `+${bundle.referencesIncluded.length} references` : '';
+      return {
+        fields: {
+          skill: {
+            ref: bundle.ref,
+            name: bundle.name,
+            scope: bundle.scope,
+            referencesIncluded: bundle.referencesIncluded,
+            ...(bundle.referencesOmitted.length ? { referencesOmitted: bundle.referencesOmitted } : {}),
+            ...(bundle.skillTruncated ? { truncated: true } : {}),
+          },
+          ...(bundle.warnings.length ? { skillWarnings: bundle.warnings } : {}),
+        },
+        boardSuffix: `，Skill ${bundle.name}${refsText ? ` (${refsText})` : ''}`,
+        notes: [
+          `已自动注入 Skill「${bundle.name}」${bundle.referencesIncluded.length ? `及 ${bundle.referencesIncluded.length} 个参考文档` : ''}到首轮指令。`,
+          ...bundle.warnings,
+        ],
+      };
+    }
+    return {
+      fields: {
+        skill: { ref: skill.ref, missing: skill.loaded.missing },
+        skillWarnings: [skill.loaded.warning],
+      },
+      boardSuffix: `，Skill「${skill.ref}」未找到（已跳过）`,
+      notes: [skill.loaded.warning],
+    };
+  }
+
   /** The CLI, model and effort of a new task agent: the person's choices, then the coordinator's. */
   private chooseTaskModel(ws: Workstream, args: Record<string, unknown>, kind: TaskKind | null): ResolvedAgentModel {
     const request = { cliId: str(args.cli), model: str(args.model), effort: str(args.effort) };
@@ -1237,13 +1353,20 @@ export class WorkstreamService {
     const kindName = kind ? this.deps.agentModels?.kindLabel(kind) ?? kind : null;
     const chosen = this.chooseTaskModel(ws, args, kind);
     const { cliId } = chosen;
+    if (args.skill !== undefined && args.skill !== null && typeof args.skill !== 'string') {
+      throw new WorkstreamError('invalid_argument', 'SpawnAgent 的 skill 参数必须是字符串。');
+    }
+    const explicitSkill = str(args.skill);
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
-    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, chosen, taskId, args });
+    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, chosen, taskId, args, explicitSkill });
+    const targetRepoId = args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null);
+    const resolvedSkill = this.resolveSpawnSkill(ws, targetRepoId, kind, explicitSkill, cliId);
+    const skillInfo = this.skillResultFields(resolvedSkill);
     const plan = this.runner.planAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: chosen.model, effort: chosen.effort,
-      repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
+      repoId: targetRepoId,
       readOnly: args.readOnly === true || args.policyCap === 'read-only',
       ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
       taskId,
@@ -1288,7 +1411,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${inspectNote ? `[要求只读] ${inspectNote} ` : ''}${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}${skillInfo.boardSuffix}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${inspectNote ? `[要求只读] ${inspectNote} ` : ''}${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -1297,11 +1420,7 @@ export class WorkstreamService {
         summary: `[风险提示] @${agent.handle} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`,
       });
     }
-    const taskNote = opensTask && task ? `[host] ${task.id} was opened from this brief: its notes are the text below, so you need not read the task first.\n\n` : '';
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, taskNote + (plan.inspectOnly
-      ? `[host] This is a read-only assignment: inspect and report, do not edit files. You work in your own worktree of the committed code; uncommitted changes in the main checkout are not visible there, so say so if they matter.\n\n${brief}`
-      : brief));
-    await this.store.flushWorkstreamDurable(ws.id);
+    // Record kind / skill / inspectOnly before enqueueMessage so an immediate pump (read-only agents) sees them on turn 1.
     if (plan.inspectOnly) {
       await this.deps.agentModels?.setControl(ws.id, agent.id, { inspectOnly: true })
         .catch((error: unknown) => console.warn('[workstream] the read-only request of a new agent was not stored:', error));
@@ -1310,17 +1429,32 @@ export class WorkstreamService {
       await this.deps.agentModels?.noteKind(ws.id, agent.id, kind)
         .catch((error: unknown) => console.warn('[workstream] the kind of a new agent was not stored:', error));
     }
+    if (resolvedSkill?.loaded.ok) {
+      if (this.deps.agentModels) {
+        await this.deps.agentModels.noteSkill(ws.id, agent.id, resolvedSkill.ref)
+          .catch((error: unknown) => console.warn('[workstream] the skill of a new agent was not stored:', error));
+      } else {
+        this.ephemeralAgentSkills.set(agent.id, resolvedSkill.ref);
+      }
+    }
+    const taskNote = opensTask && task ? `[host] ${task.id} was opened from this brief: its notes are the text below, so you need not read the task first.\n\n` : '';
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, taskNote + (plan.inspectOnly
+      ? `[host] This is a read-only assignment: inspect and report, do not edit files. You work in your own worktree of the committed code; uncommitted changes in the main checkout are not visible there, so say so if they matter.\n\n${brief}`
+      : brief));
+    await this.store.flushWorkstreamDurable(ws.id);
     if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
     const queue = this.queueNotice(ws.id, agent.id);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, kind: (isCustomTaskKindId(kind) ? kindName : kind) ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
+      ...skillInfo.fields,
       ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
       ...(plan.inspectOnly ? { inspectOnly: true } : {}),
       ...queue.fields,
       note: [
         ...(opensTask && task ? [`已建任务 ${task.id}，简报就是它的说明，无需再 CreateTask。`] : []),
         ...(inspectNote ? [inspectNote] : []),
+        ...skillInfo.notes,
         plan.worktree
           ? `已派发并立即返回；它的独立 worktree 正在后台创建，建好后${queue.fields.queuedFor ? '排队等空位' : '自动开始'}。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。`
           : '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
@@ -1424,7 +1558,7 @@ export class WorkstreamService {
    */
   private async spawnIntegrationAgent(
     caller: WorkstreamCaller, ws: Workstream,
-    input: { handle: string; brief: string; chosen: ResolvedAgentModel; taskId: string | null; args: Record<string, unknown> },
+    input: { handle: string; brief: string; chosen: ResolvedAgentModel; taskId: string | null; args: Record<string, unknown>; explicitSkill?: string },
   ): Promise<Record<string, unknown>> {
     if (caller.role !== 'orchestrator') throw new WorkstreamError('permission_denied', '只有 Orchestrator 能派发临时整合 Agent。', { reason: 'permission_denied' });
     const record = ws.gitIntegration;
@@ -1436,6 +1570,8 @@ export class WorkstreamService {
     if (input.args.readOnly === true || input.args.role === 'listener') throw new WorkstreamError('invalid_argument', '临时整合 Agent 必须可写。');
     const repo = ws.repos.find((r) => r.rootPath === record.repoRootPath) ?? ws.repos.find((r) => r.repoId === ws.primaryRepoId);
     this.runner.assertSubAgentCli(ws, { readOnly: false, ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}) }, input.chosen.cliId);
+    const resolvedSkill = this.resolveSpawnSkill(ws, repo?.repoId ?? null, 'integration', input.explicitSkill, input.chosen.cliId);
+    const skillInfo = this.skillResultFields(resolvedSkill);
     let agent = this.store.insertAgent(ws.id, {
       role: 'task-agent', title: str(input.args.title) ?? `整合 ${record.integrationBranch}`, handle: input.handle, cliId: input.chosen.cliId,
       model: input.chosen.model, effort: input.chosen.effort, readOnly: false, repoId: repo?.repoId ?? null,
@@ -1444,18 +1580,29 @@ export class WorkstreamService {
       ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}),
     });
     agent = this.store.updateAgent(ws.id, agent.id, { integrationId: record.id });
+    if (resolvedSkill?.loaded.ok) {
+      if (this.deps.agentModels) {
+        await this.deps.agentModels.noteSkill(ws.id, agent.id, resolvedSkill.ref)
+          .catch((error: unknown) => console.warn('[workstream] the skill of a new integration agent was not stored:', error));
+      } else {
+        this.ephemeralAgentSkills.set(agent.id, resolvedSkill.ref);
+      }
+    }
+    await this.deps.agentModels?.noteKind(ws.id, agent.id, 'integration')
+      .catch((error: unknown) => console.warn('[workstream] the kind of a new integration agent was not stored:', error));
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}${fallbackMark(input.chosen)}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
+      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}${fallbackMark(input.chosen)}${skillInfo.boardSuffix}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
     });
     const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
     const queue = this.queueNotice(ws.id, agent.id);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, input.chosen), policy, integrationId: record.id,
       cwd: agent.cwd, worktreePath: agent.worktreePath,
+      ...skillInfo.fields,
       ...queue.fields,
-      note: ['它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。', ...queue.notes].join(''),
+      note: [...skillInfo.notes, '它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。', ...queue.notes].join(''),
     };
   }
 

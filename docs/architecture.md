@@ -199,6 +199,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - Task agent 和 Swarm 成员可以再设一个备用配置（`fallback`，必须是另一个 CLI，因为额度按 CLI 计算）。主配置的 CLI 处于 `AgentAdmission` 的用量冷却时，新建的 Agent 改用备用，并在 `modelNotes` 和看板里标明「因额度切换到备用」；冷却结束后新建的又用回主配置。备用也在冷却、未安装或不满足权限档位时仍用主配置排队，并说明原因。已有的 Agent 和 `HandoffAgent` 不受影响。冷却只来自子 Agent 遇到的限额，保存在内存里，重启后清空。
 - Task agent 可以再按任务类型（调研与规划、审查、测试、整合冲突）单独设置，存为 `task:<类型>`。类型由协调者在 `SpawnAgent` 的 `kind` 里给出，整合 Agent 由宿主识别；没有给出或没有单独设置时使用 Task agent 的配置。顺序是：当前 Workstream 的该类型 > 当前 Workstream 的 Task agent > 全局的该类型 > 全局的 Task agent。每个 Agent 的类型记在同一份设置文档的 `agentKinds` 里，协调者交接它时按该类型判断。
 - 人可以在全局设置里另加最多 8 个自定义类型（名称和「什么时候用」），存为 `OrchestrationSettings.taskKinds`，所有 Workstream 共用。协调者按名称填 `kind`，填了不存在的名称会被拒绝，错误里列出现有类型。删除后读取立即忽略它，随后清掉各 Workstream 的相关设置，已建的 Agent 按普通 Task agent 处理。协调者的规则在进程启动时固定，所以模型设置或类型改变后，运行中的协调者会在下一轮收到一次更新说明（`changedModelGuidance`）。
+- 每个任务类型（含内置的调研与规划、审查、测试、整合冲突、默认 Task agent 与自定义类型）还可独立绑定一个 `SKILL.md` SOP（`OrchestrationSettings.taskSkills` 全局默认，单 Workstream 可通过 `workstream:set-task-skill` 覆盖或显式关闭，不跨类型误继承；`electron/agent-runtime/skill-bundle.ts` 按项目 `.agents/skills` / `.claude/skills` 等优先、全局目录兜底解析，支持人指定的本地目录）。协调者亦可在 `SpawnAgent(skill="<名称>")` 为单个子 Agent 临时指定技能名（拒绝路径）。派发时宿主在首轮消息中自动注入去除了 frontmatter 的 `SKILL.md` 与 `references/**`（Codex 48 KiB / 其他 CLI 64 KiB 字节预算截断，拦截符号链接越界，不进入 CLI 命令行参数，也不污染时间线正文），并在 `HandoffAgent` 换 CLI 后继续生效。
 - 协调者的模型和思考等级从下一轮生效。中途换 CLI 走 `AgentSessionManager.switchProvider`：只在空闲时允许，旧进程确认退出后才启动新 CLI，对话 ID 和聊天记录不变，新 CLI 从空白上下文加交接简报开始；启动失败时旧对话仍可继续。
 - 只有人能改这些设置（`workstream:set-agent-model` 与应用设置 IPC）；已归档或只读的 Workstream 不可修改。
 

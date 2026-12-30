@@ -1,6 +1,7 @@
 import { AGENT_DRIVER_IDS, driverCapabilities, type AgentDriverId } from '../agent-drivers/driver-capabilities.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { resolveWorkerLaunchConfig, WORKER_LAUNCH_OPTION_CATALOG } from '../orchestration/worker-launch-catalog.js';
+import { parseSkillBinding } from './skill-bundle.js';
 
 /**
  * The person's choice of CLI (harness), model and reasoning effort per role. Pure rules shared by
@@ -18,8 +19,22 @@ export const TASK_KIND_LABELS: Record<BuiltInTaskKind, string> = { research: '�
 /** The built-in roles; `task:<custom kind id>` is one too. `task:<kind>` narrows the task agents' setting to one kind of work. */
 export const AGENT_MODEL_ROLES = ['coordinator', 'task', 'task:research', 'task:review', 'task:test', 'task:integration', 'swarm'] as const;
 export type AgentModelRole = (typeof AGENT_MODEL_ROLES)[number] | `task:${CustomTaskKindId}`;
+export const BUILTIN_TASK_MODEL_ROLES = ['task', 'task:research', 'task:review', 'task:test', 'task:integration'] as const;
 export type TaskModelRole = 'task' | `task:${TaskKind}`;
 export const taskModelRole = (kind: TaskKind | null): TaskModelRole => (kind ? `task:${kind}` : 'task');
+/** Global task-kind skill bindings: portable skill name or an explicit local skill directory. */
+export type GlobalTaskSkillSettings = Partial<Record<TaskModelRole, string>>;
+/** Per-Workstream task-kind skill overrides: string overrides, null explicitly disables an inherited global skill. */
+export type TaskSkillSettings = Partial<Record<TaskModelRole, string | null>>;
+export interface EffectiveTaskSkill {
+  skill: string | null;
+  source: AgentModelSource;
+}
+/** Explicit Workstream skill override action: inherit global, disable, or bind a skill. */
+export type TaskSkillOverrideValue =
+  | { mode: 'inherit' }
+  | { mode: 'none' }
+  | { mode: 'set'; skill: string };
 /** `fixed`: the coordinator cannot change it. `default`: used for whatever the coordinator left out. */
 export type AgentModelMode = 'fixed' | 'default';
 
@@ -63,6 +78,10 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
 
 export function isAgentModelRole(value: unknown): value is AgentModelRole {
   return (AGENT_MODEL_ROLES as readonly unknown[]).includes(value) || customKindOfRole(value) !== null;
+}
+
+export function isTaskModelRole(value: unknown): value is TaskModelRole {
+  return (BUILTIN_TASK_MODEL_ROLES as readonly unknown[]).includes(value) || customKindOfRole(value) !== null;
 }
 
 export const isCustomTaskKindId = (value: unknown): value is CustomTaskKindId => typeof value === 'string' && /^custom-[a-z0-9]{4,16}$/.test(value);
@@ -121,6 +140,71 @@ export function withoutUnknownKinds(settings: AgentModelSettings | undefined, ki
     return !id || kinds.some((kind) => kind.id === id);
   });
   return kept.length ? Object.fromEntries(kept) : undefined;
+}
+
+/** Strict parse of one task role's skill binding (person-configured settings allow absolute directory paths). */
+export function parseTaskSkillBinding(
+  role: TaskModelRole, value: unknown,
+): { ok: true; skill: string | null } | { ok: false; error: string } {
+  if (!isTaskModelRole(role)) return { ok: false, error: `不支持绑定 Skill 的角色：${String(role)}` };
+  return parseSkillBinding(value, { allowPath: true });
+}
+
+/** Stored global task skill bindings, keeping only valid roles and values; undefined when empty. */
+export function normalizeGlobalTaskSkills(raw: unknown): GlobalTaskSkillSettings | undefined {
+  if (!isObject(raw)) return undefined;
+  const out: GlobalTaskSkillSettings = {};
+  for (const role of Object.keys(raw)) {
+    if (!isTaskModelRole(role)) continue;
+    const parsed = parseTaskSkillBinding(role, raw[role]);
+    if (parsed.ok && parsed.skill) out[role] = parsed.skill;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Stored per-Workstream task skill overrides (preserving explicit `null` disables); undefined when empty. */
+export function normalizeWorkstreamTaskSkills(raw: unknown): TaskSkillSettings | undefined {
+  if (!isObject(raw)) return undefined;
+  const out: TaskSkillSettings = {};
+  for (const role of Object.keys(raw)) {
+    if (!isTaskModelRole(role)) continue;
+    if (raw[role] === null) {
+      out[role] = null;
+      continue;
+    }
+    const parsed = parseTaskSkillBinding(role, raw[role]);
+    if (parsed.ok && parsed.skill) out[role] = parsed.skill;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Drops skill bindings of deleted custom kinds; undefined when nothing is left. */
+export function withoutUnknownKindSkills<T extends TaskSkillSettings>(
+  skills: T | undefined, kinds: readonly CustomTaskKind[],
+): T | undefined {
+  const kept = Object.entries(skills ?? {}).filter(([role]) => {
+    const id = customKindOfRole(role);
+    return !id || kinds.some((kind) => kind.id === id);
+  });
+  return kept.length ? Object.fromEntries(kept) as T : undefined;
+}
+
+/**
+ * Effective SOP skill of a task role: Workstream override for that exact role wins (including an
+ * explicit `null` disable), otherwise the global binding for that role. Unlike model settings,
+ * specialized kinds never inherit the plain `task` skill (an implementation SOP must never leak
+ * into read-only research or review agents).
+ */
+export function effectiveTaskSkill(
+  role: TaskModelRole,
+  override: TaskSkillSettings | null | undefined,
+  global: GlobalTaskSkillSettings | null | undefined,
+): EffectiveTaskSkill {
+  if (override && Object.prototype.hasOwnProperty.call(override, role)) {
+    return { skill: override[role] ?? null, source: 'workstream' };
+  }
+  const inherited = global?.[role] ?? null;
+  return { skill: inherited, source: inherited ? 'global' : 'none' };
 }
 
 /** Why a model id cannot be passed to a CLI, or null. */

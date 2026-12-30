@@ -1098,6 +1098,14 @@ export interface VibeMeetApi {
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
     /** Titles of the Workstreams with their own setting for a custom kind. */
     taskKindUsage?: (kind: CustomTaskKindId) => Promise<{ ok: true; workstreams: string[] } | { ok: false; error: string }>;
+    /** Discovered SKILL.md folders (global user skills, or project + user when `projectRoot` is given). */
+    listSkills?: (opts?: { projectRoot?: string | null }) => Promise<{ ok: true; skills: DiscoveredSkillOption[] } | { ok: false; error: string }>;
+    /** Opens a native directory picker and verifies the chosen folder contains `SKILL.md`. */
+    pickSkillDir?: (opts?: { defaultPath?: string | null }) => Promise<
+      | { ok: true; canceled: true }
+      | { ok: true; canceled: false; dirPath: string; name: string; description: string }
+      | { ok: false; error: string }
+    >;
     onChanged: (cb: () => void) => () => void;
   };
   agentSessions?: AgentSessionsApi;
@@ -1440,6 +1448,27 @@ export type TaskKind = 'research' | 'review' | 'test' | 'integration' | CustomTa
 export interface CustomTaskKind { id: CustomTaskKindId; name: string; description: string }
 /** `task:<kind>` narrows the task agents' setting to one kind of work. */
 export type AgentModelRole = 'coordinator' | 'task' | `task:${TaskKind}` | 'swarm';
+export type TaskModelRole = 'task' | `task:${TaskKind}`;
+export type GlobalTaskSkillSettings = Partial<Record<TaskModelRole, string>>;
+export type TaskSkillSettings = Partial<Record<TaskModelRole, string | null>>;
+export interface EffectiveTaskSkill {
+  skill: string | null;
+  source: 'workstream' | 'global' | 'none';
+}
+export type TaskSkillOverrideValue =
+  | { mode: 'inherit' }
+  | { mode: 'none' }
+  | { mode: 'set'; skill: string };
+
+export interface DiscoveredSkillOption {
+  name: string;
+  description: string;
+  dirPath: string;
+  skillFilePath: string;
+  scope: 'project' | 'user';
+  rootLabel: string;
+  referenceCount: number;
+}
 
 export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
 
@@ -1467,6 +1496,9 @@ export interface WorkstreamAgentModelsView {
   override: AgentModelSettings;
   global: AgentModelSettings;
   effective: Record<AgentModelRole, EffectiveAgentModel>;
+  skillOverride?: TaskSkillSettings;
+  globalSkills?: GlobalTaskSkillSettings;
+  effectiveSkills?: Record<TaskModelRole, EffectiveTaskSkill>;
   kinds: CustomTaskKind[];
   orchestrator: { cliId: string; sessionId: string | null };
 }
@@ -1552,6 +1584,8 @@ export interface OrchestrationSettings {
   /** Global model defaults per role; a Workstream's own setting wins. */
   agentModels?: AgentModelSettings;
   taskKinds?: CustomTaskKind[];
+  /** Global SKILL.md bindings per task role (`task` or `task:<kind>`). */
+  taskSkills?: GlobalTaskSkillSettings;
 }
 
 export interface PermissionPolicySettings {
@@ -1575,6 +1609,8 @@ export interface OrchestrationSettingsPatch {
   agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
   /** One entry per custom kind to add or change; null deletes it. */
   taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
+  /** One entry per task role to bind a SKILL.md name or local directory; null clears it. */
+  taskSkills?: Partial<Record<TaskModelRole, string | null>>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -2434,6 +2470,8 @@ export interface WorkstreamApi {
   /** The model settings of one Workstream (null setting: inherit the global default). */
   agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
   setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  setTaskSkill?: (opts: { workstreamId: string; role: TaskModelRole; value: TaskSkillOverrideValue }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  listSkills?: (opts: { workstreamId: string }) => WorkstreamResult<{ skills: DiscoveredSkillOption[]; projectRoot: string | null }>;
   objective?: (opts: { workstreamId: string }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   setObjective?: (opts: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   objectiveAction?: (opts: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;

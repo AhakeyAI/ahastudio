@@ -977,7 +977,7 @@ async function startApp() {
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
   let rememberDriverModels: ((cliId: string, models: CodexModelOption[]) => void) | null = null;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
-    storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
+    storage: db, global: () => swarmSettings().agentModels, globalSkills: () => swarmSettings().taskSkills, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
     cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });

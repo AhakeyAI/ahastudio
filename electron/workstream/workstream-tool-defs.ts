@@ -115,7 +115,11 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         role: { type: 'string', enum: ['task-agent', 'listener'] },
         kind: {
           type: 'string',
-          description: 'The agent\'s main deliverable; the person can choose a CLI / model per kind. One of research | review | test | other, or the exact name of a kind the person defined (listed in your instructions). research: read code or docs, find a cause, audit existing code or plan, without changing code. review: judge changes someone already made (a diff, a branch, another agent\'s work). test: mainly write or run tests, or reproduce a problem. other (default): everything else, including code changes that bring their own tests.',
+          description: 'The agent\'s main deliverable; the person can choose a CLI / model / SOP skill per kind. One of research | review | test | other, or the exact name of a kind the person defined (listed in your instructions). research: read code or docs, find a cause, audit existing code or plan, without changing code. review: judge changes someone already made (a diff, a branch, another agent\'s work). test: mainly write or run tests, or reproduce a problem. other (default): everything else, including code changes that bring their own tests.',
+        },
+        skill: {
+          type: 'string',
+          description: 'Optional portable skill name (matching a SKILL.md directory in project or user skills) to inject with its references/ as this agent\'s SOP on its first turn. Overrides any skill bound to the task kind; paths are not allowed.',
         },
         integration: { type: 'boolean', description: 'Temporary integration agent: works in the GitMerge integration worktree to resolve a conflict, never commits or pushes. Archive it before GitMerge continue / abort / finalize.' },
       },

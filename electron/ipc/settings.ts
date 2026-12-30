@@ -1,12 +1,15 @@
-import { webContents } from 'electron';
+import { BrowserWindow, dialog, webContents } from 'electron';
+import { homedir } from 'node:os';
+import { isAbsolute } from 'node:path';
 import { appWindowSenderPolicy, createIpcGuard } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
 import {
-  customKindOfRole, isAgentModelRole, isCustomTaskKindId, parseAgentModelSetting, parseCustomTaskKind,
-  type AgentModelRole, type AgentModelSetting, type CustomTaskKindId,
+  customKindOfRole, isAgentModelRole, isCustomTaskKindId, isTaskModelRole, parseAgentModelSetting, parseCustomTaskKind, parseTaskSkillBinding,
+  type AgentModelRole, type AgentModelSetting, type CustomTaskKindId, type TaskModelRole,
 } from '../agent-runtime/model-settings.js';
+import { discoverSkills, inspectSkillDirectory } from '../agent-runtime/skill-bundle.js';
 import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
@@ -102,6 +105,8 @@ export interface OrchestrationSettingsPatch {
   agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
   /** One entry per custom kind to add or change; null deletes it with its global setting. */
   taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
+  /** One entry per task role to bind a SKILL.md name or local path; null removes the binding. */
+  taskSkills?: Partial<Record<TaskModelRole, string | null>>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -113,6 +118,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'memoryTidyUp',
   'agentModels',
   'taskKinds',
+  'taskSkills',
   ...AGENT_SCHEDULING_KEYS,
 ]);
 
@@ -191,6 +197,23 @@ export function buildOrchestrationSettingsUpdate(
       agentModels[role] = parsed.setting;
     }
     next.agentModels = agentModels;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'taskSkills')) {
+    const value = patchObj.taskSkills;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'taskSkills must be an object' };
+    const taskSkills = { ...next.taskSkills };
+    for (const [role, raw] of Object.entries(value)) {
+      if (!isTaskModelRole(role)) return { ok: false, error: `unknown task skill role: ${role}` };
+      if (raw === null || raw === '') { delete taskSkills[role]; continue; }
+      const custom = customKindOfRole(role);
+      if (custom && !next.taskKinds?.some((kind) => kind.id === custom)) return { ok: false, error: '这个任务类型已被删除' };
+      const parsed = parseTaskSkillBinding(role, raw);
+      if (!parsed.ok) return parsed;
+      if (parsed.skill) taskSkills[role] = parsed.skill;
+      else delete taskSkills[role];
+    }
+    next.taskSkills = taskSkills;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };
@@ -385,6 +408,32 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
   ipc.handle('settings:task-kind-usage', async (_event, kind: unknown) => (isCustomTaskKindId(kind)
     ? { ok: true, workstreams: options.taskKindUsage?.(kind) ?? [] }
     : { ok: false, error: '任务类型的编号无效' }));
+
+  ipc.handle('settings:list-skills', async (_event, payload: unknown) => {
+    const rawRoot = payload && typeof payload === 'object' && typeof (payload as { projectRoot?: unknown }).projectRoot === 'string'
+      ? (payload as { projectRoot: string }).projectRoot.trim()
+      : '';
+    if (rawRoot && !isAbsolute(rawRoot)) return { ok: false, error: 'projectRoot 必须是绝对路径' };
+    return { ok: true, skills: discoverSkills({ projectRoot: rawRoot || null }) };
+  });
+
+  ipc.handle('settings:pick-skill-dir', async (event, payload: unknown) => {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+    const rawDefault = payload && typeof payload === 'object' && typeof (payload as { defaultPath?: unknown }).defaultPath === 'string'
+      ? (payload as { defaultPath: string }).defaultPath.trim()
+      : '';
+    const openOpts = {
+      title: '选择包含 SKILL.md 的技能目录',
+      properties: ['openDirectory' as const],
+      defaultPath: rawDefault || homedir(),
+    };
+    const res = win ? await dialog.showOpenDialog(win, openOpts) : await dialog.showOpenDialog(openOpts);
+    if (res.canceled || res.filePaths.length === 0) return { ok: true, canceled: true as const };
+    const picked = res.filePaths[0]!;
+    const inspected = inspectSkillDirectory(picked);
+    if (!inspected) return { ok: false, error: `所选目录中未找到 SKILL.md：${picked}` };
+    return { ok: true, canceled: false as const, dirPath: inspected.dirPath, name: inspected.name, description: inspected.description };
+  });
 
   ipc.handle('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
     try {
