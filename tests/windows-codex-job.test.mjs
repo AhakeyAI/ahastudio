@@ -784,7 +784,8 @@ test('Windows: owner process exit causes launcher to exit and terminate its Job 
   const { spawn } = await import('node:child_process');
   const { pathToFileURL } = await import('node:url');
   const dir = mkdtempSync(join(tmpdir(), 'aha-job-owner-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The owner ran in this folder, and Windows can hold it for a moment after the process is gone.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const pidFile = join(dir, 'target.pid');
   const modUrl = pathToFileURL(join(process.cwd(), 'dist-electron', 'orchestration', 'windows-codex-job.js')).href;
 
