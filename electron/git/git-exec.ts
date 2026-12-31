@@ -61,6 +61,9 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
   if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
   const network = ['fetch', 'pull', 'push', 'ls-remote'].includes(args[0]);
   const timeoutMs = opts.timeoutMs ?? (network ? 120_000 : args[0] === 'commit' ? 60_000 : DEFAULT_TIMEOUT_MS);
+  if (timeoutMs <= 0) {
+    return Promise.reject(new Error('Git 命令超时 (' + timeoutMs + 'ms)' + (opts.readOnly ? '' : '，结果未知，请先刷新核对')));
+  }
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
 
   return new Promise((resolvePromise, rejectPromise) => {

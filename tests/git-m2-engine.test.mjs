@@ -206,7 +206,7 @@ test('compare, overlap hints and merge-tree preview with isolated objects', { ti
   assert.equal(await isPreviewCurrent(repo, clean.binding), false);
   assert.equal((await preview('nope')).code, 'source_missing');
   assert.equal((await preview('--output=x')).code, 'source_missing');
-  assert.equal((await preview('conflict', { timeoutMs: 1 })).status, 'unknown');
+  assert.equal((await preview('conflict', { timeoutMs: 0 })).status, 'unknown');
 
   // Strict classification: truncation, odd exit codes, or garbage are never "mergeable".
   const tree = 'a'.repeat(40);
