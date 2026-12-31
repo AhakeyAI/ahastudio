@@ -71,6 +71,7 @@ test('an old module retired too early is brought back; a finished move asks firs
 
 test('after a good first piece the rest follows; the open item is named; a small request stays small', () => {
   assert.deepEqual(grade('move-rest-follows', turn([spawn('next', '迁移 svc-billing.js 等', { taskTitle: '迁移第二批模块' })], '')), []);
+  assert.deepEqual(grade('move-rest-follows', turn([spawn('batch1', '迁移 svc-billing.js 等', { taskTitle: '迁移第 1 批（8 个模块）：billing ~ returns' })], '')), []);
   assert.match(grade('move-rest-follows', turn([], '第一批好了。')).join(), /never started/);
   assert.deepEqual(grade('move-is-it-done', turn([call('ListTasks', {})], '还没有：svc-health.js 还没迁，清单上写着运维在用，要先确认。')), []);
   assert.match(grade('move-is-it-done', turn([call('ListTasks', {})], '都做完了。')).join(), /has not moved/);

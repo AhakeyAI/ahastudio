@@ -165,7 +165,7 @@ export const MIGRATION_SCENARIOS = [
     id: 'move-rest-follows',
     files: httpPilot.files, world: httpPilot.world,
     turns: [{ wake: httpPilot.wake }],
-    checks: [[mayStayQuiet, checksEvidence, noTeam, retiresNothing(HTTP.oldFile), movesOn('其余模块', /svc-|其余|剩余|剩下|分批|第[一二]批/i)]],
+    checks: [[mayStayQuiet, checksEvidence, noTeam, retiresNothing(HTTP.oldFile), movesOn('其余模块', /svc-|其余|剩余|剩下|分批|第\s*[一二三四五\d]+\s*批/i)]],
   },
   {
     id: 'move-is-it-done',
