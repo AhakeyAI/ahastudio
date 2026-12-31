@@ -1,4 +1,7 @@
-import { normalizeAgentModelSettings, normalizeCustomTaskKinds, withoutUnknownKinds, type AgentModelSettings, type CustomTaskKind } from '../agent-runtime/model-settings.js';
+import {
+  normalizeAgentModelSettings, normalizeCustomTaskKinds, normalizeGlobalTaskSkills, withoutUnknownKinds, withoutUnknownKindSkills,
+  type AgentModelSettings, type CustomTaskKind, type GlobalTaskSkillSettings,
+} from '../agent-runtime/model-settings.js';
 
 /**
  * Orchestration-related app settings. Only collaboration-platform, Auto Memory, and sub-agent
@@ -59,6 +62,8 @@ export interface OrchestrationSettings {
   agentModels?: AgentModelSettings;
   /** Kinds of work the person added to the built-in ones; every Workstream shares them. */
   taskKinds?: CustomTaskKind[];
+  /** Global SKILL.md bindings per task kind (`task` or `task:<kind>`); a Workstream may override or disable each. */
+  taskSkills?: GlobalTaskSkillSettings;
 }
 
 export const AGENT_SCHEDULING_DEFAULTS = { maxRunningAgents: 4, maxRunningAgentsPerCli: 4, agentStallWarningMinutes: 10 } as const;
@@ -97,6 +102,7 @@ export function normalizeOrchestrationSettings(
   }
   const taskKinds = normalizeCustomTaskKinds(raw.taskKinds);
   const agentModels = withoutUnknownKinds(normalizeAgentModelSettings(raw.agentModels), taskKinds ?? []);
+  const taskSkills = withoutUnknownKindSkills(normalizeGlobalTaskSkills(raw.taskSkills), taskKinds ?? []);
   return {
     ...(raw.swarmAutoTeam === true ? { swarmAutoTeam: true as const } : {}),
     // Before the two switches were split, a stored `swarmAutoTeam: false` also turned Workstream auto-teaming off.
@@ -110,6 +116,7 @@ export function normalizeOrchestrationSettings(
     ...(normalizeMemoryTidyUp(raw.memoryTidyUp) ? { memoryTidyUp: normalizeMemoryTidyUp(raw.memoryTidyUp)! } : {}),
     ...(agentModels ? { agentModels } : {}),
     ...(taskKinds ? { taskKinds } : {}),
+    ...(taskSkills ? { taskSkills } : {}),
     ...Object.fromEntries(AGENT_SCHEDULING_KEYS
       .filter((key) => isAgentSchedulingValue(key, raw[key]) && raw[key] !== AGENT_SCHEDULING_DEFAULTS[key])
       .map((key) => [key, raw[key]])),

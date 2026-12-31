@@ -20,7 +20,7 @@ import {
   unmergedPaths,
   type MergeStrategy,
 } from '../git/git-merge.js';
-import { pushPinnedCommit, readRemoteIdentity, remoteBranchOid, type RemoteIdentity } from '../git/git-push.js';
+import { pushPinnedCommit, readRemoteIdentity, remoteBranchOid, type PinnedPushResult, type RemoteIdentity } from '../git/git-push.js';
 import {
   evaluateGitDeliveryAccess,
   isGitDeliveryCeiling,
@@ -34,8 +34,11 @@ import {
   type GitDeliveryTargetConfig,
 } from './git-delivery-policy.js';
 import { canonicalHash, type GitDeliveryApprovalView } from './git-delivery-approvals.js';
+import { noteHostCommit } from '../git/worker-git.js';
+import { activeGitHooks, type ActiveGitHooks } from '../git/git-hooks.js';
+import { hookTrustScope, personTrust } from '../shared/person-trust.js';
 import type { AgentToolDef } from './tool-defs.js';
-import { cleanupAgentWorktree } from './worktree.js';
+import { cleanupAgentWorktree, type MergedPullRequest } from './worktree.js';
 
 /**
  * D7.1 managed Git delivery tools shared by the Workstream and Swarm planes (docs/adr-d7-1-managed-git-delivery.md):
@@ -96,13 +99,13 @@ export const GIT_DELIVERY_TOOL_DEFS: Record<GitDeliveryToolName, AgentToolDef> =
     },
   },
   GitMerge: {
-    description: 'Coordinator only. Integrates agents\' branches in a host-owned `aha/integration/<id>` worktree, never in the main checkout. action: prepare (targetRef?) | merge (source, expectedSourceOid = the sourceOid GitMergePreview reported, strategy?) | continue (resolvedFiles) | abort | finalize (verifiedOid, expectedTargetOid?; needs deliver-target). On conflict, spawn a temporary integration agent in the integration worktree to resolve it (SpawnAgent integration=true), stop it (ArchiveAgent), then continue or abort. Merge one source at a time; finalize with the integration HEAD you checked. A paused or person-taken-over integration waits for the person.',
+    description: 'Coordinator only. Integrates agents\' branches in a host-owned `aha/integration/<id>` worktree, never in the main checkout. action: prepare (targetRef?) | merge (source, expectedSourceOid = the sourceOid GitMergePreview reported, strategy?) | continue (resolvedFiles) | abort | finalize (verifiedOid, expectedTargetOid?; only under deliver-target; otherwise stop once the integration is checked and tell the person it is ready: they merge it themselves from the Activity Center). On conflict, spawn a temporary integration agent in the integration worktree to resolve it (SpawnAgent integration=true), stop it (ArchiveAgent), then continue or abort. Merge one source at a time; finalize with the integration HEAD you checked. A paused or person-taken-over integration waits for the person.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...GIT_MERGE_ACTIONS] },
         targetRef: { type: 'string' },
-        source: { type: 'string', description: 'merge: agent (@handle / member name / id) whose branch to merge.' },
+        source: { type: 'string', description: 'merge: agent (@handle / member name / id) whose branch to merge, or the target branch name to bring in commits it gained since prepare (no expectedSourceOid needed; check the result again afterwards).' },
         expectedSourceOid: OID_SCHEMA,
         strategy: { type: 'string', enum: ['auto', 'no-ff', 'ff-only'] },
         resolvedFiles: { type: 'array', items: { type: 'string' } },
@@ -175,6 +178,10 @@ export interface GitIntegrationRecord {
   conflictFiles: string[];
   verifiedIntegrationOid: string | null;
   finalizedOid: string | null;
+  /** The branch name on the remote a pull request was submitted from. */
+  remoteBranch?: string;
+  /** Merged on the host through a pull request. Never a finalized OID: the target holds other commits after a squash. */
+  deliveredByPr?: { url: string; number: number; headOid: string; at: string };
   paused: boolean;
   takenOverByPerson: boolean;
   pauseReason: string | null;
@@ -253,6 +260,8 @@ export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | n
     conflictFiles: Array.isArray(r.conflictFiles) ? r.conflictFiles.filter((f): f is string => typeof f === 'string') : [],
     verifiedIntegrationOid: oid(r.verifiedIntegrationOid),
     finalizedOid: oid(r.finalizedOid),
+    ...(shortBranchName(str(r.remoteBranch)) ? { remoteBranch: shortBranchName(str(r.remoteBranch))! } : {}),
+    ...(deliveredByPrOf(r.deliveredByPr) ? { deliveredByPr: deliveredByPrOf(r.deliveredByPr)! } : {}),
     paused: r.paused === true,
     takenOverByPerson: r.takenOverByPerson === true,
     pauseReason: str(r.pauseReason),
@@ -261,6 +270,14 @@ export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | n
     updatedAt: str(r.updatedAt) ?? '',
     ...(recoveryErrorOf(r.recoveryError) ? { recoveryError: recoveryErrorOf(r.recoveryError) } : {}),
   };
+}
+
+function deliveredByPrOf(raw: unknown): GitIntegrationRecord['deliveredByPr'] | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  const url = str(v.url);
+  const headOid = oid(v.headOid);
+  return url && headOid && Number.isInteger(v.number) ? { url, number: Number(v.number), headOid, at: str(v.at) ?? '' } : null;
 }
 
 function recoveryErrorOf(raw: unknown): GitIntegrationRecord['recoveryError'] {
@@ -346,6 +363,8 @@ export interface GitDeliveryPorts {
   isWorktreeBusy(path: string): Promise<boolean>;
   /** GitCleanup of one agent's worktree through `cleanupAgentWorktree` (host knows ownership and activity). */
   cleanupAgent(ref: string): Promise<Record<string, unknown>>;
+  /** Asks the host now whether the pull request of this integration was merged; null when it was not or cannot be told. */
+  mergedPullRequest?(repoRootPath: string): Promise<MergedPullRequest | null>;
   /**
    * Integration scope every managed Git step serializes on: the Workstream (shared by its nested
    * Swarms) or a standalone Swarm. Default: the bound repository.
@@ -359,19 +378,20 @@ export interface GitDeliveryPorts {
   /** A managed commit or push finished (quiet record). */
   recordActivity?(activity: GitDeliveryActivity): void;
   /**
-   * Person-only ASK approvals of this scope. Without it a writer whose only missing limit is driver
-   * isolation is refused as before (keep-changes).
+   * Person-only ASK approvals of this scope. Without it a push that only driver isolation limits, and
+   * any step that would run untrusted hooks, is refused.
    */
   approvals?: GitApprovalPort;
 }
 
 /** The scope's approval queue and session trust as the engine sees them (the plane adds who to notify). */
 export interface GitApprovalPort {
-  /** The person trusted this scope's managed commits / pushes for the running session. */
+  /** The person trusted this scope's managed pushes for the running session. */
   trusted(): boolean;
   request(input: {
     view: Omit<GitDeliveryApprovalView, 'id' | 'requestedAt' | 'plane' | 'swarmId'>;
     execute: () => Promise<Record<string, unknown>>;
+    remember?: () => Promise<void>;
   }): { approvalId: string; deduped: boolean };
 }
 
@@ -381,6 +401,9 @@ export interface GitApprovedPayload {
   payload: Record<string, unknown>;
   fingerprint: CommitContentFingerprint | null;
 }
+
+/** `sourceAgentId` of a step that brings the delivery target's newer commits into the integration. */
+const TARGET_SOURCE = '@target';
 
 export interface GitDeliveryRunOptions {
   approved?: GitApprovedPayload;
@@ -652,21 +675,26 @@ function approvalDrift(approved: GitApprovedPayload, payload: Record<string, unk
 }
 
 function deniedBy(access: GitDeliveryAccess, what: string, actor?: GitDeliveryActor): never {
-  const isolation = access.limits.find((l) => l.source === 'isolation');
-  if (isolation && access.effective === 'keep-changes') {
+  const limit = access.limits.find((l) => l.level === access.effective);
+  if (limit?.source === 'isolation') {
     const driver = actor?.driver;
     const label = `${driver?.cliId ?? '未知驱动'}/${driver?.platform ?? process.platform}${driver?.mode ? `/${driver.mode}` : ''}`;
-    refuse('permission_denied', `${what}被拒绝：当前驱动 (${label}) 尚未通过受管 Git 写隔离验证，仅保留 keep-changes；改动留在工作树里给人审阅。`, {
+    refuse('permission_denied', `${what}被拒绝：当前驱动 (${label}) 尚未通过受管 Git 写隔离验证，只能在自己的分支本地提交。`, {
       effective: access.effective,
       limits: access.limits,
       driver: driver ?? null,
     });
   }
-  const limit = access.limits.find((l) => l.level === access.effective);
   refuse('permission_denied', `${what}被拒绝：当前交付能力为 ${access.effective}${limit ? `（${limit.reason}）` : ''}。`, {
     effective: access.effective,
     limits: access.limits,
   });
+}
+
+const hookReason = (hooks: ActiveGitHooks) => `会在本机运行仓库 Hook（${hooks.names.join('、')}），这组 Hook 还没有得到信任`;
+
+function rememberHooks(hooks: ActiveGitHooks | null, repoIdentity: string | null): { remember?: () => Promise<void> } {
+  return hooks && repoIdentity ? { remember: () => personTrust.add(hookTrustScope(repoIdentity), hooks.fingerprint) } : {};
 }
 
 function requireOid(value: unknown, field: string): string {
@@ -740,6 +768,7 @@ export async function reconcileGitIntegration(
   const mergeHead = await mergeHeadOf(cwd);
   if (!head || mergeHead === undefined) return unknown();
   const markSource = (status: GitIntegrationSourceStatus) => {
+    if (pending.sourceAgentId === TARGET_SOURCE) next.targetOid = pending.mergeHeadOid ?? pending.expectedSourceOid ?? next.targetOid;
     const source = next.sources.find((s) => s.agentId === pending.sourceAgentId);
     if (source) { source.status = status; source.updatedAt = at; }
   };
@@ -800,7 +829,11 @@ export async function resumeGitIntegration(record: GitIntegrationRecord, at: str
   const head = await resolveCommitOid(cwd, 'HEAD');
   const mergeHead = await mergeHeadOf(cwd);
   if (!head || mergeHead === undefined) return null;
-  if (head !== next.headOid) next.verifiedIntegrationOid = null;
+  if (head !== next.headOid) {
+    next.verifiedIntegrationOid = null;
+    // The person added work to what the pull request delivered: that is waiting again.
+    delete next.deliveredByPr;
+  }
   next.headOid = head;
   if (mergeHead) {
     const pending = next.pendingAction;
@@ -1017,6 +1050,86 @@ export class GitDeliveryEngine {
     }
   }
 
+  /**
+   * The person's own click in the review card. Their decision stands in for the ceiling and the target
+   * allowlist, never for a protected branch, the reviewed OIDs or a Git check.
+   */
+  async finalizeByPerson(args: { verifiedOid: string; expectedTargetOid: string }): Promise<Record<string, unknown>> {
+    return withGitScopeLock(this.scopeKey(), async () => {
+      const scope = this.ports.scope();
+      this.mutable(scope, '合入目标分支');
+      return this.finalize(scope, args, null);
+    });
+  }
+
+  /**
+   * The push behind a pull request the person asked for in this turn. Their request stands in for the ceiling and
+   * the remote allowlist, never for a protected branch, the integration HEAD or a branch that is not this integration's.
+   */
+  async pushForPullRequest(args: { sourceOid: string; remote: string; branch: string; defaultBranch?: string | null }): Promise<PinnedPushResult> {
+    return withGitScopeLock(this.scopeKey(), async () => {
+      const scope = this.ports.scope();
+      this.mutable(scope, '推送整合分支');
+      const record = this.activeIntegration(scope);
+      if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+      this.assertNotDelivered(record);
+      this.assertNoIntegrationWriter(record);
+      const sourceOid = requireOid(args.sourceOid, 'sourceOid');
+      const cwd = record.repoRootPath;
+      const tip = (await resolveBranchRefOid(cwd, record.integrationBranch))?.toLowerCase() ?? null;
+      if (sourceOid !== record.headOid || sourceOid !== tip) refuse('operation_rejected', '整合分支已变化，请重新检查。', { reason: 'stale_oid' });
+      const branch = shortBranchName(args.branch);
+      const identity = await readRemoteIdentity(cwd, args.remote);
+      if (!branch || !identity) refuse('operation_rejected', '远程不存在、有多个推送地址，或分支名无效。', { reason: 'remote_unconfirmed' });
+      // What GitHub says and what the clone recorded; the latter is missing in a repository that was not cloned.
+      const defaults = [await resolveRemoteDefaultBranch(cwd, identity.name), args.defaultBranch].map(shortBranchName).filter(Boolean);
+      const own = branch === record.integrationBranch || branch === record.remoteBranch;
+      if (!own && !defaults.length) refuse('permission_denied', `无法确认 ${identity.name} 的默认分支，没有推送。`, { reason: 'unconfirmed_destination' });
+      if ([shortBranchName(record.targetRef), ...defaults, ...scope.config?.protectedBranches ?? [], ...scope.config?.allowedTargetBranches ?? []].includes(branch)) {
+        refuse('permission_denied', `不能推送到 ${branch}：它是默认分支、受保护分支或交付目标。`, { reason: 'protected_destination' });
+      }
+      const destinationRef = `refs/heads/${branch}`;
+      if (!own) {
+        const existing = await remoteBranchOid(cwd, identity.name, destinationRef);
+        if (existing === undefined) refuse('operation_rejected', '无法读取远程分支，没有推送。', { reason: 'remote_unconfirmed' });
+        if (existing) refuse('operation_rejected', `远程已有分支 ${branch}，请换一个名字。`, { reason: 'branch_taken' });
+      }
+      const pending: GitPendingAction = {
+        operationId: this.newId(), kind: 'push', expectedSourceOid: sourceOid, expectedTargetOid: null, headOid: sourceOid,
+        mergeHeadOid: null, startedAt: this.now(), remote: identity.name, destinationRef, branch: record.integrationBranch, remoteUrl: identity.url,
+      };
+      const previousBranch = record.remoteBranch;
+      const staged = await this.stageIntegration((next) => {
+        if (next.pendingAction || next.headOid !== sourceOid) refuse('operation_rejected', '整合状态在检查期间变化了，请重新调用。', { reason: 'stale_integration' });
+        next.remoteIdentity = identity;
+        next.remoteBranch = branch;
+        next.pendingAction = pending;
+      });
+      const result = await pushPinnedCommit({ cwd, remote: identity.name, sourceOid, destinationRef });
+      const unknown = !result.ok && result.status === 'unknown';
+      await this.settleIntegration(staged, (next) => {
+        if (unknown) return;
+        next.pendingAction = null;
+        // A refused name is not this integration's: the next submission may choose another.
+        if (result.ok) return;
+        if (previousBranch) next.remoteBranch = previousBranch;
+        else delete next.remoteBranch;
+      }, unknown);
+      const actor = this.ports.actor();
+      if (result.ok) {
+        this.ports.clearIssues?.({ kind: 'auth_failed', actorId: actor.agentId });
+        this.ports.recordActivity?.({ kind: 'push', actorId: actor.agentId, label: actor.label, branch: record.integrationBranch, oid: sourceOid, destinationRef, at: this.now() });
+      }
+      return result;
+    });
+  }
+
+  private assertNotDelivered(record: GitIntegrationRecord): void {
+    if (record.deliveredByPr) {
+      refuse('operation_rejected', `这次整合已通过 PR #${record.deliveredByPr.number} 合入。先 GitCleanup(target="integration")，新的工作再 GitMerge(action="prepare") 新建整合。`, { reason: 'delivered_by_pull_request' });
+    }
+  }
+
   private mutable(scope: GitDeliveryScope, tool: string): void {
     if (scope.readOnly) refuse('state_read_only', `快照来自更新版本，只能查看；${tool} 已被拒绝。`);
   }
@@ -1097,10 +1210,15 @@ export class GitDeliveryEngine {
     return { access: waived, gate: this.ports.approvals.trusted() ? 'trusted' : 'ask' };
   }
 
-  private approvalRequired(approvalId: string, deduped: boolean, tool: 'GitCommit' | 'GitPush'): Record<string, unknown> {
+  /** Hooks this step would run on the host and the person has not trusted for this repository; null when there are none. */
+  private untrustedHooks(hooks: ActiveGitHooks | null, repoIdentity: string | null): ActiveGitHooks | null {
+    return hooks && !(repoIdentity && personTrust.has(hookTrustScope(repoIdentity), hooks.fingerprint)) ? hooks : null;
+  }
+
+  private approvalRequired(approvalId: string, deduped: boolean, tool: 'GitCommit' | 'GitPush', reason: string): Record<string, unknown> {
     return {
       ok: false, code: 'approval_required', status: 'approval_required', approvalId, deduped,
-      message: `${tool} 需要人批准：当前驱动尚未通过受管 Git 写隔离验证，已把这次操作（精确的内容）提交给人审批（${approvalId}）。不要重复调用；人在界面上处理后，宿主会发消息告诉你结果（批准时会直接执行，无需你重新调用）。`,
+      message: `${tool} 需要人批准：${reason}。已把这次操作（精确的内容）提交给人审批（${approvalId}）。不要重复调用；人在界面上处理后，宿主会发消息告诉你结果（批准时会直接执行，无需你重新调用）。`,
     };
   }
 
@@ -1116,7 +1234,7 @@ export class GitDeliveryEngine {
     if (!actor.worktreePath || !actor.branch || !actor.ownsBranch) refuse('operation_rejected', `@${actor.label} 没有自己的 worktree 分支，不能受控提交。`);
     if (!actor.baseline) refuse('operation_rejected', `@${actor.label} 没有分配时的工作树基线（旧记录或基线未建立），不能受控提交；改动保留给人审阅。`, { reason: 'baseline_missing' });
     const evaluated = await accessFor(scope, actor, actor.worktreePath);
-    const { access, gate } = this.gate(evaluated.access, evaluated.waived, (a) => a.can.commit, opts, 'GitCommit ', actor);
+    const { access } = this.gate(evaluated.access, evaluated.waived, (a) => a.can.commit, opts, 'GitCommit ', actor);
     if (actor.pendingAction) {
       const settled = await settleActorPending(actor.pendingAction, actor.worktreePath);
       if (settled.pending) refuse('operation_rejected', `上一次托管 Git 操作（${settled.pending.kind}）${settled.outcome === 'diverged' ? '与仓库当前状态不一致' : '结果未知'}，请先核对，再让人在界面上核对或丢弃这条待定操作。`, { reason: 'unknown_outcome', outcome: settled.outcome, pendingAction: settled.pending });
@@ -1127,7 +1245,10 @@ export class GitDeliveryEngine {
     const expectedHeadOid = requireOid(args.expectedHeadOid, 'expectedHeadOid');
     const message = typeof args.message === 'string' ? args.message : '';
     let expectedBlobs = args.expectedBlobs && typeof args.expectedBlobs === 'object' ? args.expectedBlobs as Record<string, string | null> : undefined;
-    if (gate === 'ask' || gate === 'approved') {
+    const hooks = await activeGitHooks(actor.worktreePath!, 'commit');
+    const untrusted = this.untrustedHooks(hooks, evaluated.repoIdentity);
+    const gate = opts.approved ? 'approved' : untrusted ? 'ask' : 'open';
+    if (gate !== 'open') {
       // Dry run first: an invalid request fails now instead of waiting for the person.
       const pre = await precheckControlledCommit({
         worktreePath: actor.worktreePath!, baseline: actor.baseline!, expectedBranch: actor.branch!, expectedHeadOid,
@@ -1139,6 +1260,7 @@ export class GitDeliveryEngine {
       const payload: Record<string, unknown> = {
         tool: 'GitCommit', actorId: actor.agentId, worktreePath: actor.worktreePath, branch: actor.branch, headOid: pre.headOid,
         paths: [...pre.paths].sort(), message: message.trim(), expectedBlobs: expectedBlobs ?? null,
+        hooks: hooks?.fingerprint ?? null,
       };
       const payloadHash = canonicalHash({ payload, fingerprint });
       if (gate === 'approved') {
@@ -1147,16 +1269,19 @@ export class GitDeliveryEngine {
         expectedBlobs = pre.blobs;
       } else {
         const approved: GitApprovedPayload = { payloadHash, payload, fingerprint };
-        const req = this.ports.approvals!.request({
+        const reason = hookReason(untrusted!);
+        if (!this.ports.approvals) refuse('permission_denied', `GitCommit 被拒绝：${reason}。`, { reason: 'untrusted_hooks' });
+        const req = this.ports.approvals.request({
           view: {
             tool: 'GitCommit', actorId: actor.agentId, actorLabel: actor.label, role: actor.role, worktreePath: actor.worktreePath,
             branch: actor.branch, headOid: pre.headOid, paths: pre.paths, message: message.trim(), sourceOid: null, remote: null,
             remoteUrl: null, targetRef: null, payloadHash, requiredLevel: 'local-commit', driver: actor.driver ?? null,
-            reason: '驱动尚未通过受管 Git 写隔离验证；其余交付限制均已满足',
+            cause: 'hooks', hooks: untrusted!.names, reason,
           },
           execute: () => this.run('GitCommit', args, { approved }),
+          ...rememberHooks(untrusted, evaluated.repoIdentity),
         });
-        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitCommit'), effective: evaluated.access.effective };
+        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitCommit', reason), effective: evaluated.access.effective };
       }
     }
     const pending: GitPendingAction = {
@@ -1172,9 +1297,10 @@ export class GitDeliveryEngine {
     // A post-commit verification failure is not proof that the branch is safe to push or clean.
     if (result.ok || (result.code !== 'unknown' && result.code !== 'verify_failed')) await this.persist(() => this.ports.saveActorPending(null));
     if (result.ok) {
+      noteHostCommit(result.commitOid);
       this.ports.recordActivity?.({ kind: 'commit', actorId: actor.agentId, label: actor.label, branch: actor.branch, oid: result.commitOid, at: this.now() });
     }
-    return { ...result, effective: access.effective, ...(gate === 'trusted' ? { approvedBy: 'session-trust' } : gate === 'approved' ? { approvedBy: 'person' } : {}) };
+    return { ...result, effective: access.effective, ...(gate === 'approved' ? { approvedBy: 'person' } : {}) };
   }
 
   // GitPush ------------------------------------------------------------------------------------
@@ -1224,9 +1350,9 @@ export class GitDeliveryEngine {
     const tip = (await resolveBranchRefOid(cwd, tipBranch))?.toLowerCase() ?? null;
     if (tip !== sourceOid) refuse('operation_rejected', `sourceOid 不是 ${tipBranch} 的当前提交，请重新核对。`, { reason: 'stale_oid' });
     const evaluated = await accessFor(scope, actor, cwd);
-    // Coordinators have no isolation limit; a member's push asks only when isolation alone blocks it.
-    const { access, gate } = coordinator
-      ? { access: evaluated.access, gate: 'open' as const }
+    // Coordinators have no isolation limit; a member's push asks when isolation alone blocks it.
+    const { access, gate: policy } = coordinator
+      ? { access: evaluated.access, gate: opts.approved ? 'approved' as const : 'open' as const }
       : this.gate(evaluated.access, evaluated.waived, (a) => a.can.pushBranch, opts, 'GitPush ', actor);
     const check = validatePushDestination({
       mode, access, config: scope.config, remote, destination,
@@ -1239,26 +1365,39 @@ export class GitDeliveryEngine {
     }
     const identity = await readRemoteIdentity(cwd, check.remote);
     if (!identity) refuse('operation_rejected', '远程不存在或有多个推送地址，请在终端核对。', { reason: 'remote_unconfirmed' });
+    const allowed = policy === 'open' && scope.config?.pushApproval === 'always' ? (this.ports.approvals?.trusted() ? 'trusted' : 'ask') : policy;
+    // The Orchestrator's own steps keep running the repository's hooks as before; the question is about
+    // hooks a sub-agent could have changed.
+    const hooks = coordinator ? null : await activeGitHooks(cwd, 'push');
+    const untrusted = this.untrustedHooks(hooks, evaluated.repoIdentity);
+    const gate = untrusted && allowed !== 'approved' ? 'ask' : allowed;
     if (gate === 'ask' || gate === 'approved') {
       const payload: Record<string, unknown> = {
         tool: 'GitPush', actorId: actor.agentId, worktreePath: cwd, branch: tipBranch, sourceOid, remote: check.remote,
-        remoteUrl: identity.url, destinationRef: check.destinationRef,
+        remoteUrl: identity.url, destinationRef: check.destinationRef, hooks: hooks?.fingerprint ?? null,
       };
       const payloadHash = canonicalHash({ payload });
       if (gate === 'approved') {
         if (payloadHash !== opts.approved!.payloadHash) return { ...approvalDrift(opts.approved!, payload, null), effective: access.effective };
       } else {
         const approved: GitApprovedPayload = { payloadHash, payload, fingerprint: null };
-        const req = this.ports.approvals!.request({
+        const cause = allowed === 'ask' ? 'push' as const : 'hooks' as const;
+        const reason = [
+          ...(cause === 'push' ? ['推送会离开本机，需要你先确认'] : []), ...(untrusted ? [hookReason(untrusted)] : []),
+        ].join('；');
+        if (!this.ports.approvals) refuse('permission_denied', `GitPush 被拒绝：${reason}。`, { reason: cause === 'push' ? 'push_approval' : 'untrusted_hooks' });
+        const req = this.ports.approvals.request({
           view: {
             tool: 'GitPush', actorId: actor.agentId, actorLabel: actor.label, role: actor.role, worktreePath: cwd, branch: tipBranch,
             headOid: null, paths: [], message: null, sourceOid, remote: check.remote, remoteUrl: identity.url,
             targetRef: check.destinationRef, payloadHash, requiredLevel: 'push-branch', driver: actor.driver ?? null,
-            reason: '驱动尚未通过受管 Git 写隔离验证；其余交付限制均已满足',
+            cause, hooks: untrusted?.names ?? [], reason,
           },
           execute: () => this.run('GitPush', args, { approved }),
+          // The push question offers session trust only; lasting hook trust needs its own question.
+          ...(cause === 'hooks' ? rememberHooks(untrusted, evaluated.repoIdentity) : {}),
         });
-        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitPush'), effective: evaluated.access.effective };
+        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitPush', reason), effective: evaluated.access.effective };
       }
     }
     const pending: GitPendingAction = {
@@ -1357,6 +1496,9 @@ export class GitDeliveryEngine {
     const cwd = scope.repoRootPath;
     if (!cwd) refuse('operation_rejected', '没有绑定仓库。');
     const { access, repoIdentity } = await accessFor(scope, actor, cwd);
+    if (action === 'finalize' && !access.can.finalizeTarget && access.can.integrate) {
+      refuse('permission_denied', 'GitMerge(finalize) 被拒绝：合入目标分支由人决定，这和联网或推送无关。整合结果已经保留，告诉人可以在活动中心或 Workstream 设置里审查并合入。', { effective: access.effective, limits: access.limits });
+    }
     if (action === 'finalize' ? !access.can.finalizeTarget : !access.can.integrate) deniedBy(access, `GitMerge(${action}) `, actor);
     switch (action) {
       case 'prepare': return this.prepare(scope, args, cwd, repoIdentity ?? '', access);
@@ -1371,7 +1513,7 @@ export class GitDeliveryEngine {
     const existing = scope.integration;
     if (existing && (existing.paused || existing.takenOverByPerson)) this.activeIntegration(scope);
     if (existing?.pendingAction) refuse('operation_rejected', `整合有未完成的 ${existing.pendingAction.kind}，先完成或中止。`);
-    const reuse = existing && !existing.finalizedOid ? existing : null;
+    const reuse = existing && !existing.finalizedOid && !existing.deliveredByPr ? existing : null;
     const targetRef = shortBranchName(arg(args, 'targetRef') ?? reuse?.targetRef ?? scope.deliveryTarget);
     if (!targetRef) refuse('invalid_argument', '需要 targetRef（没有配置交付目标）。');
     if (reuse && shortBranchName(reuse.targetRef) !== targetRef) refuse('operation_rejected', `已有面向 ${reuse.targetRef} 的整合；先 finalize 或清理后再换目标。`);
@@ -1415,6 +1557,7 @@ export class GitDeliveryEngine {
   }
 
   private upsertSource(record: GitIntegrationRecord, source: GitDeliverySource, commitOid: string, status: GitIntegrationSourceStatus): void {
+    if (source.agentId === TARGET_SOURCE) return;
     const at = this.now();
     const found = record.sources.find((s) => s.agentId === source.agentId);
     if (found) Object.assign(found, { branch: source.branch, label: source.label, expectedCommitOid: commitOid, status, updatedAt: at });
@@ -1424,16 +1567,19 @@ export class GitDeliveryEngine {
   private async mergeSource(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
     const record = this.activeIntegration(scope);
     if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}（冲突需 continue 或 abort）。`, { reason: 'merge_in_progress', conflictFiles: record.conflictFiles });
+    this.assertNotDelivered(record);
     if (!record.headOid) refuse('operation_rejected', '整合 HEAD 未知，请重新 prepare。');
     const ref = arg(args, 'source');
-    const source = ref ? this.ports.resolveSource(ref) : null;
+    const target = shortBranchName(record.targetRef);
+    const source = ref ? this.ports.resolveSource(ref)
+      ?? (target && shortBranchName(ref) === target ? { agentId: TARGET_SOURCE, label: target, branch: target, worktreePath: null } : null) : null;
     if (!source) refuse('not_found', `找不到要合入的 Agent：${ref ?? '(未指定)'}`);
     // Bound to the previewed commit: a branch that moved after GitMergePreview is never merged blind.
-    const expectedSourceOid = oid(args.expectedSourceOid);
+    const tip = (await resolveBranchRefOid(record.repoRootPath, source.branch))?.toLowerCase() ?? null;
+    const expectedSourceOid = oid(args.expectedSourceOid) ?? (source.agentId === TARGET_SOURCE ? tip : null);
     if (!expectedSourceOid) {
       refuse('invalid_argument', 'GitMerge(action="merge") 需要 expectedSourceOid：先 GitMergePreview，再传入预览结果里的 sourceOid。', { reason: 'expected_source_oid_required' });
     }
-    const tip = (await resolveBranchRefOid(record.repoRootPath, source.branch))?.toLowerCase() ?? null;
     if (!tip) refuse('operation_rejected', `分支 ${source.branch} 不存在。`);
     if (expectedSourceOid !== tip) {
       refuse('operation_rejected', `@${source.label} 的分支已移动，请重新预览。`, { reason: 'stale_oid', sourceOid: tip });
@@ -1459,6 +1605,7 @@ export class GitDeliveryEngine {
         rec.pendingAction = null;
         rec.conflictFiles = [];
         rec.verifiedIntegrationOid = null;
+        if (source.agentId === TARGET_SOURCE) rec.targetOid = tip;
         this.upsertSource(rec, source, tip, 'in_integration');
       } else if (result.status === 'conflict' || (result.status === 'hook_failed' && result.mergeHeadOid)) {
         rec.pendingAction = { ...pending, mergeHeadOid: result.mergeHeadOid ?? null };
@@ -1501,6 +1648,7 @@ export class GitDeliveryEngine {
         next.verifiedIntegrationOid = null;
         const source = next.sources.find((s) => s.agentId === pending.sourceAgentId);
         if (source) { source.status = 'in_integration'; source.updatedAt = this.now(); }
+        if (pending.sourceAgentId === TARGET_SOURCE) next.targetOid = pending.mergeHeadOid!;
       } else if (result.status === 'no_merge_in_progress') {
         next.pendingAction = null;
         next.conflictFiles = [];
@@ -1536,15 +1684,17 @@ export class GitDeliveryEngine {
     return { ...result, integrationId: record.id, effective: access.effective };
   }
 
-  private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+  /** `access` is null for the person's own click. */
+  private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess | null): Promise<Record<string, unknown>> {
     const record = this.activeIntegration(scope);
     if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+    this.assertNotDelivered(record);
     this.assertNoIntegrationWriter(record);
     const verifiedOid = requireOid(args.verifiedOid, 'verifiedOid');
     if (!record.headOid || verifiedOid !== record.headOid) refuse('operation_rejected', 'verifiedOid 不是整合分支当前 HEAD；请在当前 HEAD 上重新验证。', { reason: 'not_verified_head', headOid: record.headOid });
     const target = shortBranchName(record.targetRef);
-    if (!target || !scope.config?.allowedTargetBranches.includes(target)) refuse('permission_denied', `${record.targetRef} 不是人授权的交付目标分支。`);
-    if (scope.config.protectedBranches.includes(target)) refuse('permission_denied', `${target} 是受保护分支，托管交付不会写入。`);
+    if (!target || (access && !scope.config?.allowedTargetBranches.includes(target))) refuse('permission_denied', `${record.targetRef} 不是人授权的交付目标分支。`);
+    if (scope.config?.protectedBranches.includes(target)) refuse('permission_denied', `${target} 是受保护分支，托管交付不会写入。`);
     const expectedTargetOid = args.expectedTargetOid !== undefined ? requireOid(args.expectedTargetOid, 'expectedTargetOid') : record.targetOid;
     const pending: GitPendingAction = {
       operationId: this.newId(), kind: 'finalize', expectedSourceOid: verifiedOid, expectedTargetOid, headOid: verifiedOid,
@@ -1558,6 +1708,7 @@ export class GitDeliveryEngine {
     const result = await finalizeIntegrationTarget({
       cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, verifiedHeadOid: verifiedOid,
       targetBranch: target, expectedTargetOid, isWorktreeBusy: (path) => this.ports.isWorktreeBusy(path),
+      allowUnrelatedChanges: access === null,
     });
     await this.settleIntegration(staged, (next) => {
       if (result.ok) {
@@ -1569,7 +1720,7 @@ export class GitDeliveryEngine {
         next.pendingAction = null;
       }
     }, !result.ok && result.status === 'unknown');
-    return { ...result, integrationId: record.id, targetRef: record.targetRef, effective: access.effective };
+    return { ...result, integrationId: record.id, targetRef: record.targetRef, ...(access ? { effective: access.effective } : {}) };
   }
 
   // GitCleanup ---------------------------------------------------------------------------------
@@ -1596,12 +1747,15 @@ export class GitDeliveryEngine {
     const result = await cleanupAgentWorktree({
       repoPath: record.repoRootPath, expectedRepoIdentity: record.repoIdentity || null, worktreePath: record.worktreePath!,
       branch: record.integrationBranch, ownsWorktree: true, ownsBranch: true, deliveryTarget: { ref: record.targetRef },
+      mergedPullRequest: await this.ports.mergedPullRequest?.(record.repoRootPath).catch(() => null) ?? null,
       activity: { users: busy, terminals: busy, setup: false, gitWrite: false, paused: false },
     });
     if (!result.ok) return { ...result, integrationId: record.id };
     if (result.worktreeRemoved) {
       const latest = this.ports.scope().integration ?? record;
-      const done = result.branchDeleted && !!latest.finalizedOid && !latest.paused && !latest.takenOverByPerson;
+      const { proof } = result.evaluation.branch;
+      const mergedByPr = proof?.proven === true && proof.via === 'merged-pull-request';
+      const done = result.branchDeleted && (!!latest.finalizedOid || !!latest.deliveredByPr || mergedByPr) && !latest.paused && !latest.takenOverByPerson;
       await this.persist(() => this.ports.saveIntegration(done ? null : { ...latest, worktreePath: null, updatedAt: this.now() }));
     }
     return {
@@ -1614,8 +1768,8 @@ export class GitDeliveryEngine {
 /**
  * Isolation verified per driver / platform / launch mode (ADR D7.1). An entry is added
  * only after `scripts/verify-git-driver-isolation.mjs` passes every check for that combination
- * without a person answering prompts; unverified writers keep `keep-changes` and their existing task
- * abilities. Empty because no measured combination passed (see docs/adr-d7-1-managed-git-delivery.md).
+ * without a person answering prompts; unverified writers commit locally, but a push asks the person
+ * unless `pushApproval` is `never`. Empty because no measured combination passed (see docs/adr-d7-1-managed-git-delivery.md).
  * Hosts may inject measured capabilities (tests).
  */
 export const VERIFIED_DRIVER_ISOLATION: Readonly<Record<string, DriverIsolationCapability>> = {};

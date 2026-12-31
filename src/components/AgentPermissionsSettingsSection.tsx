@@ -1,4 +1,4 @@
-// Settings > CLI 与 Agent: the all-agents permission default, per-CLI overrides, and custom launch
+// Settings > 模型与权限 and 本机 CLI: the all-agents permission default, per-CLI overrides, and custom launch
 // arguments. Structure and copy adapted from Orca src/renderer/src/components/settings/agents/permissions/
 // (AllAgentsPermissionSetting.tsx, AgentRowPermissions.tsx, agent-permission-override-notice.tsx;
 // MIT, Copyright (c) 2026 Lovecast Inc.; see THIRD_PARTY_NOTICES.md).
@@ -16,6 +16,7 @@ import {
   Badge, Button, DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem,
   DropdownMenuSeparator, DropdownMenuTrigger, Input, Toast,
 } from './ui';
+import { SettingsGroup, SettingsRow } from './settings/SettingsLayout';
 
 const ALL_AGENTS_CHOICES: readonly AgentPermissionChoice[] = ['ask', 'auto', 'full-access', 'own'];
 const WITHOUT_AUTO_CHOICES: readonly Exclude<AgentPermissionChoice, 'auto'>[] = ['ask', 'full-access', 'own'];
@@ -160,7 +161,7 @@ function ChoiceMenu<T extends string>({ label, value, valueLabel, disabled, chil
           <ChevronDown size={13} aria-hidden="true" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" collisionPadding={8} className="settings-perm-menu">
+      <DropdownMenuContent align="end" collisionPadding={8} className="settings-perm-menu">
         <DropdownMenuRadioGroup aria-label={label} value={value} onValueChange={(next) => onSelect(next as T)}>
           {children}
         </DropdownMenuRadioGroup>
@@ -169,23 +170,25 @@ function ChoiceMenu<T extends string>({ label, value, valueLabel, disabled, chil
   );
 }
 
-/** The all-agents default and its override reminder, at the top of the CLI page. */
-export function AgentPermissionsSettingsSection({ model }: { model: AgentPermissionsModel }) {
+/** The all-agents default and its override reminder. */
+export function AgentPermissionsSettingsSection({ model, onOpenClis }: { model: AgentPermissionsModel; onOpenClis?: () => void }) {
   const { settings, notice } = model;
   if (!window.vibeMeet?.agentPermissions) return null;
   return (
-    <section className="settings-card settings-perm-card">
-      <div className="settings-card-title">
-        <h3>Agent 权限</h3>
-        <p>新建对话和终端启动的 CLI 默认使用这里的权限；可以在下方「本机 CLI」的详情里为单个 CLI 单独设置。</p>
-      </div>
-      {model.error && <div className="settings-error" role="alert">{model.error}</div>}
-      <div className="settings-row">
-        <div>
-          <div className="settings-orchestration-label">所有 Agent 默认权限</div>
-          <p className="settings-orchestration-hint">Agent 不需要先问你就能做的事。</p>
-        </div>
-        {settings ? (
+    <SettingsGroup
+      title="默认权限"
+      description="新建对话和终端启动的 CLI 默认使用这里的权限。"
+      footer={onOpenClis && (
+        <>想让某个 CLI 用不同的权限，到<button type="button" className="settings-inline-link" onClick={onOpenClis}>本机 CLI</button>的详情里单独设置。</>
+      )}
+    >
+      <SettingsRow
+        settingId="default-permission"
+        title="所有 Agent"
+        description="Agent 不需要先问你就能做的事。"
+        error={model.error}
+      >
+        {settings && (
           <ChoiceMenu
             label="所有 Agent 默认权限"
             value={settings.defaultChoice}
@@ -195,14 +198,10 @@ export function AgentPermissionsSettingsSection({ model }: { model: AgentPermiss
           >
             {ALL_AGENTS_CHOICES.map((choice) => <ChoiceItem key={choice} value={choice} />)}
           </ChoiceMenu>
-        ) : <span className="settings-muted">正在读取…</span>}
-      </div>
+        )}
+      </SettingsRow>
       {settings?.defaultChoice === 'auto' && (
-        <div className="settings-row settings-perm-subrow">
-          <div>
-            <div className="settings-orchestration-label">不支持智能代审的其他 Agent</div>
-            <p className="settings-orchestration-hint">没有智能代审的 Agent 改用这里的权限。</p>
-          </div>
+        <SettingsRow title="不支持智能代审的 Agent" description="没有智能代审的 Agent 改用这里的权限。">
           <ChoiceMenu
             label="不支持智能代审的其他 Agent"
             value={settings.withoutAutoChoice}
@@ -212,7 +211,7 @@ export function AgentPermissionsSettingsSection({ model }: { model: AgentPermiss
           >
             {WITHOUT_AUTO_CHOICES.map((choice) => <ChoiceItem key={choice} value={choice} />)}
           </ChoiceMenu>
-        </div>
+        </SettingsRow>
       )}
       {settings && notice && (
         <Toast kind="info" className="settings-perm-notice" onDismiss={model.dismissNotice}>
@@ -232,7 +231,7 @@ export function AgentPermissionsSettingsSection({ model }: { model: AgentPermiss
           </span>
         </Toast>
       )}
-    </section>
+    </SettingsGroup>
   );
 }
 
@@ -293,7 +292,7 @@ export function AgentPermissionRow({
         {override && !support.asksNoApprovals && <Badge tone="accent">单独设置</Badge>}
         <button
           type="button"
-          className="settings-link-button settings-perm-args-toggle"
+          className="settings-inline-link settings-perm-args-toggle"
           aria-expanded={argsOpen}
           onClick={() => setArgsOpen((open) => !open)}
         >

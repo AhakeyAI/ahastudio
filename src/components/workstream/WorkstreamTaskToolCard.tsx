@@ -3,7 +3,7 @@ import { ExternalLink, FileText, GitPullRequest, Link2, ListTodo, Network, UserR
 import { openSwarmPanel } from '../../lib/swarm-client';
 import { openWorkstreamAgent, openWorkstreamDoc, openWorkstreamTask, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { parseDocumentHref, parseTaskToolCard, type TaskCardLink, type TaskToolItemLike } from '../../lib/workstream-ui-model';
-import { openSessionTarget, useAgentSession } from '../agent-session/session-context';
+import { openSessionFile, useAgentSession } from '../agent-session/session-context';
 import './workstream.css';
 
 function shortTime(iso: string | null): string {
@@ -15,7 +15,7 @@ function shortTime(iso: string | null): string {
 const LINK_ICONS = { document: FileText, experiment: FileText, pr: GitPullRequest, url: ExternalLink, session: UserRound, swarm: Network } as const;
 
 /**
- * Compact receipt for an Orchestrator `CreateTask` / `UpdateTask` call in the conversation: the task
+ * Compact receipt for an Orchestrator `CreateTask` / `UpdateTask` call, or a `SpawnAgent` that opened its task: the task
  * number and title, a status pill (`in_review` highlighted), repo and time, folded notes, links that
  * open the shared doc / PR / agent, custom fields and where the task came from.
  */
@@ -36,7 +36,7 @@ export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ ite
     } else if (link.kind === 'swarm') {
       openSwarmPanel(link.target);
     } else {
-      void openSessionTarget(link.target, session, scope && card.taskId ? { workstreamId: scope, taskId: card.taskId } : undefined);
+      void openSessionFile(link.target, session, scope && card.taskId ? { task: { workstreamId: scope, taskId: card.taskId } } : {});
     }
   };
   const links = linksOpen ? card.links : card.links.slice(0, 3);

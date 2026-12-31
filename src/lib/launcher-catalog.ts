@@ -165,7 +165,7 @@ export const launcherCatalog: LauncherCatalog = createLauncherCatalog({
 // ---------------------------------------------------------------- Agents
 
 /** Drivers that may act as the resident Workstream Orchestrator when the host has not said (D6). */
-export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok', 'pi'];
+export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi'];
 
 export type LauncherMode = 'orchestrator' | 'session';
 
@@ -356,7 +356,7 @@ export interface LauncherPrefs {
   defaultOrchestratorCli: string | null;
   defaultSessionCli: string | null;
   defaultSessionSurface: SessionSurface;
-  /** CLIs hidden from launch menus (still visible in Settings > CLI 与 Agent). */
+  /** CLIs hidden from launch menus (still visible in Settings > 本机 CLI). */
   disabledClis: string[];
   /** Per-CLI default surface overriding `defaultSessionSurface`. */
   defaultSurfaces: Record<string, SessionSurface>;

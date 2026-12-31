@@ -11,6 +11,9 @@ import {
 
 export const EVAL_AGENTS = ['claude', 'codex', 'agy'];
 
+/** CLIs this eval can tell to compact a conversation between turns. */
+export const COMPACTING_AGENTS = new Set(['agy']);
+
 /** How to start a CLI without a shell (npm shims run through node), or throws. */
 export function cliLaunch(cli) {
   const binary = resolveBinaryFromPath(cli);
@@ -65,8 +68,9 @@ function killTree(child) {
 }
 
 /** Runs one turn; Claude Code and Codex take the prompt on stdin (no prompt argument / `-`), agy over ACP. */
-export function runTurn({ agent, cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed }) {
-  if (agent === 'agy') return runAgyTurn({ cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed });
+export function runTurn({ agent, cwd, instructions, message, compact, mcp, sessionId, model, timeoutMs, toolsListed }) {
+  if (agent === 'agy') return runAgyTurn({ cwd, instructions, message, compact, mcp, sessionId, model, timeoutMs, toolsListed });
+  if (compact) throw new Error(`the eval cannot compact a ${agent} conversation`);
   const plan = cliLaunch(agent);
   const args = [...plan.args, ...turnArgs({ agent, cwd, instructions, mcp, sessionId, model })];
   return new Promise((resolve) => {

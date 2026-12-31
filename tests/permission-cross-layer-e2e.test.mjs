@@ -1,5 +1,6 @@
 // Cross-layer permission E2E: raw provider frames -> real session drivers -> real worker adapters.
 // No paid CLI is launched. Git-backed Swarm and Workstream workers use real temporary worktrees.
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -144,8 +145,8 @@ async function runWorkerApprovalScript(io, afterOrdinary = async () => {}) {
   return { ordinary, camel, snake, dangerous, retry };
 }
 
-function assertWorkerApprovalReplies(replies) {
-  assert.deepEqual(replies.map((reply) => reply.behavior), ['deny', 'deny', 'deny', 'deny', 'allow']);
+function assertWorkerApprovalReplies(replies, expected = ['deny', 'deny', 'deny', 'deny', 'allow']) {
+  assert.deepEqual(replies.map((reply) => reply.behavior), expected);
   assert.match(replies[3].message, /sandbox|escalat/iu);
 }
 
@@ -154,8 +155,6 @@ test('raw Claude approvals cross the real Swarm adapter without sandbox grants o
   const repo = makeRepo(root);
   const { mesh: store } = await runtimeMesh(t, root);
   const scripts = [];
-  const personRequests = [];
-  let grantReady = false;
   let service;
   service = new SwarmService({
     store,
@@ -164,7 +163,7 @@ test('raw Claude approvals cross the real Swarm adapter without sandbox grants o
         if (spec.events && scripts.length && scripts.at(-1).io === io && spec.memberName === 'raw') {
           if (spec.turnSeen) { io.finish('idle'); return; }
           spec.turnSeen = true;
-          await runWorkerApprovalScript(io, () => waitFor(() => grantReady, { label: 'Swarm grant installed' }));
+          await runWorkerApprovalScript(io);
         } else {
           io.finish('idle');
         }
@@ -175,10 +174,6 @@ test('raw Claude approvals cross the real Swarm adapter without sandbox grants o
     endpointUrl: () => 'http://127.0.0.1:1/swarm',
     availableClis: () => ['claude'],
     coordinatorTurn: () => ({ origin: 'person', startedAt: Date.now() + 1_000, prompt: 'grant this once' }),
-    onMemberRequest: async (_member, request) => {
-      personRequests.push(request);
-      return { decision: 'decline', reason: 'the person declined this exact request' };
-    },
     autoCleanup: () => false,
   });
   t.after(async () => { await service.dispose(); store.close(); });
@@ -190,20 +185,29 @@ test('raw Claude approvals cross the real Swarm adapter without sandbox grants o
   const member = await service.addMember(coordinator, { name: 'raw', cli: 'claude', brief: 'request approvals' });
   assert.ok(member.worktreePath, 'the raw worker runs in a real isolated worktree');
 
-  await waitFor(() => store.getMember(member.id).grantRequests?.length === 1, { label: 'ordinary Swarm grant offer' });
-  const offer = store.getMember(member.id).grantRequests[0];
-  service.grantFromChat(swarm.id, member.name, offer.id);
-  assert.equal(store.getMember(member.id).grants.length, 1, 'the ordinary request created a same-key grant');
-  grantReady = true;
+  const answered = new Set();
+  const nextOffer = async (label) => {
+    const find = () => store.getMember(member.id).grantRequests?.find((r) => !answered.has(r.id));
+    await waitFor(find, { label });
+    const offer = find();
+    answered.add(offer.id);
+    return offer;
+  };
+  service.grantFromChat(swarm.id, member.name, (await nextOffer('ordinary request')).id);
+  assert.deepEqual(store.getMember(member.id).grants ?? [], [], 'the waiting request is answered itself, no retry grant is left');
+  for (const spelling of ['camel', 'snake']) {
+    const offer = await nextOffer(`person-only request (${spelling})`);
+    assert.match(offer.reason, /only the person/);
+    service.respondGrantRequest(swarm.id, member.id, offer.id, false, 'the person declined this exact request');
+  }
+  service.grantFromChat(swarm.id, member.name, (await nextOffer('ordinary retry')).id);
 
   await waitFor(() => scripts[0].io.replies.length === 5 && !service.isMemberBusy(store.getMember(member.id)), {
     label: 'Swarm raw approval sequence',
   });
-  assertWorkerApprovalReplies(scripts[0].io.replies);
-  assert.equal(personRequests.length, 2, 'both provider spellings reach the Swarm person-only adapter');
-  assert.ok(personRequests.every((request) => request.personOnly === true && request.toolInput.includes(COMMAND)));
-  assert.deepEqual(store.getMember(member.id).grants, [], 'only the final ordinary retry consumes the cached grant');
-  assert.deepEqual(store.getMember(member.id).grantRequests, [], 'hard and person-only requests create no grant offer');
+  assertWorkerApprovalReplies(scripts[0].io.replies, ['allow', 'deny', 'deny', 'deny', 'allow']);
+  assert.equal(answered.size, 4, 'the sandbox escape is never offered to the person');
+  assert.deepEqual(store.getMember(member.id).grantRequests, [], 'nothing is left waiting');
   await assert.rejects(async () => service.grantFromChat(swarm.id, member.name, 'g-dangerous'), /没有编号/);
 });
 

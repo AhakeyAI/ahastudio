@@ -10,6 +10,7 @@ import {
   expectMarkerLine,
   launchApp,
   leakCheck,
+  openConversations,
   openTerminalTab,
   quitApp,
   spec,
@@ -188,12 +189,9 @@ spec('09-browser-markup', 'mark up a frozen view, crop and deliver only after ex
   // Deliver into an inactive conversation after scrolling. Compare raw pixels,
   // including both edges, with the physical rectangle inside the CSS crop.
   await button('收起浏览器').click();
-  await page
-    .locator('.terminal-workspace-sidebar')
-    .getByRole('button', { name: /^新建对话/ })
-    .click();
-  const rows = page.locator('.terminal-workspace-sidebar .terminal-directory-session.is-two-line');
-  await waitFor('second session', async () => (await rows.count()) === 2);
+  const newChat = page.locator('.terminal-workspace-sidebar').getByRole('button', { name: /^新建对话/ });
+  await newChat.click();
+  await waitFor('second session', async () => (await openConversations(page)) === 2);
   await composer.fill('另一个对话的草稿');
   await button('内置浏览器').click();
   await waitFor('scroll fixture', () =>
@@ -246,10 +244,10 @@ spec('09-browser-markup', 'mark up a frozen view, crop and deliver only after ex
   await button('查看网页引用').waitFor();
   assert.equal(await composer.inputValue(), '跨会话标注');
   await button('收起浏览器').click();
-  await rows.filter({ hasText: '新对话' }).first().click();
+  await newChat.click();
   await waitFor('other draft preserved', async () => (await composer.inputValue()) === '另一个对话的草稿');
   assert.equal(await button('查看网页引用').count(), 0);
-  await rows.filter({ hasText: '请调整周报卡片' }).first().click();
+  await page.locator('.terminal-directory-session.is-two-line', { hasText: '请调整周报卡片' }).first().click();
   await button('查看网页引用').waitFor();
   assert.equal(await composer.inputValue(), '跨会话标注');
   await button('加入队列').click();

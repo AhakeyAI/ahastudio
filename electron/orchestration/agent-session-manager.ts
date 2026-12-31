@@ -14,7 +14,7 @@ import {
   planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
-import type { CodexModelOption } from './codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
   AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
@@ -504,10 +504,33 @@ export class AgentSessionManager {
     throw new Error(reason);
   }
 
+  /**
+   * Persists the new session row first (durable creation invariant), launches its driver in the
+   * background, and immediately returns `status: 'starting'` so the tab opens without waiting on
+   * the CLI handshake. Messages queued while starting flush automatically once `connect()` lands.
+   */
+  async createOptimistic(input: Parameters<AgentSessionManager['create']>[0]): Promise<AgentSessionInfo> {
+    const session = await this.prepareNewSession(input);
+    if (!this.disposing) {
+      void this.connect(session, false, false, { drainOnIdle: true });
+    }
+    return structuredClone(session.info);
+  }
+
   async create(input: {
     cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
+    const session = await this.prepareNewSession(input);
+    if (this.disposing) return structuredClone(session.info);
+    await this.connect(session, false, false, { drainOnIdle: true });
+    return structuredClone(session.info);
+  }
+
+  private async prepareNewSession(input: {
+    cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
+    title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
+  }): Promise<Session> {
     const provider = normalizeDriverId(input.provider);
     const capabilities = driverCapabilities(provider);
     if (input.sessionRole === 'orchestrator' && (!input.workstreamId || !capabilities.orchestration || !this.workstreamsOn())) {
@@ -537,10 +560,8 @@ export class AgentSessionManager {
         this.notifySessions(session);
         throw new Error(`会话记录无法保存：${error instanceof Error ? error.message : String(error)}`);
       }
-      if (this.disposing) return structuredClone(info);
     }
-    await this.connect(session);
-    return structuredClone(info);
+    return session;
   }
 
   /**
@@ -549,18 +570,22 @@ export class AgentSessionManager {
    * open here is returned as it is.
    */
   adopt(input: {
+    provider?: AgentProvider;
     providerSessionId: string; cwd: string; title: string; policy: AgentSessionPolicy;
     model?: string | null; effort?: string | null;
     timeline: (sessionId: string) => WorkerTimelineSnapshot;
   }): AgentSessionInfo {
-    const open = [...this.sessions.values()].find((session) => session.info.providerSessionId === input.providerSessionId);
+    const provider = normalizeDriverId(input.provider);
+    const open = [...this.sessions.values()].find(
+      (session) => session.info.providerSessionId === input.providerSessionId && session.info.provider === provider,
+    );
     if (open) return structuredClone(open.info);
     if (this.disposing) throw new Error('应用正在退出');
     this.refuseWithoutStorage();
     const id = `agent-session-${randomUUID()}`;
     const info: AgentSessionInfo = {
-      id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
-      model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission('codex', { policy: input.policy }), network: false,
+      id, provider, capabilities: driverCapabilities(provider), handoff: null, title: input.title.trim(), cwd: input.cwd,
+      model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission(provider, { policy: input.policy }), network: false,
       ...(this.ownerFor(undefined) ? { workstreamId: this.ownerFor(undefined), sessionRole: 'standalone' as const } : {}),
       providerSessionId: input.providerSessionId, status: 'suspended', error: null,
       pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
@@ -643,23 +668,24 @@ export class AgentSessionManager {
         this.sessionChanged(session);
         return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
       }
-    } else if (this.resumable(session)) {
+    } else if (this.resumable(session) || this.failedBeforeStart(session)) {
+      const isResume = this.resumable(session);
       const previousPolicy = info.policy;
       const previousPermission = info.permission;
       const previousModel = info.model;
       const previousEffort = info.effort;
-      // A resumed process is launched with the wanted permission, so nothing is left to switch.
+      // A resumed or retried process is launched with the wanted permission, so nothing is left to switch.
       applyWanted();
       if (input.model) info.model = input.model;
       if (input.effort !== undefined) info.effort = input.effort;
-      await this.connect(session, true, input.effort !== undefined);
+      await this.connect(session, isResume, input.effort !== undefined);
       if (session.info.status !== 'idle') {
         info.policy = previousPolicy;
         info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
         this.sessionChanged(session);
-        return { status: 'not_accepted', reason: session.info.error ?? 'Session did not resume' };
+        return { status: 'not_accepted', reason: session.info.error ?? (isResume ? 'Session did not resume' : '会话启动失败') };
       }
     }
     if (!session.driver?.alive || (session.info.status !== 'idle' && session.info.status !== 'failed')) {
@@ -910,14 +936,17 @@ export class AgentSessionManager {
     return message!;
   }
 
-  /** Lets a paused queue go on; the next message is sent now if nothing is running. */
+  /** Lets a paused queue go on; the next message is sent now if nothing is running.
+   * For a session whose initial optimistic startup failed with no queued messages yet, retries `connect()`. */
   resumeQueue(id: string): boolean {
     const session = this.sessions.get(id);
     if (!session) return false;
     if (session.info.queued.some(q => q.recoveryOnly)) return false;
     session.info.queuePaused = false;
     this.sessionChanged(session);
-    this.drainQueue(session);
+    if (!this.drainQueue(session) && this.failedBeforeStart(session)) {
+      void this.connect(session, false, false, { drainOnIdle: true });
+    }
     return true;
   }
 
@@ -926,7 +955,7 @@ export class AgentSessionManager {
     const { info } = session;
     if (info.queuePaused || !info.queued.length || info.queued[0].recoveryOnly || this.disposing) return false;
     const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
-    if (!ready && !this.resumable(session)) return false;
+    if (!ready && !this.resumable(session) && !this.failedBeforeStart(session)) return false;
     const unsaved = this.storageRefusal();
     if (unsaved) {
       info.queuePaused = true;
@@ -957,7 +986,8 @@ export class AgentSessionManager {
         if (marked) this.recordSession(session);
         return;
       }
-      if (delivery.status === 'not_accepted' && (next.markupRefs?.length || next.attachments.some(markedImage) || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND || Boolean(this.storageRefusal()))) {
+      if (delivery.status === 'not_accepted' && (next.markupRefs?.length || next.attachments.some(markedImage) || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND ||
+        Boolean(this.storageRefusal()) || (!session.driver?.alive && info.status === 'failed'))) {
         info.queued.unshift(next);
         info.error = delivery.reason;
       }
@@ -1257,8 +1287,8 @@ export class AgentSessionManager {
       return { ok: true, goal: null, message: '当前没有设定目标' };
     }
     if (!session.driver?.alive) {
-      if (this.resumable(session)) {
-        await this.connect(session, true);
+      if (this.resumable(session) || this.failedBeforeStart(session)) {
+        await this.connect(session, this.resumable(session));
       }
       if (!session.driver?.alive) {
         return { ok: false, error: info.error ?? '会话未连接' };
@@ -1526,6 +1556,9 @@ export class AgentSessionManager {
     if (refusal) return { status: 'not_accepted', reason: refusal };
     const { info } = session;
     const capabilities = target ? driverCapabilities(target.provider) : null;
+    if (target && !capabilities) {
+      return { status: 'not_accepted', reason: '这个 CLI 不支持原生会话' };
+    }
     if (capabilities && !capabilities.orchestration && this.orchestratorOf(info)) {
       return { status: 'not_accepted', reason: '这个 CLI 不能作为协调者' };
     }
@@ -1616,8 +1649,8 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
-    if (!this.sessionIdle(id) && this.orchestratorOf(session.info) && !this.sessionBusy(id) && this.resumable(session)) {
-      await this.connect(session, true);
+    if (!this.sessionIdle(id) && this.orchestratorOf(session.info) && !this.sessionBusy(id) && (this.resumable(session) || this.failedBeforeStart(session))) {
+      await this.connect(session, this.resumable(session));
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
     const { info } = session;
@@ -1645,8 +1678,9 @@ export class AgentSessionManager {
     // Swarm coordinators and plain conversations are never resumed by a wake: `wakeSession` decides.
     if (!this.orchestratorOf(info)) return { ready: true };
     if (!this.sessionIdle(id)) {
-      if (this.sessionBusy(id) || !this.resumable(session)) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
-      await this.connect(session, true);
+      const canReconnect = this.resumable(session) || this.failedBeforeStart(session);
+      if (this.sessionBusy(id) || !canReconnect) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+      await this.connect(session, this.resumable(session));
     }
     if (this.sessionIdle(id) && this.needsPermissionRelaunch(session)) await this.relaunchOnConversation(session);
     if (this.sessionIdle(id)) {
@@ -1948,6 +1982,12 @@ export class AgentSessionManager {
     return !handoff && Boolean(providerSessionId) && !session.driver?.alive && (status === 'suspended' || status === 'failed');
   }
 
+  /** Initial optimistic launch failed before a provider thread existed; sending or retrying can reconnect fresh. */
+  private failedBeforeStart(session: Session): boolean {
+    const { status, providerSessionId, handoff } = session.info;
+    return !handoff && !providerSessionId && !session.driver?.alive && status === 'failed';
+  }
+
   /** The last model list a provider reported, from any session or the persisted catalog. */
   providerModelList(provider: AgentProvider): CodexModelOption[] {
     return structuredClone(this.providerModels.get(provider) ?? []);
@@ -1978,6 +2018,26 @@ export class AgentSessionManager {
       }
     }
     return structuredClone(this.providerModels.get(provider) ?? []);
+  }
+
+  /**
+   * Skills and commands the session's live driver offered (e.g. Claude `initialize.commands`),
+   * or another live session of the same provider in the same folder.
+   */
+  skills(id: string): CodexSkillOption[] {
+    const session = this.sessions.get(id);
+    if (!session) return [];
+    const live = session.driver?.skills?.();
+    if (live && live.length > 0) return live;
+    const provider = session.info.provider;
+    const cwd = session.info.cwd;
+    for (const other of this.sessions.values()) {
+      if (other.info.provider === provider && other.info.cwd === cwd && other.driver?.alive) {
+        const offered = other.driver.skills?.();
+        if (offered && offered.length > 0) return offered;
+      }
+    }
+    return [];
   }
 
   /**
@@ -2073,23 +2133,29 @@ export class AgentSessionManager {
    * Starts the provider process and opens (or, with `resume`, rejoins) the conversation. A thread
    * that never took a turn cannot be rejoined, so it is replaced by a new one.
    */
-  private async connect(session: Session, resume = false, explicitEffort = false): Promise<void> {
+  private async connect(
+    session: Session, resume = false, explicitEffort = false, options: { drainOnIdle?: boolean } = {},
+  ): Promise<void> {
     if (this.disposing) return;
     const { info, timeline } = session;
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
+    const wasStarting = info.status === 'starting';
     info.status = 'starting';
     info.error = null;
     // A new process confirms its own state; the last one's must not stand in during the handshake.
     info.effectivePermission = null;
-    if (resume) this.sessionChanged(session);
+    if (resume || !wasStarting) this.sessionChanged(session);
     const generation = ++session.generation;
     const chosen = this.coordinatorModel(info);
     const model = chosen?.model ?? info.model;
     const effort = chosen?.effort ?? info.effort;
+    let driver: AgentSessionDriver | null = null;
+    const stale = () => this.disposing || session.generation !== generation || this.sessions.get(info.id) !== session ||
+      (driver !== null && session.driver !== driver);
     try {
       if (info.workstreamId && this.deps.flushOrchestration) {
         await this.deps.flushOrchestration(info.workstreamId);
-        if (this.disposing || session.generation !== generation || this.sessions.get(info.id) !== session) return;
+        if (stale()) return;
       }
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
@@ -2103,7 +2169,7 @@ export class AgentSessionManager {
       else if (brainMcp) developerInstructions = this.deps.brainInstructions?.(info.id);
       const events = this.eventsFor(session, generation);
       session.events = events;
-      const driver = this.deps.launch(info.id, info.cwd, events, {
+      driver = this.deps.launch(info.id, info.cwd, events, {
         policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(workstreamId ? { workstreamId } : {}),
@@ -2121,13 +2187,13 @@ export class AgentSessionManager {
       info.provider = driver.provider;
       const openedId = await driver.open({
         cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
-        network: info.network,
+        network: info.network, deferOptionalMcp: true,
         ...(rejoin || effort ? { effort } : {}),
         ...(rejoin ? { restoreSavedEffort: !explicitEffort && !chosen?.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
-      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+      if (stale()) {
         await driver.close(true).catch(() => {});
         if (session.driver === driver) session.driver = null;
         return;
@@ -2135,7 +2201,7 @@ export class AgentSessionManager {
       info.providerSessionId = openedId;
       // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
       if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
-      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+      if (stale()) {
         await driver.close(true).catch(() => {});
         if (session.driver === driver) session.driver = null;
         return;
@@ -2160,18 +2226,26 @@ export class AgentSessionManager {
       timeline.setMeta({ alive: true, cliId: info.provider, model: info.model, providerSessionId: info.providerSessionId });
       void this.syncName(session);
     } catch (error) {
-      if (this.disposing) {
-        await session.driver?.close(true).catch(() => {});
+      if (stale()) {
+        await driver?.close(true).catch(() => {});
+        if (driver && session.driver === driver) session.driver = null;
         return;
       }
       const reason = error instanceof Error ? error.message : String(error);
       info.status = 'failed';
       info.error = rejoin ? `无法恢复会话：${reason}` : reason;
+      if (info.queued.length > 0) info.queuePaused = true;
       timeline.setMeta({ alive: false });
-      await session.driver?.close();
+      await driver?.close().catch(() => {});
+      if (driver && session.driver === driver) session.driver = null;
     }
+    if (stale()) return;
     this.sessionChanged(session);
-    this.coordinatorSettled(session);
+    if (info.status === 'idle' && options.drainOnIdle) {
+      if (!this.drainQueue(session)) this.coordinatorSettled(session);
+    } else {
+      this.coordinatorSettled(session);
+    }
   }
 
   private workstreamsOn(): boolean {
@@ -2193,9 +2267,9 @@ export class AgentSessionManager {
     if (!known || !workstreamId) return null;
     const now = this.deps.subAgentModelGuidance?.(workstreamId) ?? '';
     if (now === known.told && !(contextRenewed && now !== known.launched)) return null;
-    const body = now || 'The person removed their sub-agent model settings: cli / model / effort are yours to choose, and SpawnAgent `kind` takes research | review | test | other.';
+    const body = now || 'The person removed their sub-agent model settings and SOP skill bindings: cli / model / effort are yours to choose, no task kind auto-injects a SKILL.md, and SpawnAgent `kind` takes research | review | test | other.';
     return {
-      text: `[Host notice, not from the person] The settings for sub-agent models and task kinds changed. This replaces what your instructions said about them:\n${body}\n\n`,
+      text: `[Host notice, not from the person] The settings for sub-agent models, task kinds and SOP skills changed. This replaces what your instructions said about them:\n${body}\n\n`,
       accepted: () => { known.told = now; },
     };
   }

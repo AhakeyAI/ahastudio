@@ -35,6 +35,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
+import { useDisclosureExit } from '../../hooks/useDisclosureExit';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { reasoningDisclosureKey, reasoningMarkdown } from '../../lib/session-turn-model';
 import {
@@ -44,8 +45,10 @@ import {
   extractFileEdits,
   extractInlineDiffFromText,
   fileEditFromChange,
+  fileEditNeedsFullArgs,
   formatFileEditAction,
   formatLazyToolArgs,
+  latestCallPreview,
   summarizeCommandTitle,
   summarizeDisplayPath,
   summarizeExploration,
@@ -58,9 +61,9 @@ import { ApprovalFacts } from './ApprovalFacts';
 import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
-import { openSessionTarget, useAgentSession } from './session-context';
-import { useSessionDisclosure } from './session-disclosure-store';
-import { ItemFullTexts, TimelineHistoryContext } from './timeline-history';
+import { FILE_OPEN_HINT, openSessionFile, opensExternally, useAgentSession } from './session-context';
+import { SessionDisclosureContext, useSessionDisclosure } from './session-disclosure-store';
+import { ItemFullTexts, TimelineHistoryContext, useFullText } from './timeline-history';
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
@@ -68,6 +71,8 @@ const ICON = { size: 14, strokeWidth: 1.75 } as const;
 const LIVE_EDGE_PX = 4;
 /** Terminal cards taller than this many lines clamp behind a fade with an expand chevron. */
 const TERMINAL_CLAMP_LINES = 12;
+/** An open group with more steps than this repeats its collapse control at the bottom. */
+const LONG_GROUP_ITEMS = 12;
 
 const firstLine = (text: string) => text.split('\n').find((line) => line.trim())?.trim() ?? '';
 
@@ -129,11 +134,11 @@ export function SessionToolFileTarget({
     <button
       type="button"
       className="asv-file-pill"
-      title={path}
+      title={`${path}\n${FILE_OPEN_HINT}`}
       aria-label={`打开文件 ${path}`}
       onClick={(event) => {
         event.stopPropagation();
-        void openSessionTarget(path, session);
+        void openSessionFile(path, session, { external: opensExternally(event) });
       }}
     >
       {shown}
@@ -194,6 +199,7 @@ export function WorkLogRow({
   const labelId = useId();
   const { open, setOpen } = useSessionDisclosure(disclosureKey, defaultOpen);
   const expandable = hasDetail ?? Boolean(renderDetail || children);
+  const { mounted, closing } = useDisclosureExit(open);
   return (
     <div className={`asv-row${className ? ` ${className}` : ''}`} data-asv-row data-open={open || undefined} data-tone={tone}>
       <div className={`asv-row-line${expandable ? ' is-expandable' : ''}`}>
@@ -212,7 +218,7 @@ export function WorkLogRow({
         {trailing && <span className="asv-row-trailing">{trailing}</span>}
         {expandable && chevron && <ChevronRight size={13} className="asv-row-chevron" aria-hidden="true" />}
       </div>
-      {expandable && open && <div className="asv-row-detail">{renderDetail ? renderDetail() : children}</div>}
+      {expandable && mounted && <div className="asv-row-detail" data-closing={closing || undefined}>{renderDetail ? renderDetail() : children}</div>}
     </div>
   );
 }
@@ -329,7 +335,7 @@ const EXPLORE_ICONS = { read: BookOpen, search: Search, listFiles: Folder, webSe
 /** Factory child line inside an `Explored` group: `Read <path>`, `Grepped for "x" in <path>`. */
 function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; turnKey?: string }) {
   const session = useAgentSession();
-  const line = describeExploreLine(item)!;
+  const line = describeExploreLine(item, session.cwd)!;
   const live = item.status === 'running';
   const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const Icon = EXPLORE_ICONS[line.category];
@@ -354,11 +360,11 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
             <button
               type="button"
               className="asv-explore-target is-link"
-              title={line.openPath}
+              title={`${line.openPath}\n${FILE_OPEN_HINT}`}
               aria-label={`打开文件 ${line.openPath}`}
               onClick={(event) => {
                 event.stopPropagation();
-                void openSessionTarget(line.openPath!, session);
+                void openSessionFile(line.openPath!, session, { line: line.openLine, external: opensExternally(event) });
               }}
             >
               {line.target}{line.suffix}
@@ -671,6 +677,7 @@ function FileEditRow({
   turnKey,
   fullTextItem,
   fullTextField,
+  loading = false,
 }: {
   edit: FileEditInfo;
   status: string;
@@ -682,10 +689,13 @@ function FileEditRow({
   /** Owning timeline item whose full diff/args/output lives in durable history. */
   fullTextItem?: { id: string; fullText?: Record<string, number> };
   fullTextField?: string;
+  /** The diff is still being read from history. */
+  loading?: boolean;
 }) {
   const session = useAgentSession();
   const labelId = useId();
   const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
+  const { mounted, closing } = useDisclosureExit(open);
   const live = status === 'running';
   const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const declined = status === 'declined';
@@ -693,7 +703,6 @@ function FileEditRow({
   const target = edit.movePath ?? edit.path;
   const Icon = EDIT_ICONS[edit.change];
   const showStats = !failed && !declined && (edit.added > 0 || edit.removed > 0);
-  const Chevron = open ? ChevronDown : ChevronRight;
   return (
     <div className="asv-row asv-edit-row" data-asv-row data-open={open || undefined} data-change={edit.change}>
       <div className="asv-row-line is-expandable">
@@ -720,7 +729,7 @@ function FileEditRow({
               )}
             </span>
           )}
-          <Chevron size={13} className="asv-edit-chevron" aria-hidden="true" />
+          <ChevronRight size={13} className="asv-edit-chevron" aria-hidden="true" />
           {failed && <span className="asv-row-note">Error editing file</span>}
           {declined && <span className="asv-row-note">Edit declined</span>}
         </span>
@@ -729,21 +738,23 @@ function FileEditRow({
             type="button"
             className="asv-row-open"
             aria-label={`打开文件 ${target}`}
-            title={`打开文件 ${target}`}
+            title={`打开文件 ${target}\n${FILE_OPEN_HINT}`}
             onClick={(event) => {
               event.stopPropagation();
-              void openSessionTarget(target, session);
+              void openSessionFile(target, session, { external: opensExternally(event) });
             }}
           >
             <ArrowRight size={14} aria-hidden="true" />
           </button>
         )}
       </div>
-      {open && (
-        <div className="asv-row-detail asv-edit-detail">
+      {mounted && (
+        <div className="asv-row-detail asv-edit-detail" data-closing={closing || undefined}>
           {error && <div className="asv-detail-note">{error}</div>}
           {edit.diff.trim() ? (
             <DiffBlock diff={edit.diff} path={target || undefined} change={edit.change} />
+          ) : loading ? (
+            <div className="asv-detail-note">正在读取完整改动…</div>
           ) : toolItem && (toolItem.args || toolItem.output) ? (
             <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} turnKey={turnKey} />
           ) : (
@@ -778,25 +789,29 @@ export function FileChangeRows({ files, keyPrefix }: { files: readonly WorkerTim
 
 /** One Factory edit row per file for a Codex `file_change` or a file-editing tool call. */
 function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call'>; turnKey?: string }) {
+  const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
+  const needsArgs = fileEditNeedsFullArgs(item);
+  const { open } = useSessionDisclosure(base, false);
+  const full = useFullText({ turnKey, itemId: item.id, field: 'args', enabled: needsArgs && open });
   const edits = useMemo(() => {
-    const found = extractFileEdits(item);
+    const found = extractFileEdits(needsArgs && full.text !== null && item.kind === 'tool_call' ? { ...item, args: full.text } : item);
     // A streaming or early-failing `file_change` may carry no files yet; keep it visible.
     return found.length === 0 && item.kind === 'file_change' ? [EMPTY_FILE_EDIT] : found;
-  }, [item]);
-  const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
-  const error = item.kind === 'tool_call' ? item.error : null;
+  }, [item, needsArgs, full.text]);
+  const error = item.kind === 'tool_call' || item.kind === 'file_change' ? item.error : null;
   const toolItem = item.kind === 'tool_call' ? item : undefined;
   return (
     <>
       {edits.map((edit, index) => (
         <FileEditRow
-          key={`${edit.path}:${index}`}
+          key={index}
           edit={edit}
           status={item.status}
           error={error}
           toolItem={toolItem}
           turnKey={turnKey}
-          fullTextItem={item}
+          fullTextItem={needsArgs && full.text !== null ? undefined : item}
+          loading={full.loading}
           {...(item.kind === 'file_change' ? { fullTextField: `files.${index}.diff` } : {})}
           disclosureKey={base ? (edits.length > 1 ? `${base}:file:${index}` : base) : undefined}
         />
@@ -993,43 +1008,79 @@ export const WorkItemRow = memo(function WorkItemRow({
   }
 });
 
-/** Factory iconless `Explored 3 files, 2 searches` line; the whole line toggles a guide-lined child list. */
+/**
+ * Factory iconless `Explored 3 files, 2 searches` line; the whole line toggles a guide-lined child list.
+ * The newest group of a running turn (`tail`) stays live between two steps and names its latest one.
+ */
 export const WorkGroup = memo(function WorkGroup({
   block,
   turnKey,
   turnRunning = false,
+  tail = false,
 }: {
   block: Extract<TimelineBlock, { type: 'group' }>;
   turnKey?: string;
   turnRunning?: boolean;
+  tail?: boolean;
 }) {
+  const session = useAgentSession();
+  const store = useContext(SessionDisclosureContext);
+  const rootRef = useRef<HTMLDivElement>(null);
   const disclosureKey = turnKey ? `group:${turnKey}:${block.id}` : undefined;
-  const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
-  const shimmerRef = useOffscreenAnimationRef<HTMLButtonElement>(block.running);
-  const summary = useMemo(() => summarizeExploration(block.items, { live: block.running }), [block.items, block.running]);
+  const isRowOpen = (item: WorkerTimelineItem) => Boolean(turnKey && store
+    && (store.read(`item:${turnKey}:${item.id}`) || store.read(`group:${turnKey}:group:${item.id}`)));
+  const [initialOpen] = useState(() => block.items.some(isRowOpen));
+  const { open, setOpen } = useSessionDisclosure(disclosureKey, initialOpen);
+  // A row the reader has open can fold in when a later step joins, even after they closed this group:
+  // open the group so it stays in view. Members already seen never reopen a group the reader closed.
+  const seenItems = useRef<ReadonlySet<string> | null>(null);
+  useLayoutEffect(() => {
+    const seen = seenItems.current;
+    seenItems.current = new Set(block.items.map((item) => item.id));
+    if (seen && block.items.some((item) => !seen.has(item.id) && isRowOpen(item))) setOpen(true);
+  }, [block.items]);
+  const { mounted, closing } = useDisclosureExit(open);
+  const live = block.running || (turnRunning && tail);
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
+  const summary = useMemo(() => summarizeExploration(block.items, { live }), [block.items, live]);
+  const latest = live && !open ? latestCallPreview(block.items) : null;
+  const collapseFromEnd = () => {
+    const root = rootRef.current;
+    setOpen(false);
+    if (!root) return;
+    if (session.scrollElementToTop) session.scrollElementToTop(root);
+    else root.scrollIntoView({ block: 'nearest' });
+  };
 
   return (
     <div
+      ref={rootRef}
       className="asv-group"
       data-asv-row
       data-open={open || undefined}
-      data-asv-work-run-state={block.running ? 'live' : 'settled'}
+      data-asv-work-run-state={live ? 'live' : 'settled'}
     >
       <button
-        ref={shimmerRef}
         type="button"
-        className={`asv-group-head${block.running ? ' asv-shimmer' : ''}`}
+        className="asv-group-head"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <span className="asv-group-prefix">{summary.prefix}</span>
-        {summary.rest && <span className="asv-group-rest"> {summary.rest}</span>}
+        <span ref={shimmerRef} className={live ? 'asv-shimmer' : undefined}>
+          <span className="asv-group-prefix">{summary.prefix}</span>
+          {summary.rest && <span className="asv-group-rest"> {summary.rest}</span>}
+        </span>
+        {/* Keyed so each new step fades in; outside the shimmer, whose clipped text ignores opacity. */}
+        {latest && <span key={latest} className="asv-group-now"> · {latest}</span>}
       </button>
-      {open && (
-        <div className="asv-group-body">
+      {mounted && (
+        <div className="asv-group-body" data-closing={closing || undefined}>
           {block.items.map((item) => (
             <WorkItemRow key={item.id} item={item} turnKey={turnKey} turnRunning={turnRunning} />
           ))}
+          {block.items.length > LONG_GROUP_ITEMS && (
+            <button type="button" className="asv-text-btn asv-group-end" onClick={collapseFromEnd}>收起</button>
+          )}
         </div>
       )}
     </div>

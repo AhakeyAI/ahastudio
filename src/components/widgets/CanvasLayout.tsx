@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { PanelsTopLeft } from 'lucide-react';
-import { useWidgets } from '../../lib/widget-client';
+import { canvasPinned, useWidgets } from '../../lib/widget-client';
 import type { AgentSessionInfo } from '../../types';
 import './canvas.css';
 
@@ -22,7 +22,7 @@ export function CanvasLayout({
   const records = useWidgets(hidden ? null : sessionId);
   const [selection, select] = useState<{ session: string; pick: Picked | null }>();
   const [expanded, expand] = useState(false);
-  const pins = records.filter((r) => r.pinned);
+  const pins = records.filter(canvasPinned);
   const current = selection?.session === sessionId ? selection.pick : undefined;
   const active = current === null ? undefined : (records.find((r) => r.id === current?.id) ?? pins[0]);
   useEffect(() => {

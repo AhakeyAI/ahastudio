@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { addFolderViaUi, dialogs, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { addFolderViaUi, dialogs, launchApp, leakCheck, openConversations, quitApp, spec, waitFor } from './support/harness.mjs';
 import { initProfile } from './support/profile.mjs';
 import { installMockCodex } from './support/mock-codex.mjs';
 
@@ -265,11 +265,7 @@ spec(
       .locator('.terminal-workspace-sidebar')
       .getByRole('button', { name: /^新建对话/ })
       .click();
-    await waitFor(
-      'second conversation',
-      async () =>
-        (await page.locator('.terminal-workspace-sidebar .terminal-directory-session.is-two-line').count()) === 2,
-    );
+    await waitFor('second conversation', async () => (await openConversations(page)) === 2);
     await btn('停止验证').waitFor({ state: 'hidden' });
     const switched = await report();
     assert.equal(switched.late.status, 'refused');

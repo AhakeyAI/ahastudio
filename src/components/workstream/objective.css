@@ -56,3 +56,8 @@
 .objective-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .objective-line[data-attention] { color: var(--status-warning-ink); }
 @media (prefers-reduced-motion: reduce) { .objective-line { animation: none; } .objective-bar > span { transition: none; } }
+.delivery-facts { padding: 10px 12px; border: 1px solid var(--line, var(--border)); border-radius: var(--radius-sm); font-size: var(--fs-meta); line-height: 1.5; }
+.delivery-facts > p { margin: 0; overflow-wrap: anywhere; }
+.delivery-facts summary { cursor: pointer; color: var(--ink-muted); }
+.delivery-facts ul { max-height: 180px; margin: 6px 0 0; padding-left: 18px; overflow: auto; overflow-wrap: anywhere; }
+.delivery-facts .ams-error { margin-top: 6px; }

@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
+import { expectsAgentCommits } from '../agent-runtime/git-delivery-policy.js';
+import { isCommandTrusted, trustCommand, workstreamCommandScope } from '../shared/person-trust.js';
 import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { createReadStream, existsSync, type Stats } from 'node:fs';
 import { lstat as lstatAsync, readFile, readlink } from 'node:fs/promises';
@@ -66,7 +68,7 @@ import {
 
 /**
  * D6: a CLI may be the resident Orchestrator only when the capability table says it can orchestrate
- * through MCP/bridge tools and resume its conversation; OpenCode never qualifies.
+ * through MCP/bridge tools and resume its conversation.
  */
 export function canServeAsOrchestrator(cliId: unknown): boolean {
   if (typeof cliId !== 'string' || !(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return false;
@@ -199,6 +201,8 @@ export interface PendingPermissionRequest {
   summary: string;
   reason: string;
   at: string;
+  /** A plain command the person may allow for the whole Workstream. */
+  rememberable?: boolean;
 }
 
 export interface SpawnPlanInput {
@@ -264,6 +268,8 @@ export interface WorkstreamAgentRunnerDeps {
   /** Installed headless CLIs; when given, spawning another CLI is refused. */
   availableClis?: () => readonly string[];
   buildPreamble?: (workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy) => string;
+  /** Optional skill SOP (`SKILL.md` + `references/**`) prepended to the first turn of a fresh thread (never passed via CLI argv). */
+  buildFirstTurnSkill?: (workstream: Workstream, agent: WorkstreamAgent) => string | null;
   onPermissionRequest?: (request: PendingPermissionRequest) => void;
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
   /** `reported`: the agent told the Orchestrator during the turn; `hostInterrupted`: the host asked for this interrupt. */
@@ -336,7 +342,7 @@ export interface DeliveryRetry {
 /** Twice the default stall reminder, for when the person turned reminders off. */
 const STRANDED_FALLBACK_MS = 20 * 60_000;
 
-export type AgentStallPhase = 'turn' | 'delivering' | 'approval' | 'queued';
+export type AgentStallPhase = 'turn' | 'preparing' | 'delivering' | 'approval' | 'queued';
 export interface AgentStallInfo {
   phase: AgentStallPhase;
   /** At least twice the warning limit: a louder notice, still no forced stop. */
@@ -534,6 +540,7 @@ export class WorkstreamAgentRunner {
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
   readonly admission: AgentAdmission;
   /** Stalls already reported (turn key, `deliver:` or `approval:` key) and at which level. */
+  private readonly preparingSince = new Map<string, { since: number; workstreamId: string }>();
   private readonly stallMarks = new Map<string, { agentId: string; phase: AgentStallPhase; level: 'warned' | 'escalated'; ageMs: number }>();
   /** Automatic retries of deliveries the provider never took (messages still queued). */
   private readonly retries = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>();
@@ -648,9 +655,12 @@ export class WorkstreamAgentRunner {
    * Tracks a worktree being created for a recorded agent: no turn starts until it settles (and, after
    * a crash, until `workspacePending` clears). Queued messages are pumped again when it settles.
    */
-  trackWorkspacePreparation(agentId: string, work: Promise<void>): void {
+  trackWorkspacePreparation(agentId: string, workstreamId: string, work: Promise<void>): void {
+    const since = { since: this.now(), workstreamId };
+    this.preparingSince.set(agentId, since);
     const tracked = work.catch((error) => console.error('[workstream] workspace preparation failed:', error)).finally(() => {
       if (this.preparing.get(agentId) === tracked) this.preparing.delete(agentId);
+      if (this.preparingSince.get(agentId) === since) this.preparingSince.delete(agentId);
       this.repumpQueued(agentId);
     });
     this.preparing.set(agentId, tracked);
@@ -1011,6 +1021,7 @@ export class WorkstreamAgentRunner {
     this.delivering.add(agentId);
     this.deliveringSince.set(agentId, { since: this.now(), workstreamId: pending.workstreamId });
     let admitted = false;
+    let rollbackFreshMemory = () => {};
     try {
       // Single-writer fence: a host stop in flight (dormancy, interrupt, archive) finishes first.
       await this.settleStop(agentId);
@@ -1040,6 +1051,37 @@ export class WorkstreamAgentRunner {
       const agent = this.deps.store.getAgent(workstreamId, agentId)!;
       let rt: AgentRuntime;
       let policy: AgentSessionPolicy;
+      const canWriteMemory = agent.role === 'task-agent';
+      const memoryTarget = { kind: 'agent' as const, id: agentId, workstreamId };
+      const memoryText = queue.messages.map(m => m.text).join('\n').slice(0, 2048);
+      const exposure: BrainDelivery = {};
+      let memoryAbort: AbortController | null = null;
+      let auditPromise: Promise<Awaited<ReturnType<typeof readTurnGitSnapshot>>> | null = null;
+      let preloadedMemoryPromise: Promise<string> | null = null;
+      let fallbackMemoryPromise: Promise<string> | null = null;
+      let freshMemoryLoaded = false;
+      let freshThread = false;
+      let memorySettled = false;
+      let preparedBrainPromise: Promise<void> | null = null;
+      rollbackFreshMemory = () => {
+        if (!freshMemoryLoaded || memorySettled) return;
+        freshMemoryLoaded = false;
+        memorySettled = true;
+        if (freshThread || !exposure.begin) {
+          this.deps.brainPrompt?.reset?.(agent.id);
+        } else {
+          try {
+            exposure.begin()(false);
+          } catch {
+            this.deps.brainPrompt?.reset?.(agent.id);
+          }
+        }
+      };
+      const abandonPreload = async () => {
+        memoryAbort?.abort();
+        await Promise.allSettled([auditPromise, preloadedMemoryPromise, fallbackMemoryPromise, preparedBrainPromise]);
+        rollbackFreshMemory();
+      };
       try {
         policy = resolveAgentPolicy(workstream.autonomy, agent);
         const permission = driverPermissionFor(workstream.autonomy, agent);
@@ -1051,8 +1093,46 @@ export class WorkstreamAgentRunner {
           current = undefined;
         }
         if (!current && this.runtimes.has(agentId)) throw new Error('上一个进程尚未确认退出。');
-        rt = current ?? await this.startDriver(workstream, agent, policy, permission, network);
+
+        // Overlap memory preparation/loading with driver startup. Only warm processes start the boundary
+        // Git snapshot up front; cold starts take the snapshot after `startDriver()` so user edits during
+        // multi-second CLI cold boot are not misreported as first-turn boundary drift (M1).
+        if (current) {
+          auditPromise = readTurnGitSnapshot(agent.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+          freshThread = current.needsPreamble;
+          const loadFresh = current.needsPreamble || current.needsMemoryRefresh === true;
+          if (loadFresh && this.deps.brainPrompt) {
+            freshMemoryLoaded = true;
+            memoryAbort = new AbortController();
+            preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: current.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+              hasQuery: true, canWrite: canWriteMemory, signal: memoryAbort.signal,
+            }).catch(() => '');
+          } else {
+            preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+          }
+          rt = current;
+        } else if (!agent.providerSessionId) {
+          // Fresh agent start: guaranteed non-resumed (`needsPreamble === true`), so reset before loading opening memory in parallel.
+          freshThread = true;
+          this.deps.brainPrompt?.reset?.(agent.id);
+          if (this.deps.brainPrompt) {
+            freshMemoryLoaded = true;
+            memoryAbort = new AbortController();
+            preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: { kind: 'first' }, hasQuery: true, canWrite: canWriteMemory, signal: memoryAbort.signal,
+            }).catch(() => '');
+          }
+          rt = await this.startDriver(workstream, agent, policy, permission, network, { skipBrainReset: true });
+        } else {
+          // Resuming an existing conversation: prepare memory binding concurrently; if resume falls back to fresh, load below.
+          preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+          rt = await this.startDriver(workstream, agent, policy, permission, network);
+        }
       } catch (error) {
+        await abandonPreload();
         // Nothing was handed to the provider yet, so the messages stay queued.
         const reason = error instanceof Error ? error.message : String(error);
         // A timed-out open already stopped its process behind the exit fence (`startAgentProcess`).
@@ -1064,19 +1144,32 @@ export class WorkstreamAgentRunner {
         this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason }, this.retryAfterFailure(workstreamId, agentId, error instanceof HostTimeoutError));
         return;
       }
-      rt.auditStart = await readTurnGitSnapshot(agent.cwd);
-      const exposure: BrainDelivery = {};
-      const canWriteMemory = agent.role === 'task-agent';
+      freshThread = rt.needsPreamble;
       const loadFreshMemory = rt.needsPreamble || rt.needsMemoryRefresh === true;
-      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
-      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
-        text: queue.messages.map(m => m.text).join('\n').slice(0, 2048),
-        budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
-        hasQuery: true, canWrite: canWriteMemory,
-      }) : '';
+      if (!auditPromise) {
+        auditPromise = readTurnGitSnapshot(agent.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+      }
+      if (!freshMemoryLoaded && loadFreshMemory && this.deps.brainPrompt) {
+        freshMemoryLoaded = true;
+        memoryAbort = new AbortController();
+        fallbackMemoryPromise = (preparedBrainPromise ?? Promise.resolve())
+          .then(() =>
+            loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+              hasQuery: true, canWrite: canWriteMemory, signal: memoryAbort!.signal,
+            }),
+          )
+          .catch(() => '');
+      }
+      const memory = await (
+        preloadedMemoryPromise
+        ?? fallbackMemoryPromise
+        ?? (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => '')
+      );
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
+        rollbackFreshMemory();
         if (this.runtimes.get(agentId) === rt && !rt.stopping && !this.holds.has(agentId) && !this.closed) {
           await this.stopInstance(agentId, rt, 'superseded before the turn started').catch(() => undefined);
         }
@@ -1086,10 +1179,14 @@ export class WorkstreamAgentRunner {
       // process stops behind the exit fence, and the next delivery reopens under the latest tier.
       const latestWorkstream = this.deps.store.getWorkstream(workstreamId);
       const latestAgent = this.deps.store.getAgent(workstreamId, agentId);
-      if (!latestWorkstream || !latestAgent) return;
+      if (!latestWorkstream || !latestAgent) {
+        rollbackFreshMemory();
+        return;
+      }
       policy = resolveAgentPolicy(latestWorkstream.autonomy, latestAgent);
       const latestPermission = driverPermissionFor(latestWorkstream.autonomy, latestAgent);
       if (rt.policy !== driverPolicyFor(latestAgent.cliId, policy) || !samePermissionState(rt.permission, latestPermission) || rt.network !== resolveAgentNetwork(latestWorkstream.autonomy, latestAgent)) {
+        rollbackFreshMemory();
         await this.stopInstance(agentId, rt, 'ceiling changed before the turn started').catch((error) => {
           this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
         });
@@ -1122,10 +1219,21 @@ export class WorkstreamAgentRunner {
         if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) this.deps.outbox!.settle(outboxId, { state: 'cancelled', reason });
       };
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
-      await this.deps.store.flushWorkstreamDurable(workstreamId);
+      let auditStart: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
+      try {
+        [, auditStart] = await Promise.all([
+          this.deps.store.flushWorkstreamDurable(workstreamId),
+          auditPromise,
+        ]);
+      } catch (error) {
+        await abandonPreload();
+        throw error;
+      }
+      rt.auditStart = auditStart;
       const claimed = queue.claimed;
       queue.claimed = 0;
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
+        rollbackFreshMemory();
         cancelOutbox('dispatch_aborted_before_send');
         // The marker was durable but dispatch never began. Do not strand a canceled delivery as running.
         if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)?.status === 'running') {
@@ -1139,6 +1247,7 @@ export class WorkstreamAgentRunner {
       if (rt.policy !== driverPolicyFor(currentAgent.cliId, resolveAgentPolicy(currentWs.autonomy, currentAgent)) ||
           !samePermissionState(rt.permission, driverPermissionFor(currentWs.autonomy, currentAgent)) ||
           rt.network !== resolveAgentNetwork(currentWs.autonomy, currentAgent)) {
+        rollbackFreshMemory();
         cancelOutbox('ceiling_changed_before_send');
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'pending', pendingMessageCount: queue.messages.length });
         await this.stopInstance(agentId, rt, 'ceiling changed during durable dispatch');
@@ -1156,8 +1265,9 @@ export class WorkstreamAgentRunner {
         const joined = messages.length === 1 ? messages[0]!.text : messages.map((m, i) => `(${i + 1}) ${m.text}`).join('\n\n');
         handoffBrief = brief?.text;
         const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
+        const skillSection = rt.needsPreamble ? this.deps.buildFirstTurnSkill?.(latestWorkstream, latestAgent)?.trim() || '' : '';
         prompt = rt.needsPreamble
-          ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}`
+          ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${skillSection ? `${skillSection}\n\n` : ''}${memory ?? ''}${body}`
           : `${memory ?? ''}${body}`;
         rt.reported = false;
         rt.turnKey = turnKey;
@@ -1172,8 +1282,14 @@ export class WorkstreamAgentRunner {
           try { recall = this.deps.brainPrompt?.recall?.(agentId, joined.slice(0, 2048), { canWrite: false }); } catch { /* Never block a turn on memory. */ }
         }
         settle = exposure.begin?.();
+        memorySettled = true;
       } catch (error) {
-        // Nothing reached the provider: the intent is canceled (never "unknown") and the messages stay queued.
+        // Nothing reached the provider: roll back preloaded memory, cancel the intent (never "unknown"), and keep messages queued.
+        if (settle) {
+          settle(false);
+        } else {
+          rollbackFreshMemory();
+        }
         const reason = error instanceof Error ? error.message : String(error);
         cancelOutbox(`failed_before_send: ${reason}`.slice(0, 500));
         if (rt.turnKey === turnKey) {
@@ -1248,6 +1364,7 @@ export class WorkstreamAgentRunner {
       this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery,
         delivery.status === 'not_accepted' ? this.retryAfterFailure(workstreamId, agentId) : undefined);
     } finally {
+      rollbackFreshMemory();
       this.delivering.delete(agentId);
       this.deliveringSince.delete(agentId);
       this.release(this.deliverWaiters, agentId);
@@ -1350,7 +1467,10 @@ export class WorkstreamAgentRunner {
    * was launched to resume (Claude takes `--resume` at launch and cannot drop it) is stopped and a
    * fresh process opens a new conversation, which gets the preamble again and is reported as such.
    */
-  private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean): Promise<AgentRuntime> {
+  private async startDriver(
+    workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean,
+    opts?: { skipBrainReset?: boolean },
+  ): Promise<AgentRuntime> {
     const resumeId = agent.providerSessionId;
     const resuming = new WeakSet<AgentRuntime>();
     // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
@@ -1397,7 +1517,7 @@ export class WorkstreamAgentRunner {
     const offeredModels = started.rt.driver.models?.() ?? [];
     if (offeredModels.length > 0) this.deps.onDriverModels?.(agent.cliId, offeredModels);
     if (started.resumed) started.rt.needsPreamble = false;
-    else this.deps.brainPrompt?.reset?.(agent.id);
+    else if (!opts?.skipBrainReset) this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
     this.timelineFor(agent).setMeta({ alive: true, providerSessionId: started.sessionId });
     return started.rt;
@@ -1493,6 +1613,7 @@ export class WorkstreamAgentRunner {
         console.warn('[workstream] stall listener failed:', error);
       }
     };
+    for (const [agentId, { since, workstreamId }] of this.preparingSince) report(`prepare:${agentId}:${since}`, agentId, workstreamId, 'preparing', now - since);
     for (const [agentId, { since, workstreamId }] of this.deliveringSince) {
       // Once the turn key is set the turn clock below covers it.
       if (this.runtimes.get(agentId)?.turnKey) continue;
@@ -1830,6 +1951,9 @@ export class WorkstreamAgentRunner {
     // Only the person answers this exact request (held under its own id); no tier and no earlier
     // same-key grant stands in for that answer.
     if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
+    // The network switch wins over a remembered command: with it off the person is asked again.
+    if (isCommandTrusted(workstreamCommandScope(workstream.id), facts.command)
+      && !networkBoundaryProblem(facts, workstream.autonomy.memberCeiling.network === true)) return { kind: 'accept' };
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
       grants.delete(key);
@@ -1865,6 +1989,8 @@ export class WorkstreamAgentRunner {
     const record: PendingPermissionRequest = {
       id: `perm_${randomBytes(4).toString('hex')}`, workstreamId, agentId, handle: agent.handle, toolName: facts.toolName,
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
+      rememberable: Boolean(facts.command?.trim()) && request.personOnly !== true && !this.effectiveReadOnly(workstreamId, agentId)
+        && !networkBoundaryProblem(facts, workstream.autonomy.memberCeiling.network === true),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
       const onAbort = () => this.settleHeld(record.id, 'decline', 'aborted', 'the turn ended before a decision', false);
@@ -1944,6 +2070,22 @@ export class WorkstreamAgentRunner {
       console.warn('[workstream] permission listener failed:', error);
     }
     return true;
+  }
+
+  /** Allows this exact command for every agent of the Workstream from now on. */
+  async trustHeldCommand(requestId: string): Promise<void> {
+    const held = this.held.get(requestId);
+    if (!held?.record.rememberable) throw new WorkstreamError('operation_rejected', '这个请求不能记住，只能放行一次。');
+    const { workstreamId, summary } = held.record;
+    await trustCommand(workstreamCommandScope(workstreamId), held.facts.command!, summary);
+  }
+
+  /** Lets waiting requests go on whose command is trusted by now, except the one being answered. */
+  releaseTrusted(workstreamId: string, exceptId: string): void {
+    for (const other of [...this.held.values()]) {
+      if (other.record.id === exceptId || other.record.workstreamId !== workstreamId || !other.record.rememberable) continue;
+      if (isCommandTrusted(workstreamCommandScope(workstreamId), other.facts.command)) this.settle(other.record.id, 'accept', 'trusted');
+    }
   }
 
   /** A one-time grant: settles the held request, or lets an identical retry through once. Hard boundaries never reach here. */
@@ -2405,7 +2547,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '',
     'Do it yourself or hand it out:',
     '- This is a Workstream: the person has already authorized you to hand work to sub-agents. That goes before a CLI\'s own habit of working alone and before AGENTS.md rules meant for solo chats. Do not wait to be asked for a sub-agent.',
-    `- Hand out by default: every code change with its checks, audits and research across many files, new report documents, long debugging, work in another repository (name its repoId). CreateTask, then SpawnAgent with the taskId and a brief that stands on its own: goal, relevant files, limits, what counts as done and how it will be checked, where the result goes. Agents that change code ${autonomy.isolateWritableTasks ? 'always get their own Git worktree (host-enforced)' : 'run in the repository directly (isolation is off for this Workstream)'}.`,
+    `- Hand out by default: every code change with its checks, audits and research across many files, new report documents, long debugging, work in another repository (name its repoId). One SpawnAgent call does it: \`taskTitle\` opens the task with the brief as its notes, so write the work down once. The brief stands on its own: goal, relevant files, limits, what counts as done and how it will be checked, where the result goes. CreateTask first only for work that waits (\`blockedBy\`) or starts later; dispatch it then with its taskId. Agents that change code ${autonomy.isolateWritableTasks ? 'always get their own Git worktree (host-enforced)' : 'run in the repository directly (isolation is off for this Workstream)'}.`,
     '- Do yourself: quick answers, looking through a handful of files or a git diff, checking results, task cards, small edits to an existing shared document, and whatever the person asks you to do right here. Never a code change that needs its own worktree.',
     '- Follow-ups, fixes and questions about work an agent did go back to that agent with SendMessage. An idle agent that knows the code can take the next task there with SendMessage(taskId).',
     `- A nested team (StartTaskSwarm) fits one case only: the people doing one task need to discuss with each other while they work, such as settling an interface as they build both sides. Separate pieces, however many or large, need no team, and a review of finished work is one more agent. When it fits, start the team and add its members in the same turn.${autonomy.autoTeamForComplexTasks ? '' : ' Auto-teaming is OFF for this Workstream: start a team only when the person asked with /swarm or /teamwork.'}`,
@@ -2424,8 +2566,8 @@ export function buildWorkstreamOrchestratorInstructions(
     'Accepting work: never pass on "done" on an agent\'s word alone. Before you report it or close the task, look at the work itself: the diff, the check output, the shared document. Match the effort to the risk: a small text fix needs a glance, a risky change needs its checks run again. Send problems back to the agent that did it. Ask for a separate review only when the person wants one. For a change the person can see on screen, ask the agent in its brief for a screenshot (a short GIF when movement matters; videos cannot be shared), look at it, and link it in your reply. Work with nothing to see needs no picture.',
     '',
     'Limits that always hold:',
-    '- Git delivery (D7.1) follows the person\'s ceiling. The host never merges into the main checkout, never verifies or reviews for you. Under keep-changes the work stays in each agent\'s worktree for the person to review and merge in the Changes / Worktrees tabs; with local-commit or higher, compare branches with GitMergePreview(sources) and combine them with GitMerge in its own integration worktree.',
-    '- A permission request of a sub-agent can be granted once, only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
+    '- Git delivery (D7.1) follows the person\'s ceiling. The host never merges into the main checkout, never verifies or reviews for you. Under keep-changes the work stays in each agent\'s worktree for the person to review and merge in the Changes / Worktrees tabs; with local-commit or higher, compare branches with GitMergePreview(sources) and combine them with GitMerge in its own integration worktree. Do that for finished code work, also from a single agent, and check the combined result before you report it done: the person then merges it into their branch with one click in the app, so do not ask them to run git.',
+    '- A permission request of a sub-agent pauses that agent until the person answers it in the app or you grant it once, only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- An agent the person paused stays paused until they resume it: do not give its task to another agent. After a crash an agent\'s outcome is unknown: InspectAgentOutcome first, then SendMessage with its ackToken.',
     '- Objective: ordinary requests need none, even with acceptance conditions. Only when the person asks you to keep going on your own until something is done, or asks for a goal, agree on the outcome and how it is checked with ReportObjective(status="propose") and wait for their approval. While one is active keep going until every criterion holds, and claim it only after you checked each one yourself. Its newest wake goes before these rules.',
     '- Others see a document or picture only once it is published with SpaceDoc or attached to a message. Link shared docs and pictures in chat as [path](document://path).',
@@ -2443,13 +2585,14 @@ function setupNotesSection(notes: string | undefined): string[] {
 
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
 export function buildTaskAgentPreamble(
-  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string, opts: { inspectOnly?: boolean } = {},
+  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string, opts: { inspectOnly?: boolean; skillName?: string | null } = {},
 ): string {
   const listener = agent.role === 'listener';
   const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : '';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
     ...(task ?? agent.taskId ? [`Your task: ${task ? `${task.id} — ${task.title}` : agent.taskId}. Read it with ReadTask; keep its notes current with UpdateTask.`] : []),
+    ...(opts.skillName ? [`Assigned skill: "${opts.skillName}" — its full SKILL.md and references are attached in your first turn; follow its process while keeping all host worktree, permission and Git boundaries below.`] : []),
     `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : isolation}${opts.inspectOnly ? ' You were asked for as a read-only agent: inspect and report, do not edit files (your CLI cannot enforce it). It is a copy of the committed code, so uncommitted changes in the main checkout are not visible here.' : ''}`,
     '',
     'How to work:',
@@ -2463,7 +2606,10 @@ export function buildTaskAgentPreamble(
       ...(agent.integrationId ? [
         '- You are a temporary integration agent: your directory is the Orchestrator\'s integration worktree with a merge stopped on conflicts. Resolve only the conflicted files, never commit, push or run git yourself (except read-only inspection), then tell @orchestrator which files you resolved; it stops you and continues the merge.',
       ] : [
-        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
+        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees.',
+        expectsAgentCommits(workstream.gitDeliveryConfig, workstream.gitDeliveryGoal)
+          ? '- Commit each finished and checked piece of work with the GitCommit tool (exact paths, a message, the HEAD you reviewed); never commit work you know is broken. Use GitPush only when you are asked to, and only for your own branch.'
+          : '- Leave your changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. GitCommit and GitPush are refused at this delivery level unless the person changes it.',
       ]),
     ]),
     ...(listener ? [

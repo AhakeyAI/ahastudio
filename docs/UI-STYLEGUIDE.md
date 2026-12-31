@@ -118,6 +118,8 @@
 - **快捷键提示**一律用 `ShortcutChip`，自动在 macOS 显示 `⌘`、其他平台显示 `Ctrl+`；文案必须与真实绑定一致，不出现在“取消/关闭”上。
 - 所有浮层：挂到 Portal，`-webkit-app-region: no-drag`，输入法组合态下按 Esc 不关闭浮层，打开时让原生浏览器视图让位。
 
+**设置页**：一律用 `src/components/settings/SettingsLayout.tsx` 的 `SettingsPage` / `SettingsGroup` / `SettingsRow` / `SettingsSwitchRow`。相关的设置放进同一张卡片，行与行之间只用细线；左边是名称和一句说明，右边是控件；适用于整组的说明写在卡片下方。立即生效的设置用开关或分段控件，不加保存按钮；需要一起提交的文本（如密钥）才在卡片底部放保存。
+
 ## 8. 加载与反馈节奏
 
 | 耗时 | 表现 |
@@ -153,7 +155,8 @@
 - **浮层**：入场 `aha-ui-pop-in`（按 Radix 的 `data-side` 从触发点方向展开，`transform-origin` 用 Radix 变量），退场写在 `[data-state="closed"]` 上并带 `forwards`，Radix 会等动画结束再卸载。退场永远比入场快。
 - **按压**：按钮 `scale(var(--press-scale))`，图标按钮 `scale(0.9)`；列表行只换底色不缩放。
 - **选中指示**：`Tabs` 原语自带滑动指示器；自绘的标签条用 `::after` 加 `scaleX` 展开。
-- **展开折叠**：用 `Collapse` 原语（`.aha-collapse`）。**对话时间线里的行只做淡入**，不改变盒子，保证滚动锚定和回合置顶测量不变。
+- **展开折叠**：用 `Collapse` 原语（`.aha-collapse`）。**对话时间线里的行只做淡入淡出**，不对盒子做过渡，保证滚动锚定和回合置顶测量不变；收起时先原地淡出（`useDisclosureExit`），再一次性移出布局。
+- **过程分组**（`groupTimelineItems`，所有 CLI 共用）：读取、搜索、列目录单条也折叠；命令和工具调用连续两条起折叠。失败、被拒绝的步骤，以及文件修改、审批、消息和 Workstream 卡片始终单独显示，不藏进分组。
 - **新内容**：`.aha-rise-in`（上移 4px 淡入）；多块内容用 `animation-delay` 依次 40ms 错开，最多 4 级。
 - **状态**：运行中用 `aha-ui-breathe`（只动透明度）；待拍板只提醒一次，不循环；错误不抖动。
 - **拖拽调宽**：悬停高亮延迟 `--loading-reveal-delay`，拖拽中不加任何过渡；栏宽变化不做动画（终端只重排一次），由栏内内容淡入承接。

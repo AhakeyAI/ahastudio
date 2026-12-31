@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isCommandTrusted, trustCommand } from '../shared/person-trust.js';
 import { inspectGitRepo } from '../git/git-service.js';
+import { captureWorktreeBaseline } from '../git/git-controlled-commit.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import type {
   AgentRuntimeRequest,
@@ -50,6 +52,7 @@ import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn
 import { changedFilesSince, describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { isWidgetMessage, WIDGET_MESSAGE_REFUSAL } from '../agent-runtime/widget-message.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
 import { swarmId, type SwarmRepository } from './swarm-store.js';
@@ -105,8 +108,7 @@ export interface SwarmServiceDeps {
   memberModel?: (swarmId: string, request: AgentModelRequest, refuse: (cliId: string) => string | null) => ResolvedAgentModel;
   /** What the coordinator should know about those choices (empty: nothing set). */
   memberModelGuidance?: (swarmId: string) => string;
-  /** Approval prompts and questions from members the unattended permission policy does not
-   * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
+  /** Replaces the built-in wait for the person's answer in the panel or chat (tests). Questions reach only this hook. */
   onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
   onChanged?: (swarmId: string, reason: string) => void;
   /** Live process events of every member's turns, for the renderer's member session view. */
@@ -235,11 +237,14 @@ function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
 }
 
 const UNATTENDED_DECLINE = 'Swarm members run unattended; this action needs the person. Ask @coordinator on the board instead.';
+const PERSON_ONLY_REASON = 'only the person can answer this request';
+
+/** A member's request that waits for the person; its turn is paused until then. */
+interface HeldGrant { memberId: string; command: string | undefined; settle: (response: AgentRuntimeResponse) => void }
 
 /**
- * Swarm members run unattended, so the host answers every prompt itself: strictly confined
- * read-only inspection is allowed, everything else is denied with guidance (there is no person
- * to hold for). Writable members additionally get plain write tool calls confined to their own
+ * What the host answers for a Swarm member by itself: strictly confined read-only inspection is
+ * allowed; everything else waits for the person. Writable members additionally get plain write tool calls confined to their own
  * workspace, which a real CLI sandbox would enforce itself if it had one — CLIs without one
  * (ACP) ask the host instead.
  */
@@ -271,6 +276,8 @@ export class SwarmService {
   readonly admission: AgentAdmission;
   /** Turn keys already reported as stalled. */
   private readonly stalled = new Set<string>();
+  /** Requests waiting for the person, by grant request id; gone with the process that asked. */
+  private readonly held = new Map<string, HeldGrant>();
   private readonly adding = new Map<string, number>();
   /** Members with a live steer in flight: no new turn starts until it settles (no post is shown twice). */
   private readonly steering = new Map<string, Promise<void>>();
@@ -302,6 +309,10 @@ export class SwarmService {
         const session = member ? this.store.getSession(member.swarmId) : undefined;
         if (!member || !session || member.state === 'killed' || this.store.isSessionReadOnly(session.id)) return;
         this.hostPost(session, `@${member.name} ${text}`, { wake: [member.name] });
+      },
+      notifyCoordinator: (swarmId, text) => {
+        const session = this.store.getSession(swarmId);
+        if (session && !this.store.isSessionReadOnly(swarmId)) this.hostPost(session, `@coordinator ${text}`);
       },
       now: () => this.iso(),
     });
@@ -464,6 +475,7 @@ export class SwarmService {
         { reason: 'person_turn_required' },
       );
     }
+    if (isWidgetMessage(turn.prompt)) throw new OrchestrationError('operation_rejected', `${what}需要人的确认：${WIDGET_MESSAGE_REFUSAL}`, { reason: 'person_turn_required' });
     const text = turn.prompt.replace(/\s+/g, ' ').trim();
     return text.length > 120 ? `${text.slice(0, 119)}…` : text;
   }
@@ -495,6 +507,13 @@ export class SwarmService {
     if (memberTier(session, member) === 'read-only') {
       throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能再放行写入操作。');
     }
+    const held = this.held.get(request.id);
+    if (held) {
+      this.hostPost(session, `[permission granted] ${how}放行 ${member.name} 一次：${request.summary}。它会接着做这一步。`);
+      held.settle({ decision: 'accept' });
+      return { granted: request.summary };
+    }
+    if (!request.key) throw new OrchestrationError('operation_rejected', '这个请求已经失效，成员需要时会重新申请。');
     const key = request.key.startsWith('sha256:') ? request.key : `sha256:${createHash('sha256').update(request.key).digest('hex')}`;
     this.store.runMutation(() => {
       member.grants = [...new Set([...(member.grants ?? []), key])].slice(-10);
@@ -512,6 +531,7 @@ export class SwarmService {
     const request = member.grantRequests?.find((r) => r.id === requestId);
     if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
     if (allow) return this.grantRequest(session, member, request, '人在界面上');
+    this.held.get(requestId)?.settle({ decision: 'decline', reason: reason?.trim() || '人拒绝了这个请求。' });
     this.store.runMutation(() => {
       member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== requestId);
     });
@@ -714,6 +734,7 @@ export class SwarmService {
       session.updatedAt = this.iso();
       if (memberTier(session, { readOnly: false }) === 'read-only') {
         for (const member of this.store.listMembers(session.id)) {
+          this.releaseHeld(member.id, 'the coordinator conversation became read-only');
           member.grants = [];
           member.grantRequests = [];
         }
@@ -898,7 +919,12 @@ export class SwarmService {
       cwd = placed.worktreePath;
       worktree = { worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
       // Taken before the member's first turn so GitCommit can tell its edits from setup.
-      gitBaseline = await captureMemberBaseline(placed.worktreePath);
+      gitBaseline = placed.commonDir && placed.baseCommit
+        ? await captureWorktreeBaseline({
+          worktreePath: placed.worktreePath,
+          repo: { rootPath: placed.worktreePath, commonDir: placed.commonDir, branch: placed.branch, head: placed.baseCommit },
+        }).then((captured) => (captured.ok ? captured.baseline : null), () => null)
+        : await captureMemberBaseline(placed.worktreePath);
     } else if (input.inheritFrom) {
       const source = this.requireMember(session.id, input.inheritFrom);
       if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
@@ -1168,6 +1194,7 @@ export class SwarmService {
     if (!rt) return;
     // A parked member waiting for its slot back takes none: its answer is moot once the process stops.
     this.admission.cancelReadmit(memberId);
+    this.releaseHeld(memberId, 'the member is stopping');
     const timeline = this.timelines.get(memberId);
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
@@ -1632,6 +1659,34 @@ export class SwarmService {
     let outboxId: string | null = null;
     /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
     let sent = false;
+    const exposure: BrainDelivery = {};
+    let memoryAbort: AbortController | null = null;
+    let auditPromise: Promise<Awaited<ReturnType<typeof readTurnGitSnapshot>>> | null = null;
+    let preloadedMemoryPromise: Promise<string> | null = null;
+    let fallbackMemoryPromise: Promise<string> | null = null;
+    let freshMemoryLoaded = false;
+    let freshThread = false;
+    let memorySettled = false;
+    let preparedBrainPromise: Promise<void> | null = null;
+    const rollbackFreshMemory = () => {
+      if (!freshMemoryLoaded || memorySettled) return;
+      freshMemoryLoaded = false;
+      memorySettled = true;
+      if (freshThread || !exposure.begin) {
+        this.deps.brainPrompt?.reset?.(member.id);
+      } else {
+        try {
+          exposure.begin()(false);
+        } catch {
+          this.deps.brainPrompt?.reset?.(member.id);
+        }
+      }
+    };
+    const abandonPreload = async () => {
+      memoryAbort?.abort();
+      await Promise.allSettled([auditPromise, preloadedMemoryPromise, fallbackMemoryPromise, preparedBrainPromise]);
+      rollbackFreshMemory();
+    };
     const settleOutbox = (outcome: OutboxOutcome) => {
       if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
       outboxId = null;
@@ -1677,18 +1732,59 @@ export class SwarmService {
       }
       if (!this.store.canDispatch(session.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state === 'killed') return;
-      rt ??= await this.startDriver(session, member) ?? undefined;
+      const memoryTarget = { kind: 'member' as const, id: member.id, swarmId: session.id };
+      const memoryText = `${member.brief}\n${session.objective}`;
+      // Overlap memory preparation/loading with driver startup. Only warm processes start the boundary
+      // Git snapshot up front; cold starts take the snapshot after `startDriver()` so user edits during
+      // multi-second CLI cold boot are not misreported as first-turn boundary drift (M1).
+      if (rt) {
+        auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+        freshThread = rt.needsPreamble;
+        const loadFresh = rt.needsPreamble || rt.needsMemoryRefresh === true;
+        if (loadFresh && this.deps.brainPrompt) {
+          freshMemoryLoaded = true;
+          memoryAbort = new AbortController();
+          preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+            target: memoryTarget, delivery: exposure, text: memoryText,
+            budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+            hasQuery: true, canWrite: false, signal: memoryAbort.signal,
+          }).catch(() => '');
+        } else {
+          preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+        }
+      } else if (!member.providerSessionId) {
+        // Fresh member start: guaranteed non-resumed (`needsPreamble === true`), so reset before loading opening memory in parallel.
+        freshThread = true;
+        this.deps.brainPrompt?.reset?.(member.id);
+        if (this.deps.brainPrompt) {
+          freshMemoryLoaded = true;
+          memoryAbort = new AbortController();
+          preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+            target: memoryTarget, delivery: exposure, text: memoryText,
+            budget: { kind: 'first' }, hasQuery: true, canWrite: false, signal: memoryAbort.signal,
+          }).catch(() => '');
+        }
+        rt = await this.startDriver(session, member, { skipBrainReset: true }) ?? undefined;
+      } else {
+        // Resuming an existing conversation: prepare memory binding concurrently; if resume falls back to fresh, load below.
+        preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+        rt = await this.startDriver(session, member) ?? undefined;
+      }
       // A kill that began while the driver was starting owns the worktree now.
-      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
+      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') {
+        await abandonPreload();
+        return;
+      }
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
+        await abandonPreload();
         retry = await this.stopForRelaunch(memberId);
         return;
       }
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
-      const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
-      const freshThread = rt.needsPreamble;
+      freshThread = rt.needsPreamble;
+      const prompt = this.composePrompt(session, member, seqs, freshThread);
       this.store.runMutation(() => {
         member.state = 'working';
         member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !seqs.includes(s));
@@ -1700,29 +1796,45 @@ export class SwarmService {
       rt.turnKey = turnKey;
       rt.lastActivity = this.now();
       rt.activeTurnId = null;
-      rt.needsPreamble = false;
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       // The dispatch intent commits with the working marker, before anything reaches the provider.
       outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId: member.id, target: `@${member.name} (${member.cliId})`, dedupeKey: turnKey,
         payload: { cliId: member.cliId, swarmId: session.id, seqs } }) ?? null;
-      await this.store.flushDurable();
-      rt.auditStart = await readTurnGitSnapshot(member.cwd);
-      const exposure: BrainDelivery = {};
       const loadFreshMemory = freshThread || rt.needsMemoryRefresh === true;
-      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
-      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
-        text: `${member.brief}\n${session.objective}`,
-        budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
-        hasQuery: true, canWrite: false,
-      }) : '';
+      if (!auditPromise) {
+        auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+      }
+      if (!freshMemoryLoaded && loadFreshMemory && this.deps.brainPrompt) {
+        freshMemoryLoaded = true;
+        memoryAbort = new AbortController();
+        fallbackMemoryPromise = (preparedBrainPromise ?? Promise.resolve())
+          .then(() =>
+            loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
+              hasQuery: true, canWrite: false, signal: memoryAbort!.signal,
+            }),
+          )
+          .catch(() => '');
+      }
+      const memoryPromise = preloadedMemoryPromise
+        ?? fallbackMemoryPromise
+        ?? (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => '');
+      const [, auditStart, memory] = await Promise.all([
+        this.store.flushDurable(),
+        auditPromise,
+        memoryPromise,
+      ]);
+      rt.auditStart = auditStart;
       if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
+        rollbackFreshMemory();
         settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
         return;
       }
       if (this.runtimeIsStale(member, rt)) {
+        rollbackFreshMemory();
         settleOutbox({ state: 'cancelled', reason: 'ceiling_changed_before_send' });
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1746,6 +1858,7 @@ export class SwarmService {
         }
       }
       const settle = exposure.begin?.();
+      memorySettled = true;
       sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
@@ -1756,6 +1869,7 @@ export class SwarmService {
       if (delivery.status === 'accepted') {
         correction?.accepted();
         recall?.accepted();
+        rt.needsPreamble = false;
         rt.needsMemoryRefresh = false;
         // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
         return;
@@ -1764,7 +1878,7 @@ export class SwarmService {
       timeline.endActiveTurn('failed', delivery.reason);
       if (this.disposed || this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       const lost = delivery.status === 'unknown_acceptance';
-      if (!lost) rt.needsPreamble = freshThread;
+      if (lost) rt.needsPreamble = false;
       this.store.runMutation(() => {
         if (rt.turnKey === turnKey) rt.turnKey = null;
         if (member.state === 'working') member.state = 'waiting';
@@ -1775,6 +1889,7 @@ export class SwarmService {
       });
       this.hostPost(session, `@coordinator [delivery ${lost ? 'unknown' : 'failed'}] @${member.name}：${delivery.reason}${lost ? '（可能已开始执行，宿主不会重发；请先查看 status/diff）' : ''}`);
     } catch (error) {
+      if (!sent) await abandonPreload();
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
@@ -1791,6 +1906,7 @@ export class SwarmService {
       });
       this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);
     } finally {
+      if (freshMemoryLoaded && !memorySettled) rollbackFreshMemory();
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
       if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
@@ -1816,7 +1932,7 @@ export class SwarmService {
       .slice(-MAX_PROMPT_POSTS);
     const board = formatPostsForPrompt(posts);
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
+    return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto', '', this.git.expectsCommits(session))}\n\n${board}` : board;
   }
 
   private readableMemberRoots(swarmIdValue: string): string[] {
@@ -1882,14 +1998,14 @@ export class SwarmService {
   private memberInstructions(session: SwarmSession, member: SwarmMember): string | undefined {
     if (member.roleKind !== 'member') return undefined;
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    return buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto');
+    return buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto', '', this.git.expectsCommits(session));
   }
 
   /**
    * Starts the member's process on the shared resume-or-fresh path: a stored conversation is
    * rejoined; if that fails, the resuming process is stopped and a fresh one opens a new conversation.
    */
-  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime | null> {
+  private async startDriver(session: SwarmSession, member: SwarmMember, opts?: { skipBrainReset?: boolean }): Promise<MemberRuntime | null> {
     const developerInstructions = this.memberInstructions(session, member);
     // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
     const launchId = this.deps.outbox?.begin({ kind: 'cli-launch', agentId: member.id, target: `@${member.name} (${member.cliId})`,
@@ -1930,7 +2046,7 @@ export class SwarmService {
       return null;
     }
     if (started.resumed) started.rt.needsPreamble = false;
-    else this.deps.brainPrompt?.reset?.(member.id);
+    else if (!opts?.skipBrainReset) this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {
       member.providerSessionId = started.sessionId;
       if (member.state === 'stopped') member.state = 'waiting';
@@ -1939,16 +2055,69 @@ export class SwarmService {
     return started.rt;
   }
 
-  /** Tells the coordinator once per distinct refused request, redacted before saving or posting. */
+  private commandScope(swarmIdValue: string): string {
+    return `commands:${this.git.scopeKey(swarmIdValue)}`;
+  }
+
+  /** The person allows this exact command for the whole Workstream. */
+  async trustHeldCommand(memberId: string, requestId: string): Promise<void> {
+    const member = this.store.getMember(memberId);
+    const request = member?.grantRequests?.find((r) => r.id === requestId);
+    const held = this.held.get(requestId);
+    if (!member || !request?.rememberable || held?.memberId !== memberId || !held.command) {
+      throw new OrchestrationError('operation_rejected', '这个请求不能记住，只能放行一次。');
+    }
+    await trustCommand(this.commandScope(member.swarmId), held.command, request.summary);
+  }
+
+  /** Lets waiting requests go on whose command is trusted in `scope` by now, except the one being answered. */
+  releaseTrusted(scope: string, exceptId: string): void {
+    for (const [id, other] of [...this.held]) {
+      if (id === exceptId || !isCommandTrusted(scope, other.command)) continue;
+      const owner = this.store.getMember(other.memberId);
+      if (owner && this.commandScope(owner.swarmId) === scope && owner.grantRequests?.find((r) => r.id === id)?.rememberable) other.settle({ decision: 'accept' });
+    }
+  }
+
+  private releaseHeld(memberId: string, reason: string): void {
+    for (const held of [...this.held.values()]) if (held.memberId === memberId) held.settle({ decision: 'decline', reason });
+  }
+
+  /** Pauses the member's turn on one request until the person answers it or the turn ends. */
+  private holdForPerson(session: SwarmSession, member: SwarmMember, request: AgentRuntimeRequest, reason: string): Promise<AgentRuntimeResponse> {
+    const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
+    return new Promise((resolve) => {
+      const id = this.recordGrantRequest(session, member, facts, request.toolInput, grantKey(facts, request.toolInput) ?? '', reason,
+        request.personOnly !== true && !networkBoundaryProblem(facts, session.memberCeiling?.network === true));
+      const settle = (response: AgentRuntimeResponse) => {
+        if (!this.held.delete(id)) return;
+        request.signal.removeEventListener('abort', onAbort);
+        // `stopRuntime` settles before it stops the process, so a closed or failed store must not throw here.
+        if (!this.store.isReadOnly()) {
+          this.store.runMutation(() => { member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== id); });
+          this.changed(session.id, 'swarm:grant-settled');
+        }
+        resolve(response);
+      };
+      const onAbort = () => settle({ decision: 'decline', reason: 'the turn ended before a decision' });
+      this.held.set(id, { memberId: member.id, command: facts.command, settle });
+      if (request.signal.aborted) onAbort();
+      else request.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /** Shows one waiting request to the person and the coordinator, redacted before saving or posting. */
   private recordGrantRequest(
-    session: SwarmSession, member: SwarmMember, facts: PermissionRequestFacts, toolInput: string, key: string, reason: string,
-  ): void {
-    if (member.grantRequests?.some((r) => r.key === key)) return;
+    session: SwarmSession, member: SwarmMember, facts: PermissionRequestFacts, toolInput: string, key: string, reason: string, repeatable: boolean,
+  ): string {
     const argsSummary = summarizePermissionArgs(facts, toolInput, 260);
     const summary = argsSummary ? `${facts.toolName}: ${argsSummary}` : facts.toolName;
-    const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso() };
-    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-20); });
-    this.hostPost(session, `@coordinator [permission] @${member.name} 的请求被自动拒绝：${request.summary}（${request.reason}）。如确有必要：先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
+    const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso(),
+      // Only a Workstream has a place where the person can take it back.
+      ...(repeatable && facts.command?.trim() && this.git.scopeKey(session.id).startsWith('workstream:') ? { rememberable: true } : {}) };
+    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []).filter((r) => !key || r.key !== key || this.held.has(r.id)), request].slice(-20); });
+    this.hostPost(session, `@coordinator [permission] @${member.name} 暂停等待人批准：${request.summary}（${request.reason}）。人可以在成员卡或活动中心直接处理；也可以先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
+    return request.id;
   }
 
   /**
@@ -2035,6 +2204,7 @@ export class SwarmService {
   }
 
   private onDriverExitBookkeeping(memberId: string, rt: MemberRuntime, reason: string): void {
+    this.releaseHeld(memberId, 'the CLI process exited');
     this.admission.poke();
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
@@ -2059,9 +2229,12 @@ export class SwarmService {
     const questionGuidance = 'Swarm members do not ask the person directly. Post the question to @coordinator on the board with post_message and carry on with what does not depend on it.';
     const member = this.store.getMember(memberId);
     if (!member) return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
+    const session = this.store.getSession(member.swarmId);
+    let ask = this.deps.onMemberRequest && (() => this.deps.onMemberRequest!(member, request));
     if (request.kind !== 'question') {
       const verdict = this.answerApprovalByPolicy(member, request);
-      if (verdict) {
+      if ('hold' in verdict) ask ??= session && (() => this.holdForPerson(session, member, request, verdict.hold));
+      else {
         const accepted = 'decision' in verdict && verdict.decision === 'accept';
         const reason = !accepted && 'reason' in verdict && verdict.reason ? `（${tail(verdict.reason, 200)}）` : '';
         this.timelines.get(member.id)?.apply({
@@ -2071,7 +2244,7 @@ export class SwarmService {
         return verdict;
       }
     }
-    if (this.deps.onMemberRequest) {
+    if (ask) {
       const rt = this.runtime.get(memberId);
       if (rt) {
         rt.pendingRequests += 1;
@@ -2080,7 +2253,7 @@ export class SwarmService {
       }
       let response: AgentRuntimeResponse;
       try {
-        response = await this.deps.onMemberRequest(member, request);
+        response = await ask();
       } catch (error) {
         if (rt) rt.pendingRequests = Math.max(0, rt.pendingRequests - 1);
         this.admission.poke();
@@ -2104,12 +2277,11 @@ export class SwarmService {
   }
 
   /**
-   * The unattended policy answer for one approval request, or null when it must wait for the
-   * person's `onMemberRequest` hook (unreachable with the unattended Swarm settings, kept for
-   * the S2 wiring). Confined writes and the read-only/verification whitelist accept; everything
-   * else declines with guidance the member can adapt to.
+   * The host's answer to one approval request, or `hold` when only the person can give it. Confined
+   * writes, the read-only whitelist and commands the person allowed for the Workstream accept; a hard
+   * boundary or a read-only tier declines with guidance the member can adapt to.
    */
-  private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | null {
+  private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | { hold: string } {
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
     const session = this.store.getSession(member.swarmId);
     // Hard I1/I2 invariants (worktree confinement, host-owned Git steps, no escalation) apply at
@@ -2126,9 +2298,12 @@ export class SwarmService {
     if (request.personOnly) {
       // Only the person answers this exact request (e.g. a tool that needs their interaction): no
       // tier, allowlist or earlier same-key grant stands in for that answer.
-      if (this.deps.onMemberRequest) return null;
+      if (this.deps.onMemberRequest || (session && member.roleKind === 'member' && tier !== 'read-only')) return { hold: PERSON_ONLY_REASON };
       return { decision: 'decline', reason: 'Not answered for Swarm members: only the person can answer this request, and nobody is attending this member. Do it another way, or ask @coordinator on the board.' };
     }
+    // The network switch wins over a remembered command: with it off the person is asked again.
+    if (session && tier !== 'read-only' && isCommandTrusted(this.commandScope(session.id), facts.command)
+      && !networkBoundaryProblem(facts, session.memberCeiling?.network === true)) return { decision: 'accept' };
     const key = grantKey(facts, request.toolInput);
     if (key && tier !== 'read-only' && member.grants?.includes(key)) {
       this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });
@@ -2139,14 +2314,13 @@ export class SwarmService {
       return { decision: 'accept' };
     }
     if (session && tier === 'autonomous') {
-      // Autonomous members: known worktree tools run; unknown external tools or disabled network are
-      // refused and may be granted once by the person.
+      // Autonomous members: known worktree tools run; unknown external tools or disabled network wait
+      // for the person.
       const problem = autonomyProblem(facts, { ...this.boundaryScope(session, member), network: memberNetwork(session, member) });
       if (!problem) return { decision: 'accept' };
+      if (key !== null && member.roleKind === 'member') return { hold: problem };
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
-      const grantable = key !== null && member.roleKind === 'member';
-      if (grantable) this.recordGrantRequest(session, member, facts, request.toolInput, key, problem);
-      return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}.${grantable ? ' The coordinator can ask the person to grant it once; carry on with the rest meanwhile.' : ' Do it another way inside your own worktree, or ask @coordinator on the board.'}` };
+      return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
     }
     const decision = evaluatePermissionRequest(facts, {
       settings: SWARM_PERMISSION_SETTINGS,
@@ -2158,15 +2332,10 @@ export class SwarmService {
       blockedInstruction: 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
     });
     if (decision.decision === 'allow') return { decision: 'accept' };
-    if (decision.decision === 'deny') {
-      // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
-      console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
-      // A read-only tier (the member's own flag or the coordinator's ceiling) never queues a write grant.
-      if (session && member.roleKind === 'member' && tier !== 'read-only' && key) {
-        this.recordGrantRequest(session, member, facts, request.toolInput, key, decision.reason);
-      }
-      return { decision: 'decline', reason: decision.guidance ?? decision.reason };
-    }
-    return null;
+    // A read-only tier (the member's own flag or the coordinator's ceiling) never waits for a write grant.
+    if (session && member.roleKind === 'member' && tier !== 'read-only' && key) return { hold: decision.reason };
+    // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
+    console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
+    return { decision: 'decline', reason: ('guidance' in decision && decision.guidance) || decision.reason };
   }
 }

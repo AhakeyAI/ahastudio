@@ -24,7 +24,9 @@
     "dist/vad/**/*",
     "dist/voice-id/**/*",
     "dist-electron/terminal-daemon/windows-pipe-acl.ps1",
-    "dist-electron/agent/agent-hook-relay.cjs"
+    "dist-electron/agent/agent-hook-relay.cjs",
+    "dist-electron/orchestration/aha-job-launcher.exe",
+    "dist-electron/orchestration/aha-job-launcher.cs"
   ],
   "mac": {
     "target": [

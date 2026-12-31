@@ -2,8 +2,10 @@ import { BROWSER_TOOLS, browserTools } from './browser/agent-tools.js';
 import type { AgentPreview } from './browser/agent-preview.js';
 import type { ControlPlaneMount } from './agent-runtime/control-plane.js';
 import { registerBrowser } from './ipc/browser.js';
-import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
+import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, net, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
+import { WorkstreamDeliveries } from './workstream/workstream-deliveries.js';
+import { PersonTrust, installPersonTrust } from './shared/person-trust.js';
 import { randomUUID } from 'node:crypto';
 import { LiveCommandOutputs } from './orchestration/worker-timeline.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -19,7 +21,8 @@ import { appWindowSenderPolicy, createIpcGuard, mainWindowSenderPolicy, stopStat
 import { PERSISTENCE_FATAL_CHANNEL, registerDiagnosticsIpc, type PersistenceFatalState } from './ipc/diagnostics.js';
 import { CrashBreadcrumbs, recordCrashBreadcrumb, setCrashBreadcrumbs } from './diagnostics/crash-breadcrumbs.js';
 import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger } from './diagnostics/runtime-logger.js';
-import { registerSecretProvider } from './diagnostics/redaction.js';
+import { redactText, registerSecretProvider } from './diagnostics/redaction.js';
+import { plainText } from './forge/forge-log-extractor.js';
 import {
   PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, requireWithinDeadline,
   resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
@@ -34,7 +37,7 @@ import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
-import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
+import { notifyGitRefresh, onGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
 import { registerAppUpdateIpc } from './ipc/app-update.js';
@@ -70,9 +73,17 @@ import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerWidgetsIpc } from './ipc/widgets.js';
 import { WIDGET_SCHEME } from './widgets/widget-frame.js';
 import { WidgetFrames } from './widgets/widget-frames.js';
-import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_READ, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
-import { WidgetStore } from './widgets/widget-store.js';
+import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
+import { isWorkstreamWidget, WidgetStore } from './widgets/widget-store.js';
+import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
+import { createForgeIssueLinks, createForgeService, createForgeWatch } from './forge-host.js';
+import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
+import { fetchRepositories, openCheckout, openIssueCheckout } from './forge/forge-checkout.js';
+import { issueUrl, parseIssueUrl, unique as uniqueIssues } from './forge/forge-issues.js';
+import type { ForgeLinkOwner } from './forge/forge-types.js';
+import { findPlaces, sharesCheckout } from './forge/forge-places.js';
+import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
@@ -85,6 +96,7 @@ import type { CodexModelOption } from './orchestration/codex-catalog.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
+import { cliSkillStatus } from './local-tools/cli-skills.js';
 import { setLocalCliEnvProvider } from './local-cli.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { registerOnboardingIpc } from './ipc/onboarding.js';
@@ -264,6 +276,7 @@ let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
 let disposeLocalTools: (() => void) | null = null;
 let disposeAppUpdate: (() => void) | null = null;
+let disposeForge: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopPlatform: (() => Promise<void>) | undefined;
 let startup: Promise<void> | undefined;
@@ -776,15 +789,20 @@ async function startApp() {
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
 
-  const setup = new WorktreeSetup(db, async (message, detail, action) => {
+  const setup = new WorktreeSetup(db, async (message, detail, action, { always, signal }) => {
+    // Interrupted spawns resume before the window is up; refusing them there would retire the agent.
+    for (let waited = 0; !ipcCtx.liveWindow() && waited < 60_000 && !signal.aborted; waited += 250) await new Promise((resolve) => setTimeout(resolve, 250));
     const win = ipcCtx.liveWindow();
-    if (!win) return false;
+    if (!win || signal.aborted) return false;
     const answer = await dialog.showMessageBox(win, {
-      type: 'warning', message, detail, buttons: ['取消', action], defaultId: 0, cancelId: 0,
+      type: 'warning', message, detail, buttons: ['取消', action, ...(always ? [always] : [])], defaultId: 0, cancelId: 0, signal,
     });
-    return answer.response === 1;
+    return answer.response === 2 ? 'always' : answer.response === 1;
   });
   installWorktreeSetup(setup);
+  const trust = new PersonTrust(db);
+  await trust.load();
+  installPersonTrust(trust);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
   resetPtyWatches = shellPtyCtrl.resetWatches;
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
@@ -979,16 +997,23 @@ async function startApp() {
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
   let rememberDriverModels: ((cliId: string, models: CodexModelOption[]) => void) | null = null;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
-    storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
+    storage: db, global: () => swarmSettings().agentModels, globalSkills: () => swarmSettings().taskSkills, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
     cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });
   await agentModels.load();
   const objectives = new WorkstreamObjectives(db);
+  const deliveries = new WorkstreamDeliveries(db);
+  await deliveries.load();
   await objectives.load();
+  // GitHub is set up later, with the conversations its tools belong to.
+  let mergedPullRequest: NonNullable<ConstructorParameters<typeof WorkstreamService>[0]['mergedPullRequest']> = async () => null;
   const workstreamService = new WorkstreamService({
+    mergedPullRequest: (workstreamId, repoRootPath) => mergedPullRequest(workstreamId, repoRootPath),
     agentModels,
     objectives,
+    deliveries,
+    saveTemplate: (input) => db.saveWorkstreamTemplate(input),
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
@@ -1158,14 +1183,18 @@ async function startApp() {
   brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
   controlPlane.useReceipts(deliveryLedger.receipts());
-  // HTML widgets of the person's own conversations; independent of memory and auto-teaming.
+  // HTML widgets of the person's own conversations and Workstreams; independent of memory and auto-teaming.
   const widgetsEnabled = () => swarmSettings().htmlWidgetsEnabled !== false;
   const canvasEnabled = () => widgetsEnabled() && swarmSettings().widgetCanvasEnabled !== false;
   const openConversation = (sessionId: string) => agentSessions.list().find((info) => info.id === sessionId && info.status !== 'closed');
   const widgetEvent = (event: unknown) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('widgets:event', event); };
-  const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)));
-  const widgetFrames = new WidgetFrames(widgetStore, widgetEvent);
+  const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)), (id) => Boolean(workstreamStore.getWorkstream(id)));
+  const widgetFrames = new WidgetFrames(widgetStore, widgetEvent, createWidgetWorkspace(workstreamService));
   widgetStore.onChange(widgetEvent);
+  const offWidgetWorkspaces = workstreamStore.onChanged((id, reason) => {
+    if (reason === 'workstream:deleted') void widgetStore.removeWorkstream(id).catch((error) => console.warn('[widgets] a deleted Workstream kept its widgets:', error));
+    else widgetFrames.workspaceChanged(id);
+  });
   const widgets = createWidgetMcp({
     store: widgetStore, frames: widgetFrames, enabled: widgetsEnabled,
     conversation: (sessionId, workstreamId) => {
@@ -1173,13 +1202,82 @@ async function startApp() {
       if (!info || info.sessionRole === 'member') return false;
       return workstreamId ? info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId : info.sessionRole !== 'orchestrator';
     },
+    orchestrates: (sessionId) => workstreamOfSession(sessionId),
+    online: (sessionId) => {
+      const info = openConversation(sessionId);
+      if (!info) return false;
+      if (info.capabilities.network) return info.network || info.permission.permissionMode === 'full-access';
+      // A CLI without its own switch: an Orchestrator follows the person's choice for its Workstream.
+      const orchestrated = workstreamOfSession(sessionId);
+      return orchestrated ? workstreamStore.getWorkstream(orchestrated)?.autonomy.memberCeiling.network === true : true;
+    },
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
+  });
+  const forge = createForgeService(db);
+  /** Views showing GitHub data read it again. */
+  const forgeChanged = () => {
+    for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
+  };
+  const forgeOwnerExists = (owner: ForgeLinkOwner) => {
+    const id = owner.slice(owner.indexOf(':') + 1);
+    return owner.startsWith('session:') ? Boolean(openConversation(id)) : Boolean(workstreamStore.getWorkstream(id));
+  };
+  const forgeIssues = createForgeIssueLinks(db, forgeOwnerExists);
+  const forgeWatch = createForgeWatch(db, forge, {
+    exists: forgeOwnerExists,
+    conversations: () => agentSessions.list().filter((info) => info.status !== 'closed').map(({ id, cwd, sessionRole }) =>
+      ({ id, cwd, plain: sessionRole !== 'orchestrator' && sessionRole !== 'member' })),
+    awake: () => BrowserWindow.getFocusedWindow() !== null && net.isOnline(),
+    changed: (links) => {
+      const win = ipcCtx.liveWindow();
+      if (win && !win.webContents.isDestroyed()) win.webContents.send('forge:links-changed', links);
+      for (const [owner, { pullRequest }] of Object.entries(links)) {
+        if (!pullRequest || !owner.startsWith('workstream:')) continue;
+        const id = owner.slice('workstream:'.length);
+        workstreamService.notePullRequest(id, pullRequest);
+        if (pullRequest.state === 'merged') void workstreamService.git.settleMergedPullRequest(id).catch((error) => console.warn('[forge] a merged pull request was not recorded:', error));
+      }
+    },
+  });
+  mergedPullRequest = async (workstreamId, repoRootPath) => {
+    const ref = forgeWatch.reference(`workstream:${workstreamId}`);
+    return ref ? forge.mergedPullRequest(ref, repoRootPath) : null;
+  };
+  const forgetForgeLink = (owner: ForgeLinkOwner) =>
+    void Promise.all([forgeWatch.forget(owner), forgeIssues.forget(owner)]).catch((error) => console.warn('[forge] a deleted conversation or Workstream kept its GitHub links:', error));
+  const offForgeWorkstreams = workstreamStore.onChanged((id, reason) => { if (reason === 'workstream:deleted') forgetForgeLink(`workstream:${id}`); });
+  // Plain conversations and Orchestrators submit pull requests when the person asks; the host checks who asked.
+  const pullRequests = createForgeMcp({
+    service: forge, secrets: () => forge.secrets(),
+    conversation: (sessionId, workstreamId) => {
+      const info = openConversation(sessionId);
+      if (!info || info.sessionRole === 'member') return null;
+      if (workstreamId ? info.sessionRole !== 'orchestrator' || info.workstreamId !== workstreamId : info.sessionRole === 'orchestrator') return null;
+      return { cwd: info.cwd, readOnly: info.permission.readOnly };
+    },
+    delivery: (workstreamId) => workstreamService.git.pullRequestSource(workstreamId),
+    turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
+    issues: (owner) => uniqueIssues([
+      ...forgeIssues.of(owner),
+      ...(owner.startsWith('workstream:') ? workstreamService.tasks.listTasks(owner.slice('workstream:'.length), { statuses: ['in_review', 'done'] }) : [])
+        // One that already has its pull request was named there.
+        .filter(({ links }) => !links.some((link) => link.kind === 'pr'))
+        .flatMap(({ links }) => links.flatMap((link) => (link.kind === 'url' && parseIssueUrl(link.url)) || [])),
+    ]).slice(0, 20),
+    // GitHub's lookup by branch may miss a pull request created a moment ago.
+    created: (owner, ref, { url, title }, issues) => {
+      if (owner.startsWith('workstream:')) workstreamService.notePullRequest(owner.slice('workstream:'.length), { url, title, state: 'open' }, true, issues.map(issueUrl));
+      void forgeIssues.forget(owner, issues).catch((error) => console.warn('[forge] the issues of a conversation were not updated:', error));
+      void forgeWatch.link(owner, ref).catch((error) => console.warn('[forge] a created pull request was not linked:', error));
+      forgeChanged();
+      setTimeout(forgeChanged, 4_000).unref();
+    },
   });
   let preview: AgentPreview | undefined;
   const agentBrowserEnabled = () => swarmSettings().agentBrowserEnabled !== false;
   const conversationTools = <C>(mount: ControlPlaneMount<C>) =>
-    browserTools(widgets.extend(mount), (caller) => agentBrowserEnabled() ? widgets.sessionOf(caller) : null, async (id, call, signal) =>
-      preview ? preview.call(id, call, signal) : { status: 'unavailable' });
+    pullRequests.extend(browserTools(widgets.extend(mount), (caller) => agentBrowserEnabled() ? widgets.sessionOf(caller) : null, async (id, call, signal) =>
+      preview ? preview.call(id, call, signal) : { status: 'unavailable' }));
   controlPlane.mount(brain.extend(conversationTools(swarmControlMount(swarmService))));
   controlPlane.mount(brain.extend(conversationTools(workstreamControlMount(workstreamService))));
   // Plain conversations get project memory on its own plane, without any coordination tools.
@@ -1213,7 +1311,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -1224,7 +1322,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
@@ -1234,8 +1332,8 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      // Memory and widgets are optional: a missing tool never blocks a plain conversation, but warm one briefly before Turn 1.
-      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : widgetsEnabled() ? WIDGET_READ : 'BrowserOpen', approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
+      // These tools are optional: a missing one never blocks a plain conversation, but warm one briefly before Turn 1.
+      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : PULL_REQUEST_CHECK, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -1298,7 +1396,7 @@ async function startApp() {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)) + widgetRules(),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)) + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
@@ -1332,15 +1430,17 @@ async function startApp() {
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
-    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()) + widgetRules(),
-    // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
-    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) &&
-      (memoryEnabled() || widgetsEnabled() || agentBrowserEnabled()),
+    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()) + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
+    // Same guard as the lobby: without the endpoint or node the conversation simply runs without these tools.
+    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()),
     brainMemory: memoryEnabled,
-    brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules(),
+    brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
     turnNote: (sessionId) => (widgets.errorNote(sessionId) ?? '') + (preview?.note(sessionId) ?? '') || null,
     onStopInteraction: (sessionId) => preview?.end(sessionId),
-    onSessionRemoved: (sessionId) => { void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error)); },
+    onSessionRemoved: (sessionId) => {
+      void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error));
+      forgetForgeLink(`session:${sessionId}`);
+    },
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1365,6 +1465,8 @@ async function startApp() {
     },
   });
   void widgetStore.sweep().catch((error) => console.warn('[widgets] sweep failed:', error));
+  void forgeIssues.load().catch((error) => console.warn('[forge] the issues of conversations were not read:', error));
+  void forgeWatch.load().then(() => forgeWatch.tick()).catch((error) => console.warn('[forge] pull request links were not read:', error));
   protocol.handle(WIDGET_SCHEME, (request) => widgetFrames.page(request.url));
   const browser = registerBrowser({
     window: () => mainWindow,
@@ -1485,12 +1587,12 @@ async function startApp() {
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
       workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
-      const info = await agentSessions.createReady({
+      const info = await agentSessions.createOptimistic({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         ...agentModels.coordinator(ws.id, orchestrator?.cliId ?? 'codex'),
-        title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
+        title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator' as const,
       });
       workstreamService.restoreOrchestratorSession(ws.id, info.id);
       return info.id;
@@ -1569,7 +1671,7 @@ async function startApp() {
   ipcCtx.workstreamService = workstreamService;
   const confirmCanvasRemoval = async (sessions: string[], wholeWorkstream = false) => {
     await widgetStore.settled();
-    const pins = sessions.flatMap((id) => widgetStore.list(id)).filter((r) => r.pinned);
+    const pins = sessions.flatMap((id) => widgetStore.list(id)).filter((r) => r.pinned && !isWorkstreamWidget(r));
     if (!pins.length) return true;
     const win = ipcCtx.liveWindow();
     if (!win) return false;
@@ -1607,6 +1709,9 @@ async function startApp() {
       const repo = await inspectGitRepo(path);
       return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
     },
+    skillStatus: (cliId, skill) => cliSkillStatus(cliId, skill, {
+      env: { ...process.env, ...safeCliEnvOverlay(getCliEnv(normalizeDriverId(cliId))) },
+    }),
     defaultOrchestratorCli: () => {
       const chosen = agentModels.global().coordinator?.cliId;
       return chosen && canServeAsOrchestrator(chosen) && swarmAvailableClis().includes(chosen) ? chosen : defaultOrchestratorCli();
@@ -1648,6 +1753,7 @@ async function startApp() {
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
   const codexCatalog = createCodexCatalog();
+  codexCatalog.seedModels(agentSessions.providerModelList('codex'));
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   let piModelsProbe: Promise<CodexModelOption[]> | null = null;
@@ -1656,6 +1762,7 @@ async function startApp() {
     confirmClose: (sessionId) => confirmCanvasRemoval([sessionId]),
     catalog: codexCatalog,
     drivers: driverRegistry,
+    isDriverInstalled: (provider) => driverRegistry.has(provider) && localTools.get(provider).launch !== null,
     runtimeCwd: () => resolveRuntimeCwd(workspace, app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
       return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));
@@ -1934,7 +2041,7 @@ async function startApp() {
     enabled: widgetsEnabled, canvasEnabled, store: widgetStore, frames: widgetFrames,
     window: () => ipcCtx.liveWindow() ?? null,
     share: async (record, version, png) => {
-      const id = openConversation(record.sessionId)?.workstreamId;
+      const id = isWorkstreamWidget(record) ? record.workstreamId : record.sessionId === null ? undefined : openConversation(record.sessionId)?.workstreamId;
       if (!id || !workstreamService) throw Error('Missing owning Workstream');
       workstreamService.store.assertWritable(id);
       const path = 'canvas/' + (record.name.replace(/[^\p{L}\p{N}_-]/gu, '_').slice(0, 36) || 'canvas') + '-v' + version + '-' + Date.now() + '.png';
@@ -1945,6 +2052,7 @@ async function startApp() {
       return path;
     },
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
+    workstreamOf: (sessionId) => openConversation(sessionId)?.workstreamId ?? null,
   });
   const stopReceiptRetention = deliveryLedger.startRetention();
   const swarmIdleSweep = setInterval(() => {
@@ -1974,6 +2082,7 @@ async function startApp() {
     disposeWidgets();
     offBrowserSettings();
     preview?.revoke();
+    offWidgetWorkspaces();
     widgetFrames.closeAll();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
@@ -2177,6 +2286,43 @@ async function startApp() {
     taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
+  const disposeForgeIpc = registerForgeIpc({
+    service: forge, watch: forgeWatch,
+    places: (repos) => findPlaces(repos, [
+      ...agentSessions.list().filter((info) => info.status !== 'closed' && info.sessionRole !== 'orchestrator' && info.sessionRole !== 'member')
+        .map((info) => ({ owner: `session:${info.id}` as const, cwds: [info.cwd] })),
+      ...workstreamStore.listWorkstreams().filter((ws) => ws.status !== 'archived')
+        .map((ws) => ({ owner: `workstream:${ws.id}` as const, cwds: ws.repos.map((repo) => repo.rootPath) })),
+    ]),
+    fixSource: async (owner) => {
+      const id = owner.slice(owner.indexOf(':') + 1);
+      if (owner.startsWith('workstream:')) return workstreamService.git.pullRequestSource(id);
+      const info = openConversation(id);
+      if (!info) return { problem: '这个对话已经不存在。' };
+      const working = agentSessions.list().filter((other) => other.status === 'running' || other.status === 'starting' || other.handoff).map((other) => other.cwd);
+      return await sharesCheckout(info.cwd, working) ? { problem: '这个目录里有对话正在运行，或已交给终端，等它结束后再推送。' } : { cwd: info.cwd };
+    },
+    openCheckout,
+    repositories: async (folders) => [...new Set((await Promise.all(folders.map((folder) => fetchRepositories(folder).catch((): string[] => [])))).flat())],
+    openIssueCheckout,
+    issueLinks: forgeIssues,
+    exists: forgeOwnerExists,
+    importTask: async (workstreamId, { repo, number, title, url }, notes) => {
+      const repos = workstreamStore.getWorkstream(workstreamId)?.repos ?? [];
+      const known = await Promise.all(repos.map(({ rootPath }) => fetchRepositories(rootPath).catch((): string[] => [])));
+      const repoId = repos.find((_, index) => known[index].includes(repo.toLowerCase()))?.repoId ?? null;
+      const { taskId, created } = await workstreamService.personImportTask(workstreamId, { title: redactText(plainText(title)), notes, url, repoId, label: `Issue ${repo}#${number}` });
+      return { taskId, created, note: created && !repoId ? '这个 Workstream 里没有 Issue 所在的仓库' : null };
+    },
+    redact: redactText,
+    isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+    isAppWindow: isAppWindowSender,
+    credentialsChanged: () => { forgeWatch.reset(); forgeChanged(); },
+  });
+  // How often each one is really read is up to the watch; this only asks it.
+  const forgeTicks = setInterval(() => void forgeWatch.tick(), 5_000);
+  const offForgeRefresh = onGitRefresh(() => forgeWatch.nudge());
+  disposeForge = () => { clearInterval(forgeTicks); offForgeRefresh(); offForgeWorkstreams(); disposeForgeIpc(); forge.dispose(); };
   registerOnboardingIpc({
     host: onboarding,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
@@ -2290,6 +2436,10 @@ async function cleanupLowLevelResources() {
   try {
     disposeAppUpdate?.();
     disposeAppUpdate = null;
+  } catch { /* ignore */ }
+  try {
+    disposeForge?.();
+    disposeForge = null;
   } catch { /* ignore */ }
   try {
     disposeAgentHooks?.();

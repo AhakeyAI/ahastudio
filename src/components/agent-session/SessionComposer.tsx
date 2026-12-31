@@ -52,7 +52,7 @@ import {
 } from './ComposerBanners';
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
-import { useWidgets } from '../../lib/widget-client';
+import { useWidgets, useWorkstreamWidgets } from '../../lib/widget-client';
 import { widgetMention } from '../../lib/widget-bridge';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
@@ -276,6 +276,7 @@ function Chip({ icon, children, title }: { icon: ReactNode; children: ReactNode;
 
 
 export interface SessionComposerProps {
+  newChat?: boolean;
   alive: boolean;
   running: boolean;
   sending: boolean;
@@ -362,6 +363,8 @@ export interface ComposerSlashControl {
   onOpenHistory: () => void;
   /** Set where the conversation can hold widgets (`/widget`). */
   onOpenWidgets?: () => void;
+  /** The Workstream this conversation orchestrates: its panels can be mentioned too. */
+  orchestratorOf?: string | null;
   onRename: (title: string) => Promise<boolean>;
   /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
   onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
@@ -438,8 +441,8 @@ function formatFolderReference(folderPath: string, cwd?: string): string {
   return cleanTarget;
 }
 
-/** The driver's models and (Codex only) the session's skills, loaded once the composer can use them. */
-function useComposerCatalog(
+/** The driver's models and skills, loaded once the composer can use them. */
+export function useComposerCatalog(
   sessionId: string | undefined,
   provider: AgentDriverId | undefined,
   capabilities: AgentDriverCapabilities,
@@ -448,13 +451,32 @@ function useComposerCatalog(
   const [models, setModels] = useState<CodexModelOption[]>([]);
   const [skills, setSkills] = useState<CodexSkillOption[] | null>(capabilities.skills ? null : []);
   const { models: listsModels, skills: hasSkills } = capabilities;
+  const catalogKey = sessionId ? `${sessionId}:${provider ?? ''}` : null;
+  const activeCatalogKeyRef = useRef<string | null>(catalogKey);
+  activeCatalogKeyRef.current = catalogKey;
+  const syncedIdleKeyRef = useRef<string | null>(null);
+  const inFlightIdleKeyRef = useRef<string | null>(null);
+  const idleSyncEpochRef = useRef(0);
+  const preIdleSkillsLoadedRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setModels([]);
-  }, [sessionId, provider]);
+    setSkills(hasSkills ? null : []);
+    syncedIdleKeyRef.current = null;
+    inFlightIdleKeyRef.current = null;
+    idleSyncEpochRef.current += 1;
+    preIdleSkillsLoadedRef.current = false;
+  }, [sessionId, provider, hasSkills]);
   useEffect(() => {
     if (!sessionId || !listsModels) return;
     let live = true;
-    void codexCatalogClient.sessionModels(sessionId, provider).then((list) => {
+    void codexCatalogClient.sessionModels(sessionId, provider, { status: sessionStatus }).then((list) => {
       if (live && (list.length > 0 || sessionStatus === 'idle' || !provider || provider === 'codex')) {
         setModels(list);
       }
@@ -463,22 +485,73 @@ function useComposerCatalog(
       live = false;
     };
   }, [sessionId, provider, listsModels, sessionStatus]);
-  const loadSkills = useMemo(() => () => {
+  // Non-Codex drivers (e.g. Claude, ACP) enrich skills from live commands once the process first
+  // reaches idle. Sync at most once per live process with `force=false` so subsequent
+  // `running -> idle` transitions never re-trigger plugin CLIs and the 60s plugin cache stays warm.
+  // Only lock `syncedIdleKeyRef` after a successful resolve (so transient failures can retry), and
+  // reset on `starting` / `suspended` so relaunched or reclaimed processes resync on their next idle.
+  useEffect(() => {
+    if (!sessionId || !hasSkills || !provider || provider === 'codex') return;
+    const idleKey = `${sessionId}:${provider}`;
+    if (sessionStatus === 'starting' || sessionStatus === 'suspended') {
+      const hadIdleSync = syncedIdleKeyRef.current === idleKey || inFlightIdleKeyRef.current === idleKey;
+      syncedIdleKeyRef.current = null;
+      inFlightIdleKeyRef.current = null;
+      idleSyncEpochRef.current += 1;
+      if (hadIdleSync) {
+        // Bust the 60s renderer cache so the next idle reads the relaunched process's live commands.
+        codexCatalogClient.invalidateSkills(sessionId);
+      }
+      return;
+    }
+    if (sessionStatus !== 'idle') return;
+    if (syncedIdleKeyRef.current === idleKey || inFlightIdleKeyRef.current === idleKey) return;
+    inFlightIdleKeyRef.current = idleKey;
+    const epoch = idleSyncEpochRef.current;
+    if (preIdleSkillsLoadedRef.current) {
+      preIdleSkillsLoadedRef.current = false;
+      codexCatalogClient.invalidateSkills(sessionId);
+    }
+    void codexCatalogClient.skills(sessionId, false).then((list) => {
+      if (idleSyncEpochRef.current !== epoch) return;
+      if (inFlightIdleKeyRef.current === idleKey) inFlightIdleKeyRef.current = null;
+      if (mountedRef.current && activeCatalogKeyRef.current === idleKey) {
+        syncedIdleKeyRef.current = idleKey;
+        setSkills(list);
+      }
+    }, () => {
+      codexCatalogClient.invalidateSkills(sessionId);
+      if (idleSyncEpochRef.current !== epoch) return;
+      if (inFlightIdleKeyRef.current === idleKey) inFlightIdleKeyRef.current = null;
+    });
+  }, [sessionId, provider, hasSkills, sessionStatus]);
+  const loadSkills = useMemo(() => (force = false) => {
     if (!sessionId) return;
     if (!hasSkills) return setSkills([]);
-    void codexCatalogClient.skills(sessionId).then(setSkills, () => setSkills([]));
-  }, [sessionId, hasSkills]);
+    const key = `${sessionId}:${provider ?? ''}`;
+    if (provider && provider !== 'codex' && syncedIdleKeyRef.current !== key) {
+      preIdleSkillsLoadedRef.current = true;
+    }
+    if (force) codexCatalogClient.invalidateSkills(sessionId);
+    void codexCatalogClient.skills(sessionId, force).then(
+      (list) => { if (mountedRef.current && activeCatalogKeyRef.current === key) setSkills(list); },
+      () => {
+        codexCatalogClient.invalidateSkills(sessionId);
+        if (mountedRef.current && activeCatalogKeyRef.current === key) setSkills([]);
+      },
+    );
+  }, [sessionId, provider, hasSkills]);
   // A driver that started its process after the composer mounted lists its models only then.
   const reloadModels = useCallback(async (): Promise<CodexModelOption[]> => {
     if (!sessionId || !listsModels) return [];
     try {
-      const list = await codexCatalogClient.sessionModels(sessionId, provider);
+      const list = await codexCatalogClient.sessionModels(sessionId, provider, { status: sessionStatus, force: true });
       setModels(list);
       return list;
     } catch {
       return [];
     }
-  }, [sessionId, provider, listsModels]);
+  }, [sessionId, provider, listsModels, sessionStatus]);
   return { models, skills, loadSkills, reloadModels };
 }
 
@@ -661,7 +734,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     return () => clearTimeout(timer);
   }, [toolbar?.sessionId, trigger?.kind, trigger?.query, brainDraft]);
 
-  const widgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
+  const ownWidgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
+  const keptWidgets = useWorkstreamWidgets(slash?.onOpenWidgets ? slash.orchestratorOf ?? null : null);
+  const widgets = useMemo(() => [...new Map([...ownWidgets, ...(keptWidgets ?? [])].map((one) => [one.id, one])).values()], [ownWidgets, keptWidgets]);
   const suggestions = useMemo<ComposerSuggestion[]>(() => {
     if (!trigger || brainArguments) return [];
     if (trigger.kind === 'slash') {
@@ -699,7 +774,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       }));
     }
     if (trigger.kind === 'skill') {
-      return searchSkills(catalog.skills ?? [], trigger.query, 16).map((skill) => ({
+      return searchSkills(catalog.skills ?? [], trigger.query, 24).map((skill) => ({
         kind: 'skill' as const,
         id: `skill:${skill.path}`,
         skill,
@@ -756,7 +831,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const hasDraftContent = Boolean(draft.trim() || count > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
-  const placeholder = canSteer
+  const placeholder = props.newChat
+    ? '描述任务或提出问题，输入 @ 引用文件'
+    : canSteer
     ? (blocked ? '要改变当前方向，点「立即引导」' : 'Enter 留到下一轮；要改变当前方向，点「立即引导」')
     : props.direct
     ? (queueing ? '正在工作，现在发送会排队，本轮结束后自动发出' : props.running ? '正在工作，可以先写好下一条' : props.resumable ? '发送消息会恢复这个会话' : toolbar ? `给助手发消息，/ 斜杠命令，${capabilities.skills ? '$ 选技能，' : ''}@ 引用文件` : '给助手发消息')
@@ -1437,7 +1514,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   }}
                 />
                 {capabilities.plugins && (
-                  <ComposerCatalogPanel sessionId={toolbar.sessionId} onNotify={toolbar.onNotify} onUseSkill={useSkill} />
+                  <ComposerCatalogPanel
+                    sessionId={toolbar.sessionId}
+                    provider={toolbar.provider}
+                    onNotify={toolbar.onNotify}
+                    onUseSkill={useSkill}
+                    onSkillsChanged={() => catalog.loadSkills(true)}
+                  />
                 )}
                 {policyControl}
               </div>

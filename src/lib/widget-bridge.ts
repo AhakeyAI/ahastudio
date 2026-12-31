@@ -14,6 +14,7 @@ const PRESENCE_MAX = 4 * 1024;
 const RUN_VALUE_MAX = 1024 * 1024;
 const OPS_MAX = 10_000;
 const ID_MAX = 64;
+const DOC_PATH_MAX = 512;
 
 export type WidgetMessage =
   | { kind: 'ready' }
@@ -23,7 +24,9 @@ export type WidgetMessage =
   | { kind: 'answer'; id: string; ok: false; error: string }
   | { kind: 'change'; id: string; ops: unknown[]; revision: number }
   | { kind: 'send' | 'fill'; id: string; json: string; revision: number }
-  | { kind: 'presence-set'; json: string };
+  | { kind: 'presence-set'; json: string }
+  | { kind: 'workspace'; id: string; watch: boolean }
+  | { kind: 'workspace-doc'; id: string; path: string };
 
 const isId = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= ID_MAX;
 const isRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -78,6 +81,12 @@ export function widgetMessage(data: unknown): WidgetMessage | null {
     case 'presence-set':
       return typeof message.json === 'string' && message.json.length <= PRESENCE_MAX && isJson(message.json)
         ? { kind: 'presence-set', json: message.json }
+        : null;
+    case 'workspace':
+      return isId(message.id) && typeof message.watch === 'boolean' ? { kind: 'workspace', id: message.id, watch: message.watch } : null;
+    case 'workspace-doc':
+      return isId(message.id) && typeof message.path === 'string' && message.path.length <= DOC_PATH_MAX
+        ? { kind: 'workspace-doc', id: message.id, path: message.path }
         : null;
     default: return null;
   }

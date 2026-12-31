@@ -1,9 +1,10 @@
 import {
-  AgentModelConflict, agentModelGuidance, applyModelFallback, effectiveAgentModel, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
-  customKindOfRole, isCustomTaskKindId, TASK_KIND_LABELS, TASK_KINDS, taskModelRole, withoutUnknownKinds,
-  type AgentModelRequest, type AgentModelRole, type AgentModelSettings, type EffectiveAgentModel, type ResolvedAgentModel,
-  type BuiltInTaskKind, type CustomTaskKind, type CustomTaskKindId, type TaskKind, type TaskModelRole,
+  AgentModelConflict, agentModelGuidance, applyModelFallback, effectiveAgentModel, effectiveTaskSkill, effortProblem, normalizeAgentModelSettings, normalizeWorkstreamTaskSkills, parseAgentModelSetting, parseTaskSkillBinding, resolveAgentModel,
+  customKindOfRole, isCustomTaskKindId, isTaskModelRole, TASK_KIND_LABELS, TASK_KINDS, taskModelRole, withoutUnknownKinds, withoutUnknownKindSkills,
+  type AgentModelRequest, type AgentModelRole, type AgentModelSettings, type EffectiveAgentModel, type EffectiveTaskSkill, type GlobalTaskSkillSettings, type ResolvedAgentModel,
+  type BuiltInTaskKind, type CustomTaskKind, type CustomTaskKindId, type TaskKind, type TaskModelRole, type TaskSkillSettings,
 } from '../agent-runtime/model-settings.js';
+import { parseSkillBinding } from '../agent-runtime/skill-bundle.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { WorkstreamError } from './workstream-types.js';
 
@@ -40,6 +41,8 @@ export interface WorkstreamAgentModelsDeps {
   storage: AgentModelStorage;
   /** The global defaults (app settings). */
   global: () => AgentModelSettings | undefined;
+  /** Global SKILL.md bindings per task role (app settings). */
+  globalSkills?: () => GlobalTaskSkillSettings | undefined;
   /** The kinds of work the person added (app settings). */
   customKinds?: () => readonly CustomTaskKind[] | undefined;
   /** The CLI's own model list as last reported, empty when it never was. */
@@ -56,8 +59,11 @@ export interface WorkstreamAgentModelsDeps {
  */
 export class WorkstreamAgentModels {
   private readonly overrides = new Map<string, AgentModelSettings>();
+  private readonly skillOverrides = new Map<string, TaskSkillSettings>();
   /** The kind each task agent was started for, per Workstream; a later handoff is checked against it. */
   private readonly kinds = new Map<string, Record<string, TaskKind>>();
+  /** The bound skill ref each task agent was started with, so handoffs and restarts keep the same SOP. */
+  private readonly agentSkills = new Map<string, Record<string, string>>();
   private readonly controls = new Map<string, Record<string, AgentControl>>();
   private writes: Promise<unknown> = Promise.resolve();
 
@@ -67,9 +73,19 @@ export class WorkstreamAgentModels {
     for (const { workstreamId, settings } of await this.deps.storage.readAgentModels()) {
       const parsed = normalizeAgentModelSettings(settings);
       if (parsed) this.overrides.set(workstreamId, parsed);
+      const rawSkills = settings && typeof settings === 'object' ? (settings as { taskSkills?: unknown }).taskSkills : null;
+      const parsedSkills = normalizeWorkstreamTaskSkills(rawSkills);
+      if (parsedSkills) this.skillOverrides.set(workstreamId, parsedSkills);
       const stored = settings && typeof settings === 'object' ? (settings as { agentKinds?: unknown }).agentKinds : null;
       const kinds = Object.entries(stored && typeof stored === 'object' ? stored : {}).filter(([, kind]) => TASK_KINDS.includes(kind) || isCustomTaskKindId(kind));
       if (kinds.length) this.kinds.set(workstreamId, Object.fromEntries(kinds));
+      const storedAgentSkills = settings && typeof settings === 'object' ? (settings as { agentSkills?: unknown }).agentSkills : null;
+      const agentSkills = Object.entries(storedAgentSkills && typeof storedAgentSkills === 'object' ? storedAgentSkills : {})
+        .flatMap(([id, ref]) => {
+          const parsedRef = parseSkillBinding(ref, { allowPath: true });
+          return parsedRef.ok && parsedRef.skill ? [[id, parsedRef.skill] as const] : [];
+        });
+      if (agentSkills.length) this.agentSkills.set(workstreamId, Object.fromEntries(agentSkills));
       const rawControls = settings && typeof settings === 'object' ? (settings as { agentControls?: unknown }).agentControls : null;
       const controls = Object.entries(rawControls && typeof rawControls === 'object' ? rawControls : {}).flatMap(([id, value]) => {
         const control = parseControl(value);
@@ -80,10 +96,19 @@ export class WorkstreamAgentModels {
   }
 
   private save(
-    workstreamId: string, settings: AgentModelSettings, kinds: Record<string, TaskKind>, controls: Record<string, AgentControl> = this.controls.get(workstreamId) ?? {},
+    workstreamId: string,
+    settings: AgentModelSettings,
+    kinds: Record<string, TaskKind>,
+    controls: Record<string, AgentControl> = this.controls.get(workstreamId) ?? {},
+    skills: TaskSkillSettings = this.skillOverrides.get(workstreamId) ?? {},
+    agentSkills: Record<string, string> = this.agentSkills.get(workstreamId) ?? {},
   ): Promise<unknown> {
     const document = {
-      ...settings, ...(Object.keys(kinds).length ? { agentKinds: kinds } : {}), ...(Object.keys(controls).length ? { agentControls: controls } : {}),
+      ...settings,
+      ...(Object.keys(skills).length ? { taskSkills: skills } : {}),
+      ...(Object.keys(kinds).length ? { agentKinds: kinds } : {}),
+      ...(Object.keys(agentSkills).length ? { agentSkills } : {}),
+      ...(Object.keys(controls).length ? { agentControls: controls } : {}),
     };
     return this.deps.storage.saveAgentModels({ workstreamId, settings: Object.keys(document).length ? document : null });
   }
@@ -95,6 +120,24 @@ export class WorkstreamAgentModels {
     const run = this.writes.then(async () => { await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}); });
     this.writes = run.catch(() => undefined);
     return run;
+  }
+
+  /** Remembers which skill ref a spawned task agent should receive on its fresh thread (and after handoff). */
+  noteSkill(workstreamId: string, agentId: string, skillRef: string): Promise<void> {
+    const parsed = parseSkillBinding(skillRef, { allowPath: true });
+    if (!parsed.ok || !parsed.skill) return Promise.resolve();
+    const next = { ...this.agentSkills.get(workstreamId), [agentId]: parsed.skill };
+    this.agentSkills.set(workstreamId, next);
+    const run = this.writes.then(async () => {
+      await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}, this.controls.get(workstreamId) ?? {}, this.skillOverrides.get(workstreamId) ?? {}, this.agentSkills.get(workstreamId) ?? {});
+    });
+    this.writes = run.catch(() => undefined);
+    return run;
+  }
+
+  /** The bound skill ref recorded for an agent, or null. */
+  skillOf(workstreamId: string, agentId: string): string | null {
+    return this.agentSkills.get(workstreamId)?.[agentId] ?? null;
   }
 
   control(workstreamId: string, agentId: string): AgentControl {
@@ -157,24 +200,36 @@ export class WorkstreamAgentModels {
     return isCustomTaskKindId(kind) ? this.customKinds().find((entry) => entry.id === kind)?.name ?? kind : TASK_KIND_LABELS[kind as BuiltInTaskKind];
   }
 
-  /** The Workstreams with their own setting for a custom kind. */
+  /** The Workstreams with their own model or skill setting for a custom kind. */
   usage(kind: CustomTaskKindId): string[] {
-    return [...this.overrides].filter(([, settings]) => settings[taskModelRole(kind)]).map(([workstreamId]) => workstreamId);
+    const role = taskModelRole(kind);
+    const ids = new Set<string>();
+    for (const [workstreamId, settings] of this.overrides) if (settings[role]) ids.add(workstreamId);
+    for (const [workstreamId, skills] of this.skillOverrides) if (Object.prototype.hasOwnProperty.call(skills, role)) ids.add(workstreamId);
+    return [...ids];
   }
 
   /** Forgets what is stored about deleted kinds; reads ignore it until then. Resolves to the Workstreams it changed. */
   pruneKinds(): Promise<string[]> {
     const run = this.writes.then(async () => {
       const changed: string[] = [];
-      for (const workstreamId of new Set([...this.overrides.keys(), ...this.kinds.keys()])) {
+      for (const workstreamId of new Set([...this.overrides.keys(), ...this.skillOverrides.keys(), ...this.kinds.keys()])) {
         const settings = this.overrides.get(workstreamId) ?? {};
+        const skills = this.skillOverrides.get(workstreamId) ?? {};
         const kinds = this.kinds.get(workstreamId) ?? {};
         const keptSettings = withoutUnknownKinds(settings, this.customKinds()) ?? {};
+        const keptSkills = withoutUnknownKindSkills(skills, this.customKinds()) ?? {};
         const keptKinds = Object.fromEntries(Object.entries(kinds).filter(([, kind]) => this.exists(kind)));
-        if (Object.keys(keptSettings).length === Object.keys(settings).length && Object.keys(keptKinds).length === Object.keys(kinds).length) continue;
-        await this.save(workstreamId, keptSettings, keptKinds);
+        if (
+          Object.keys(keptSettings).length === Object.keys(settings).length
+          && Object.keys(keptSkills).length === Object.keys(skills).length
+          && Object.keys(keptKinds).length === Object.keys(kinds).length
+        ) continue;
+        await this.save(workstreamId, keptSettings, keptKinds, this.controls.get(workstreamId) ?? {}, keptSkills);
         if (Object.keys(keptSettings).length) this.overrides.set(workstreamId, keptSettings);
         else this.overrides.delete(workstreamId);
+        if (Object.keys(keptSkills).length) this.skillOverrides.set(workstreamId, keptSkills);
+        else this.skillOverrides.delete(workstreamId);
         this.kinds.set(workstreamId, Object.fromEntries(Object.entries(this.kinds.get(workstreamId) ?? {}).filter(([, kind]) => this.exists(kind))));
         changed.push(workstreamId);
       }
@@ -190,6 +245,48 @@ export class WorkstreamAgentModels {
 
   global(): AgentModelSettings {
     return structuredClone(this.deps.global() ?? {});
+  }
+
+  skillOverride(workstreamId: string | null): TaskSkillSettings {
+    return structuredClone((workstreamId ? withoutUnknownKindSkills(this.skillOverrides.get(workstreamId), this.customKinds()) : null) ?? {});
+  }
+
+  globalSkills(): GlobalTaskSkillSettings {
+    return structuredClone(withoutUnknownKindSkills(this.deps.globalSkills?.(), this.customKinds()) ?? {});
+  }
+
+  effectiveSkill(workstreamId: string | null, role: TaskModelRole): EffectiveTaskSkill {
+    const custom = customKindOfRole(role);
+    if (custom && !this.exists(custom)) return { skill: null, source: 'none' };
+    return effectiveTaskSkill(role, workstreamId ? this.skillOverrides.get(workstreamId) : null, this.deps.globalSkills?.());
+  }
+
+  /** Validates one task role's skill override (`undefined`: inherit global, `null`: disable, string: bind). */
+  parseSkill(role: TaskModelRole, value: string | null | undefined): string | null | undefined {
+    if (!isTaskModelRole(role)) throw new WorkstreamError('invalid_argument', `不支持绑定 Skill 的角色：${String(role)}`);
+    const custom = customKindOfRole(role);
+    if (custom && !this.exists(custom)) throw new WorkstreamError('invalid_argument', '这个任务类型已被删除。');
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    const parsed = parseTaskSkillBinding(role, value);
+    if (!parsed.ok) throw new WorkstreamError('invalid_argument', parsed.error);
+    if (!parsed.skill) throw new WorkstreamError('invalid_argument', '请填写有效的 Skill 名称或本地目录路径。');
+    return parsed.skill;
+  }
+
+  /** Stores (`string`), disables (`null`), or removes (`undefined`, inherit global) one task role's skill override. */
+  setSkill(workstreamId: string, role: TaskModelRole, value: string | null | undefined): Promise<void> {
+    const nextValue = this.parseSkill(role, value);
+    const run = this.writes.then(async () => {
+      const next = { ...this.skillOverrides.get(workstreamId) };
+      if (nextValue === undefined) delete next[role];
+      else next[role] = nextValue;
+      await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}, this.controls.get(workstreamId) ?? {}, next);
+      if (Object.keys(next).length === 0) this.skillOverrides.delete(workstreamId);
+      else this.skillOverrides.set(workstreamId, next);
+    });
+    this.writes = run.catch(() => undefined);
+    return run;
   }
 
   effective(workstreamId: string | null, role: AgentModelRole): EffectiveAgentModel {
@@ -229,7 +326,13 @@ export class WorkstreamAgentModels {
   /** Drops the overrides of a deleted Workstream. */
   forget(workstreamId: string): Promise<void> {
     const run = this.writes.then(async () => {
-      const known = [this.overrides.delete(workstreamId), this.kinds.delete(workstreamId), this.controls.delete(workstreamId)];
+      const known = [
+        this.overrides.delete(workstreamId),
+        this.skillOverrides.delete(workstreamId),
+        this.kinds.delete(workstreamId),
+        this.agentSkills.delete(workstreamId),
+        this.controls.delete(workstreamId),
+      ];
       if (!known.includes(true)) return;
       await this.deps.storage.saveAgentModels({ workstreamId, settings: null });
     });
@@ -311,8 +414,22 @@ export class WorkstreamAgentModels {
       'Kinds of work the person defined, for SpawnAgent `kind` besides the built-in ones. Pass the name exactly; when one of them describes the agent\'s main deliverable, it goes before research / review / test / other:',
       ...custom.map((kind) => `- kind="${kind.name}": ${kind.description}`),
     ] : [];
+    const skillRoles: TaskModelRole[] = ['task', ...all.map((kind) => taskModelRole(kind))];
+    const boundSkills = skillRoles.flatMap((role) => {
+      const skill = this.effectiveSkill(workstreamId, role).skill;
+      if (!skill) return [];
+      const kind = role === 'task' ? null : role.slice('task:'.length) as TaskKind;
+      const label = kind === null ? 'Other task agents (kind="other" / omitted)'
+        : kind === 'integration' ? 'Integration agents (integration=true)'
+        : `Task agents with kind="${isCustomTaskKindId(kind) ? this.kindLabel(kind) : kind}"`;
+      return [`- ${label}: host auto-injects SKILL.md "${skill}" (+ references) on first turn.`];
+    });
+    const skillLines = boundSkills.length ? [
+      'Task SOP skills bound by the person (injected automatically by the host on the sub-agent\'s first turn; you do not need to paste their steps into the brief, and you can also pass SpawnAgent `skill="<name>"` to override for one agent):',
+      ...boundSkills,
+    ] : [];
     const models = lines.length ? ['Sub-agent models chosen by the person in the settings (only the person can change them; they may change later, so trust the cli / model / effort a tool result returns):', ...lines] : [];
-    return [...defined, ...models].join('\n');
+    return [...defined, ...skillLines, ...models].join('\n');
   }
 
   private effortProblem(cliId: string, model: string | null, effort: string | null): string | null {

@@ -18,7 +18,7 @@ async function setup(t) {
   const p = await memoryProfile(t, 'aha-canvas-');
   const store = await WidgetStore.open(p.database, () => true);
   const { id } = await store.create('chat', '稿件', '<b>one</b>');
-  await store.setPinned(id, true);
+  await store.setCanvasPinned(id, true);
   await store.changeState(id, set(10));
   await store.write(id, { edits: [{ old: 'one', new: 'two' }] });
   await store.changeState(id, set(20));

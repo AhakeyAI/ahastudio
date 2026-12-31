@@ -545,6 +545,13 @@ export async function closeActiveTerminalTab(page) {
  * Adds a project folder through the real UI: the sidebar / landing add-folder control, the scripted
  * native open dialog and the Worker-access grant confirmation. Enqueue the dialog answers first.
  */
+/** Open conversations, also those the sidebar does not list until their first message. */
+export const openConversations = (page) =>
+  page.evaluate(async () => {
+    const { state } = await window.vibeMeet.workspaceState.get();
+    return (state?.windows ?? []).filter((win) => win.type === 'agent-session').length;
+  });
+
 export async function addFolderViaUi(page) {
   await page.getByRole('button', { name: '添加项目目录', exact: true }).click();
 }

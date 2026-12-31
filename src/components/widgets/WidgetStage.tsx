@@ -2,14 +2,15 @@
 // letting the widget reach the network.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ArrowUp } from 'lucide-react';
-import { composerTargets } from '../../lib/composer-targets';
+import { ArrowUp, BookOpen, Globe } from 'lucide-react';
 import { widgetSendText, widgetValueText } from '../../lib/widget-bridge';
 import { useWidgetsEnabled, widgetHeights, widgetsApi } from '../../lib/widget-client';
-import type { WidgetRecord } from '../../types';
+import type { WidgetPlace, WidgetRecord } from '../../types';
 import { useAgentSession } from '../agent-session/session-context';
 import { Button } from '../ui';
+import { useWidgetConversation } from './useWidgetConversation';
 import { WidgetFrame, type WidgetAsk } from './WidgetFrame';
+import { WidgetNotice } from './WidgetNotice';
 import { WidgetValue } from './WidgetValue';
 
 const MIN_HEIGHT = 48;
@@ -18,7 +19,7 @@ const DEFAULT_HEIGHT = 240;
 /** A widget picks when the bar shows: a click already on its way to the widget must not land on 发送. */
 const CONFIRM_DELAY_MS = 500;
 
-function SendBar({ ask, onDone }: { ask: WidgetAsk; onDone: (send: boolean) => Promise<void> }) {
+function SendBar({ ask, to, onDone }: { ask: WidgetAsk; to: string; onDone: (send: boolean) => Promise<void> }) {
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const bar = useRef<HTMLDivElement>(null);
@@ -31,7 +32,7 @@ function SendBar({ ask, onDone }: { ask: WidgetAsk; onDone: (send: boolean) => P
     <div className="aha-widget-ask" role="group" aria-label="组件请求发送" ref={bar}>
       <WidgetValue json={ask.json} />
       <div className="aha-widget-ask-foot">
-        <span className="aha-widget-bar-text">以你的消息发给助手？</span>
+        <span className="aha-widget-ask-to">以你的消息发给{to}？</span>
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => void onDone(false)}>不发</Button>
         <Button size="sm" disabled={!ready || busy} onClick={() => { setBusy(true); void onDone(true).finally(() => setBusy(false)); }}><ArrowUp size={13} aria-hidden="true" />发送</Button>
       </div>
@@ -41,32 +42,58 @@ function SendBar({ ask, onDone }: { ask: WidgetAsk; onDone: (send: boolean) => P
 
 export function NetworkBar({ record, onClose }: { record: WidgetRecord; onClose: () => void }) {
   const { onNotify } = useAgentSession();
-  const allow = async () => {
-    const res = await widgetsApi()?.setNetwork({ id: record.id, on: true });
+  const again = record.networkPaused === true;
+  const answer = async (on: boolean) => {
+    const res = await widgetsApi()?.setNetwork({ id: record.id, on });
     if (res && !res.ok) onNotify?.(res.error);
     onClose();
   };
   return (
-    <div className="aha-widget-bar" role="group" aria-label="允许联网">
-      <span className="aha-widget-bar-title">允许「{record.name}」联网？</span>
-      <span className="aha-widget-bar-text">它能访问任意 https 网址，也能把界面里的内容发出去。以后的新版本同样可以联网，直到你关掉。组件会重新加载。</span>
-      <div className="aha-widget-bar-actions">
+    <WidgetNotice
+      label="允许联网" tone="ask" icon={<Globe size={14} />}
+      title={again ? '助手改出了新版本，重新允许联网？' : '允许这个组件联网？'}
+      actions={<>
+        <Button size="sm" variant="secondary" onClick={() => { if (again) void answer(false); else onClose(); }}>{again ? '保持断开' : '取消'}</Button>
+        <Button size="sm" onClick={() => void answer(true)}>允许</Button>
+      </>}
+    >
+      它能访问任意 https 网址，也能把界面里的内容{record.workspaceRead ? '，以及这个 Workstream 的任务、代理和共享文档' : ''}发出去；能联网的助手还可以在它里面运行代码。
+      {again ? '' : '助手以后改出新版本时会先断开，再来问你。'}
+    </WidgetNotice>
+  );
+}
+
+/** Asked only where reading adds something to weigh: with the network on, what it reads can leave this computer. */
+export function WorkspaceReadBar({ record, onClose }: { record: WidgetRecord; onClose: () => void }) {
+  const { onNotify } = useAgentSession();
+  const allow = async () => {
+    const res = await widgetsApi()?.setWorkspaceRead({ id: record.id, on: true });
+    if (res && !res.ok) onNotify?.(res.error);
+    onClose();
+  };
+  return (
+    <WidgetNotice
+      label="允许读取工作区" tone="ask" icon={<BookOpen size={14} />} title="允许这个组件读取工作区？"
+      actions={<>
         <Button size="sm" variant="secondary" onClick={onClose}>取消</Button>
         <Button size="sm" onClick={() => void allow()}>允许</Button>
-      </div>
-    </div>
+      </>}
+    >
+      它可以联网，所以也能把这个 Workstream 的任务、代理和共享文档发出去。
+    </WidgetNotice>
   );
 }
 
 type StageProps = {
   record: WidgetRecord;
   version: number;
-  place: 'inline' | 'dialog' | 'canvas';
+  place: WidgetPlace;
   onTouched?: () => void;
   suspended?: boolean;
 };
 
-// Claim before mounting the bridge. Dialogs take precedence over the canvas and inline cards.
+// Claim before mounting the bridge. Dialogs take precedence over the canvas and inline cards; the Workstream's panel
+// stays live beside them.
 const claims = new Map<symbol, { id: string; priority: number }>();
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -79,16 +106,17 @@ export function WidgetStage(props: StageProps) {
   const { record, place } = props;
   const enabled = useWidgetsEnabled();
   const { hidden, sessionId } = useAgentSession();
-  const active = enabled && !hidden && sessionId === record.sessionId;
+  const active = enabled && !hidden && (record.scope === 'workstream' || sessionId === record.sessionId);
   // An old card can sit beside a live canvas. Its offline preview never claims the live bridge.
   const historicalCard = place === 'inline' && props.version !== record.latest;
+  const beside = historicalCard || place === 'panel';
   const [key] = useState(() => Symbol());
   useLayoutEffect(() => {
-    if (!active || historicalCard) return;
-    claims.set(key, { id: record.id, priority: { inline: 1, canvas: 2, dialog: 3 }[place] });
+    if (!active || beside) return;
+    claims.set(key, { id: record.id, priority: { inline: 1, panel: 1, canvas: 2, dialog: 3 }[place] });
     notify();
     return () => { claims.delete(key); notify(); };
-  }, [active, historicalCard, record.id, key, place]);
+  }, [active, beside, record.id, key, place]);
   const selected = useSyncExternalStore(subscribe, () => {
     let best = 0, owner;
     for (const [token, claim] of claims) {
@@ -97,42 +125,45 @@ export function WidgetStage(props: StageProps) {
     return owner === key;
   }, () => false);
   if (!active || props.suspended) return null;
-  if (!selected && !historicalCard) return <div className="aha-widget-note">已在其他视图中打开</div>;
-  return <ActiveStage key={props.version + ':' + record.network} {...props} />;
+  if (!selected && !beside) return <div className="aha-widget-note">已在其他视图中打开</div>;
+  return <ActiveStage key={`${props.version}:${record.network}:${record.workspaceRead === true}`} {...props} />;
 }
 
 function ActiveStage({ record, version, place, onTouched }: StageProps) {
-  const { sessionId, sendMessage, onNotify } = useAgentSession();
-  const [height, setHeight] = useState(() => widgetHeights.get(record.id, version) ?? DEFAULT_HEIGHT);
+  const { onNotify } = useAgentSession();
+  const conversation = useWidgetConversation(record);
+  const [height, setHeight] = useState(() => widgetHeights.get(record.id, version, place) ?? DEFAULT_HEIGHT);
   const [ask, setAsk] = useState<WidgetAsk | null>(null);
   const pending = useRef<WidgetAsk | null>(null);
-  const own = record.sessionId === sessionId;
 
   const drop = useCallback((error: string) => {
     pending.current?.settle({ ok: false, error });
     pending.current = null;
     setAsk(null);
   }, []);
-  useEffect(() => () => drop('the widget was closed'), [drop, record.id, version, record.network]);
+  useEffect(() => () => drop('the widget was closed'), [drop, record.id, version, record.network, record.workspaceRead]);
 
   const onHeight = useCallback((value: number) => {
     // The page under the pointer stays still while the person reads what they are asked to send.
     if (pending.current) return;
     const next = Math.min(MAX_INLINE_HEIGHT, Math.max(MIN_HEIGHT, value));
-    widgetHeights.set(record.id, version, next);
+    widgetHeights.set(record.id, version, next, place);
     setHeight(next);
-  }, [record.id, version]);
+  }, [record.id, version, place]);
 
   const onAsk = async (next: WidgetAsk) => {
     if (!await next.valid()) return next.settle({ ok: false, error: 'stale widget' });
-    if (!own || !sessionId || !sendMessage) {
+    const refuse = () => {
       next.settle({ ok: false, error: 'this conversation takes no messages now' });
       onNotify?.('这个会话现在不能接收消息');
+    };
+    if (next.kind === 'fill') {
+      if (conversation.fill?.(widgetValueText(next.json))) next.settle({ ok: true });
+      else refuse();
       return;
     }
-    if (next.kind === 'fill') {
-      composerTargets.deliver(sessionId, widgetValueText(next.json));
-      next.settle({ ok: true });
+    if (!conversation.send) {
+      refuse();
       return;
     }
     if (pending.current) {
@@ -155,7 +186,7 @@ function ActiveStage({ record, version, place, onTouched }: StageProps) {
       onNotify?.('组件已变化，请重新确认');
       return;
     }
-    const sent = await sendMessage?.(widgetSendText({ name: record.name, version }, current.json));
+    const sent = await conversation.send?.(widgetSendText({ name: record.name, version }, current.json));
     if (pending.current !== current) return;
     // A failed send already told the person why; the bar stays so they can try again.
     if (!sent) return;
@@ -172,12 +203,13 @@ function ActiveStage({ record, version, place, onTouched }: StageProps) {
         version={version}
         network={record.network}
         readOnly={version !== record.latest}
+        workspaceRead={record.workspaceRead === true}
         place={place}
-        {...(place === 'inline' ? { height, onHeight } : {})}
+        {...(place !== 'dialog' ? { height, onHeight } : {})}
         onAsk={onAsk}
         {...(onTouched ? { onTouched } : {})}
       />
-      {ask && <SendBar key={ask.json} ask={ask} onDone={finish} />}
+      {ask && <SendBar key={ask.json} ask={ask} to={conversation.to} onDone={finish} />}
     </div>
   );
 }

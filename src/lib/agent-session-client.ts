@@ -144,14 +144,23 @@ export const agentSessionClient = {
     return res;
   },
   /**
-   * Opens a past Codex conversation as a session (the one already open, if any). No process
+   * Opens a past provider conversation as a session (the one already open, if any). No process
    * starts until the first message.
    */
-  async openHistory(threadId: string): Promise<{ ok: true; session: AgentSessionInfo } | { ok: false; error: string }> {
+  async openHistory(
+    threadId: string,
+    opts: { provider?: AgentDriverId; cwd?: string; title?: string } = {},
+  ): Promise<{ ok: true; session: AgentSessionInfo } | { ok: false; error: string }> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.openHistory) return { ok: false, error: '当前环境不支持会话历史' };
     start();
-    const res = await api.openHistory({ threadId, policy: 'workspace-write' })
+    const res = await api.openHistory({
+      threadId,
+      policy: 'workspace-write',
+      ...(opts.provider ? { provider: opts.provider } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.title ? { title: opts.title } : {}),
+    })
       .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
     if (!res.ok) return res;
     showImmediately(res.session);
@@ -193,37 +202,59 @@ export const agentDriversClient = {
 };
 
 let modelsRequest: Promise<CodexModelOption[]> | null = null;
+const sessionModelRequests = new Map<string, Promise<CodexModelOption[]>>();
 const skillRequests = new Map<string, { at: number; request: Promise<CodexSkillOption[]> }>();
 const SKILL_CACHE_MS = 60_000;
 
 /** Models and skills for the composer, shared by every open session view. */
 export const codexCatalogClient = {
   models(): Promise<CodexModelOption[]> {
-    const api = window.vibeMeet?.agentSessions;
+    const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     if (!api?.models) return Promise.resolve([]);
-    modelsRequest ??= api.models().then((res) => {
-      if (res.ok) return res.models;
-      modelsRequest = null;
-      throw new Error(res.error);
-    }, (error: unknown) => {
-      modelsRequest = null;
-      throw error;
-    });
+    if (!modelsRequest) {
+      const request = api.models().then((res) => {
+        if (res.ok) return res.models;
+        if (modelsRequest === request) modelsRequest = null;
+        throw new Error(res.error);
+      }, (error: unknown) => {
+        if (modelsRequest === request) modelsRequest = null;
+        throw error;
+      });
+      modelsRequest = request;
+    }
     return modelsRequest;
   },
   /** The models a session's own driver offers: Codex's catalog, or what the live process listed. */
-  sessionModels(sessionId: string, provider: AgentDriverId | undefined): Promise<CodexModelOption[]> {
+  sessionModels(
+    sessionId: string,
+    provider: AgentDriverId | undefined,
+    options?: { status?: AgentSessionInfo['status']; force?: boolean },
+  ): Promise<CodexModelOption[]> {
     if (!provider || provider === 'codex') return this.models();
-    const api = window.vibeMeet?.agentSessions;
+    const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     if (!api?.models) return Promise.resolve([]);
-    return api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
+    const fetchModels = () => api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
+    if (options?.force === true) return fetchModels();
+    const phase = options?.status ?? agentSessionClient.getSession(sessionId)?.status ?? '';
+    const key = `${sessionId}\0${provider}\0${phase}`;
+    const existing = sessionModelRequests.get(key);
+    if (existing) return existing;
+    const request = fetchModels().finally(() => {
+      if (sessionModelRequests.get(key) === request) sessionModelRequests.delete(key);
+    });
+    sessionModelRequests.set(key, request);
+    return request;
   },
-  skills(sessionId: string): Promise<CodexSkillOption[]> {
+  invalidateSkills(sessionId?: string): void {
+    if (sessionId) skillRequests.delete(sessionId);
+    else skillRequests.clear();
+  },
+  skills(sessionId: string, force = false): Promise<CodexSkillOption[]> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.skills) return Promise.resolve([]);
     const cached = skillRequests.get(sessionId);
-    if (cached && Date.now() - cached.at < SKILL_CACHE_MS) return cached.request;
-    const request = api.skills({ id: sessionId }).then((res) => {
+    if (!force && cached && Date.now() - cached.at < SKILL_CACHE_MS) return cached.request;
+    const request = api.skills({ id: sessionId, ...(force ? { reload: true } : {}) }).then((res) => {
       if (res.ok) return res.skills;
       skillRequests.delete(sessionId);
       throw new Error(res.error);

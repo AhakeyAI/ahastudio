@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { WidgetFrames } from '../widgets/widget-frames.js';
 import { WIDGET_ERROR_MAX, WIDGET_PRESENCE_MAX } from '../widgets/widget-frame.js';
 import { WIDGET_NAME_MAX, WidgetRefusal, type WidgetRecord, type WidgetStore } from '../widgets/widget-store.js';
+import { WIDGET_DOC_PATH_MAX } from '../widgets/widget-workspace.js';
 import { fromTopFrame, isStateIpcStopping, IPC_REJECTION_MESSAGES, trackStateWrite } from './validators.js';
 
 export interface WidgetsIpcDeps {
@@ -17,12 +18,16 @@ export interface WidgetsIpcDeps {
   share(record: WidgetRecord, version: number, png: Buffer): Promise<string>;
   /** Puts a widget the person made into the conversation's timeline. */
   shown(sessionId: string, widget: { id: string; name: string; version: number }): void;
+  /** The Workstream an open conversation belongs to, or null. */
+  workstreamOf(sessionId: string): string | null;
 }
 
 const id = z.string().regex(/^w[0-9a-f]{12}$/);
 const frame = z.string().regex(/^f\d{1,12}$/);
 const version = z.number().int().positive();
 const revision = z.number().int().nonnegative();
+const sessionId = z.string().min(1).max(200);
+const workstreamId = z.string().regex(/^ws_[a-z0-9]{6,32}$/);
 const theme = z.strictObject({
   dark: z.boolean(),
   vars: z.record(z.string().regex(/^--aha-[a-z0-9-]{1,40}$/), z.string().max(300)).refine((vars) => Object.keys(vars).length <= 40),
@@ -34,6 +39,11 @@ const REFUSALS: [RegExp, string][] = [
   [/canvas unavailable/, '画布不可见或已切换，请重新预览'],
   [/^no such widget/, '这个组件已经不在了'],
   [/^off$/, '生成式界面已在设置中关闭'],
+  [/^no such Workstream/, '这个 Workstream 已经不在了'],
+  [/another Workstream/, '这个组件属于另一个 Workstream'],
+  [/not kept by a Workstream/, '这个组件还没有固定到 Workstream'],
+  [/no Workstream to keep/, '这个对话不属于任何 Workstream'],
+  [/may not read its Workstream/, '这个组件没有读取工作区的权限'],
   [/conversation is closed/, '这个对话已经关闭'],
   [/HTML is empty/, 'HTML 是空的'],
   [/HTML is larger/, 'HTML 超过了 1 MB'],
@@ -67,20 +77,35 @@ export function registerWidgetsIpc(deps: WidgetsIpcDeps): () => void {
     });
   }
 
-  on('widgets:list', z.strictObject({ sessionId: z.string().min(1).max(200) }), ({ sessionId }) => store.list(sessionId));
+  on('widgets:list', z.union([z.strictObject({ sessionId }), z.strictObject({ workstreamId })]), (input) =>
+    ('workstreamId' in input ? store.listWorkstream(input.workstreamId) : store.list(input.sessionId)));
   on('widgets:get', z.strictObject({ id }), (input) => store.get(input.id));
   on('widgets:source', z.strictObject({ id, version: z.number().int().min(1).optional() }), (input) => store.html(input.id, input.version));
-  on('widgets:create', z.strictObject({ sessionId: z.string().min(1).max(200), name: z.string().max(WIDGET_NAME_MAX), html: z.string().max(2 * 1024 * 1024) }), async (input) => {
+  const content = { name: z.string().max(WIDGET_NAME_MAX), html: z.string().max(2 * 1024 * 1024) };
+  on('widgets:create', z.union([
+    z.strictObject({ sessionId, ...content }), z.strictObject({ workstreamId, ...content, workspaceRead: z.boolean().optional() }),
+  ]), async (input) => {
     if (!deps.enabled()) throw new WidgetRefusal('off');
+    if ('workstreamId' in input) return store.createForWorkstream(input.workstreamId, input.name, input.html, { workspaceRead: input.workspaceRead });
     const record: WidgetRecord = await store.create(input.sessionId, input.name, input.html);
-    deps.shown(record.sessionId, { id: record.id, name: record.name, version: record.latest });
+    deps.shown(input.sessionId, { id: record.id, name: record.name, version: record.latest });
     return record;
   }, true);
   on('widgets:remove', z.strictObject({ id }), (input) => store.remove(input.id), true);
+  // The Workstream is the one the widget's own conversation belongs to, never one the page names.
+  on('widgets:promote', z.strictObject({ id }), (input) => {
+    const record = store.get(input.id);
+    if (!record) throw new WidgetRefusal('no such widget');
+    const owner = record.sessionId === null ? null : deps.workstreamOf(record.sessionId);
+    if (!owner) throw new WidgetRefusal('this conversation has no Workstream to keep the widget');
+    return store.promoteToWorkstream(record.id, owner);
+  }, true);
+  on('widgets:set-pinned', z.strictObject({ id, on: z.boolean() }), (input) => store.setPinned(input.id, input.on), true);
+  on('widgets:set-workspace-read', z.strictObject({ id, on: z.boolean() }), (input) => store.setWorkspaceRead(input.id, input.on), true);
   on('widgets:set-network', z.strictObject({ id, on: z.boolean() }), (input) => store.setNetwork(input.id, input.on), true);
 
   on('widgets:enabled', z.undefined(), () => ({ enabled: deps.enabled(), canvas: deps.canvasEnabled() }));
-  on('widgets:pin', z.strictObject({ id, pinned: z.boolean() }), (input) => store.setPinned(input.id, input.pinned), true);
+  on('widgets:pin', z.strictObject({ id, pinned: z.boolean() }), (input) => store.setCanvasPinned(input.id, input.pinned), true);
   on('widgets:inspect', z.strictObject({ id, version }), async (input) => {
     const { state: _state, ...info } = await store.inspect(input.id, input.version);
     return info;
@@ -89,7 +114,7 @@ export function registerWidgetsIpc(deps: WidgetsIpcDeps): () => void {
     const preview = () => frames.canvas(input.frame, input.id, input.from);
     if (!preview()) throw new WidgetRefusal('canvas unavailable');
     const record = await store.restore(input.id, input.from, input.latest, input.revision, input.mode, preview);
-    deps.shown(record.sessionId, { id: record.id, name: record.name, version: record.latest });
+    if (record.sessionId !== null) deps.shown(record.sessionId, { id: record.id, name: record.name, version: record.latest });
     return record;
   }, true);
   on('widgets:validate', z.strictObject({ frame, id, version, revision }), async (input) => {
@@ -97,7 +122,7 @@ export function registerWidgetsIpc(deps: WidgetsIpcDeps): () => void {
     return owner?.widgetId === input.id && owner.version === input.version &&
       store.validate(input.id, input.version, input.revision, () => frames.owner(input.frame) === owner);
   });
-  on('widgets:open', z.strictObject({ id, version: version.optional(), place: z.enum(['inline', 'dialog', 'canvas']), theme }), async (input) => {
+  on('widgets:open', z.strictObject({ id, version: version.optional(), place: z.enum(['inline', 'dialog', 'panel', 'canvas']), theme }), async (input) => {
     const info = await store.inspect(input.id, input.version);
     if (input.place === 'canvas' && !deps.canvasEnabled()) throw new WidgetRefusal('canvas off');
     if (!deps.enabled() || store.get(input.id)?.latest !== info.latest) throw new WidgetRefusal('stale version');
@@ -150,6 +175,8 @@ export function registerWidgetsIpc(deps: WidgetsIpcDeps): () => void {
     return store.changeState(owner.widgetId, input.ops, (current) =>
       current === input.revision && frames.owner(input.frame) === owner);
   }, true);
+  on('widgets:workspace', z.strictObject({ frame, watch: z.boolean() }), (input) => frames.workspace(input.frame, input.watch));
+  on('widgets:workspace-doc', z.strictObject({ frame, path: z.string().max(WIDGET_DOC_PATH_MAX) }), (input) => frames.workspaceDoc(input.frame, input.path));
   on('widgets:error', z.strictObject({ frame, source: z.string().max(20), text: z.string().max(WIDGET_ERROR_MAX) }), (input) => {
     const owner = frames.owner(input.frame);
     return owner ? store.reportError(owner.widgetId, owner.version, input.source, input.text,

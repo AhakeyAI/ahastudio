@@ -98,9 +98,13 @@ function usageOf(usage) {
   return { input: pick('inputTokens', 'input_tokens', 'input'), output: pick('outputTokens', 'output_tokens', 'output') };
 }
 
-/** Opens (or resumes) the conversation in a fresh process, runs one turn and closes it, as each turn of the other CLIs does. */
-export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed }) {
+/**
+ * Opens (or resumes) the conversation in a fresh process, runs one turn and closes it, as each turn of the other CLIs does.
+ * `compact` runs the CLI's own context compaction instead of a message, as the app does for an idle Orchestrator.
+ */
+export async function runAgyTurn({ cwd, instructions, message, compact = false, mcp, sessionId, model, timeoutMs, toolsListed }) {
   const timeline = [];
+  let compacted = false;
   const picked = splitModel(model);
   const stopWait = new AbortController();
   let settle;
@@ -115,6 +119,7 @@ export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, m
     onTurnCompleted: (_turnKey, result) => settle({ result }),
     onRequest: async (_turnKey, request) => (request.kind === 'question' ? { answers: {} } : { decision: 'accept' }),
     onTimeline: (_turnKey, event) => timeline.push(event),
+    onContextCompacted: () => { compacted = true; },
     onExit: (reason) => settle({ error: `agy exited: ${reason}` }),
   }, { policy: 'full-auto', permission: PERMISSION, executionScope: 'direct', workstreamId: 'ws-eval' });
   const timer = setTimeout(() => settle({ timedOut: true, error: `timed out after ${timeoutMs / 60_000} min` }), timeoutMs);
@@ -130,7 +135,7 @@ export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, m
         await waitCancellable(null, TOOLS_SETTLE_MS, stopWait.signal);
       }
       if (stopWait.signal.aborted) return;
-      const delivery = await driver.startTurn({ turnKey: 'turn', prompt: message, ...common });
+      const delivery = compact ? await driver.compactThread('turn') : await driver.startTurn({ turnKey: 'turn', prompt: message, ...common });
       if (delivery.status !== 'accepted') settle({ error: `turn ${delivery.status}: ${delivery.reason}` });
     })().catch((error) => settle({ error: error instanceof Error ? error.message : String(error) }));
     outcome = await finished;
@@ -140,12 +145,12 @@ export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, m
     clearTimeout(timer);
     await driver.close(true).catch(() => {});
   }
-  const error = outcome.error ?? outcome.result?.error ?? null;
+  const error = outcome.error ?? outcome.result?.error ?? (compact && !compacted ? 'the CLI did not compact the conversation' : null);
   const usage = usageOf(outcome.result?.usage);
   return {
     // As with the other CLIs: a failed run's text is not an answer.
     reply: error ? '' : String(outcome.result?.finalText ?? ''), ...agyTurn(timeline), sessionId: conversation ?? undefined,
-    ...(usage ? { usage } : {}), ...(error ? { error } : {}), ...(outcome.timedOut ? { timedOut: true } : {}),
+    ...(usage ? { usage } : {}), ...(error ? { error } : {}), ...(outcome.timedOut ? { timedOut: true } : {}), ...(compact ? { compaction: true } : {}),
     effective: { model: driver.effectiveModel ?? null, effort: driver.effectiveEffort ?? null },
   };
 }

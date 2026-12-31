@@ -74,6 +74,8 @@ export interface WorkerTimelineFileChangeItem extends ItemBase {
   kind: 'file_change';
   status: WorkerTimelineItemStatus;
   files: WorkerTimelineFileChange[];
+  /** Why a failed edit was refused, when the agent said. */
+  error?: string | null;
   activityFileCount?: number;
 }
 
@@ -1010,6 +1012,7 @@ export class WorkerTimeline {
       tracker.byId.set(created.id, tracker.next++);
       found = { turn, item: created };
     }
+    if (found.item.kind === 'tool_call' && update.kind === 'file_change') found.item = this.toFileChange(turn, found.item);
     const { item } = found;
     if (item.kind !== update.kind) return;
     const limits = this.history ? FULL_FIELDS[item.kind] : undefined;
@@ -1032,6 +1035,17 @@ export class WorkerTimeline {
     this.normalize(item);
     this.changed(found.turn, item, removedItem);
     if ('status' in item && item.status !== 'running' && item.kind !== 'approval') this.finishStreams(found.turn.key, item);
+  }
+
+  /** An agent may name the files only after it opened the call; the step keeps its id and place. */
+  private toFileChange(turn: WorkerTimelineTurn, call: WorkerTimelineItem): WorkerTimelineItem {
+    for (const field of Object.keys(call.fullText ?? {})) {
+      this.history?.text({ turnKey: turn.key, itemId: call.id, field, start: 0, offset: 0, chunks: [], truncate: true });
+      this.streams.delete(streamKey(turn.key, call.id, field));
+    }
+    const item = defaultItem(call.id, 'file_change', call.startedAt ?? this.now());
+    turn.items[turn.items.indexOf(call)] = item;
+    return item;
   }
 
   private appendDelta(turn: WorkerTimelineTurn, event: Extract<WorkerTimelineEvent, { type: 'delta' }>): void {
@@ -1136,6 +1150,7 @@ export class WorkerTimeline {
         break;
       }
       case 'file_change':
+        if (item.error) item.error = capHead(item.error, TIMELINE_LIMITS.args);
         item.files = item.files.map((file) => {
           const raw = this.redact(file.diff ?? '');
           const stats = diffLineStats(raw, file.change);

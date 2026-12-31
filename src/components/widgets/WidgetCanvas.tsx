@@ -22,7 +22,7 @@ import {
 import type { AgentSessionInfo, WidgetRecord, WidgetVersion, BrowserShot, WidgetResult } from '../../types';
 import { sessionTarget } from '../../lib/agent-prompt-targets';
 import { widgetMention } from '../../lib/widget-bridge';
-import { widgetsApi } from '../../lib/widget-client';
+import { canvasPinned, widgetsApi } from '../../lib/widget-client';
 import { composerTargets } from '../../lib/composer-targets';
 import { WidgetStage } from './WidgetStage';
 import { CodeBlock } from '../agent-session/SessionCode';
@@ -84,8 +84,10 @@ type Props = {
 type Mode = 'snapshot' | 'empty' | 'keep';
 
 export default function WidgetCanvas({ record, records, initial, expanded, info, expand, close, pick }: Props) {
-  const { id, name, latest, sessionId, pinned } = record;
-  const pins = records.filter((r) => r.pinned);
+  const { id, name, latest, sessionId } = record;
+  const pinned = canvasPinned(record);
+  const kept = record.scope === 'workstream';
+  const pins = records.filter(canvasPinned);
   const [list, setList] = useState(false);
   const [query, search] = useState('');
   const [onlyPinned, filter] = useState(false);
@@ -95,7 +97,7 @@ export default function WidgetCanvas({ record, records, initial, expanded, info,
     .filter(
       (r) =>
         r.sessionId === sessionId &&
-        (!onlyPinned || r.pinned) &&
+        (!onlyPinned || canvasPinned(r)) &&
         r.name.toLowerCase().includes(query.trim().toLowerCase()),
     )
     .sort(
@@ -252,19 +254,21 @@ export default function WidgetCanvas({ record, records, initial, expanded, info,
         )}
         <span className="wc-version">v{shown}</span>
         <div className="wc-spacer" />
-        <button
-          title={pinned ? '取消固定' : '固定到此会话'}
-          aria-label={pinned ? '取消固定' : '固定到此会话'}
-          aria-pressed={!!pinned}
-          disabled={busy}
-          onClick={() =>
-            void action(async () => {
-              await unwrap(api.pin({ id, pinned: !pinned }));
-            })
-          }
-        >
-          {pinned ? <PinOff /> : <Pin />}
-        </button>
+        {!kept && (
+          <button
+            title={pinned ? '取消固定' : '固定到此会话'}
+            aria-label={pinned ? '取消固定' : '固定到此会话'}
+            aria-pressed={!!pinned}
+            disabled={busy}
+            onClick={() =>
+              void action(async () => {
+                await unwrap(api.pin({ id, pinned: !pinned }));
+              })
+            }
+          >
+            {pinned ? <PinOff /> : <Pin />}
+          </button>
+        )}
         <button
           title={expanded ? '回到侧栏' : '展开到主舞台'}
           aria-label={expanded ? '回到侧栏' : '展开到主舞台'}
@@ -337,7 +341,7 @@ export default function WidgetCanvas({ record, records, initial, expanded, info,
             >
               <Code2 />
               <span>{r.name}</span>
-              {r.pinned && <Pin />}
+              {canvasPinned(r) && <Pin />}
               <small>v{r.latest}</small>
               <time>{new Date(r.updatedAt).toLocaleDateString()}</time>
             </button>
@@ -553,10 +557,11 @@ export default function WidgetCanvas({ record, records, initial, expanded, info,
       <div className="wc-foot">
         <span>
           {historical ? '历史预览' : record.network ? '已允许联网' : '离线'} ·{' '}
-          {pinned ? '已固定到会话' : '随会话保存'}
+          {kept ? '由 Workstream 保留' : pinned ? '已固定到会话' : '随会话保存'}
         </span>
         <button
           onClick={() => {
+            if (!sessionId) return;
             composerTargets.deliver(sessionId, widgetMention(record) + '，参考第 ' + shown + ' 版，请修改：');
             revealComposer();
           }}

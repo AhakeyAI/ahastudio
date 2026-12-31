@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
-import type { AgentModelRole, AgentModelSetting, WorkstreamAgentModelsView } from '../types';
+import type { AgentModelRole, AgentModelSetting, TaskModelRole, TaskSkillOverrideValue, WorkstreamAgentModelsView } from '../types';
 
 /** The model settings of one Workstream, kept fresh over its own changes and the global defaults. */
 export function useWorkstreamAgentModels(workstreamId: string | null) {
@@ -40,6 +40,15 @@ export function useWorkstreamAgentModels(workstreamId: string | null) {
     return null;
   }, [workstreamId]);
 
+  const saveSkill = useCallback(async (role: TaskModelRole, value: TaskSkillOverrideValue): Promise<string | null> => {
+    if (!workstreamId) return '没有选中 Workstream';
+    const res = await getWorkstreamTransport().setTaskSkill({ workstreamId, role, value });
+    if (!res.ok) return res.error;
+    request.current += 1;
+    setState({ id: workstreamId, view: res.agentModels, error: null });
+    return null;
+  }, [workstreamId]);
+
   const own = state?.id === workstreamId ? state : null;
-  return { view: own?.view ?? null, error: own?.error ?? null, save };
+  return { view: own?.view ?? null, error: own?.error ?? null, save, saveSkill };
 }

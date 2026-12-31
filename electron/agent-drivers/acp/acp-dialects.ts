@@ -49,6 +49,8 @@ export interface AcpDialect {
   clientCapabilities?: Obj;
   request?(method: string, params: unknown): AcpClaimedRequest | undefined;
   settleRequest?(method: string, params: unknown): AcpSettledRequest | undefined;
+  /** Translates one of the agent's own notifications into the ACP `session/update` it stands for. */
+  extensionUpdate?(method: string, update: Obj): Obj | undefined;
   normalizeToolUpdate?(update: AcpToolUpdate): AcpToolUpdate;
   toolName?(update: AcpToolUpdate): string | undefined;
   /** An agent message chunk that announces a retry, shown as a warning instead of reply text. */
@@ -57,6 +59,12 @@ export interface AcpDialect {
   hookBlock?(meta: unknown): { reason: string } | undefined;
   /** The prompt text that runs the agent's own context compaction. */
   compactCommand?: string;
+  /** Usage reported during a compaction turn is the pre-compaction summary call's total, not the post-compaction window. */
+  compactionUsageIsStale?: true;
+  /** A concurrent `session/prompt` yields the active prompt in place without cancelling background work. */
+  promptSteers?: true;
+  /** True when the agent's `initialize` reply advertises the `_session/steering` extension. */
+  sessionSteering?(initialized: Obj): boolean;
   /** The mode that makes the agent read-only, and the one it normally runs in. */
   readOnlyMode?: { value: string; normal: string };
   /** Builds `_meta` for `session/new|load|resume` when the agent accepts appended system instructions natively. */
@@ -218,6 +226,11 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
   normalizeToolUpdate: normalizeAgyToolUpdate,
   // Avoid using the full command line as the tool name.
   toolName: (update) => (update.kind === 'execute' ? 'execute' : undefined),
+  compactCommand: '/compact',
+  // agy's compaction usage_update carries the summarization call's pre-compaction total.
+  compactionUsageIsStale: true,
+  // agy acp yields an active prompt on a concurrent session/prompt without cancelling background work.
+  promptSteers: true,
   systemPromptMeta: (initialized, instructions) =>
     object(object(object(object(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append === true
       ? { antigravity: { systemPrompt: { append: instructions } } }
@@ -299,8 +312,22 @@ function grokRequest(method: string, params: unknown): AcpClaimedRequest | undef
   return undefined;
 }
 
+/** Grok reports the compactions it starts itself (85% of the window by default) only on its extension channel. */
+const GROK_COMPACTION_STATUS: Readonly<Record<string, string>> = {
+  auto_compact_started: 'in_progress',
+  auto_compact_completed: 'completed',
+  auto_compact_failed: 'failed',
+  auto_compact_cancelled: 'cancelled',
+};
+
 export const GROK_DIALECT: AcpDialect = {
   request: grokRequest,
+  extensionUpdate: (method, update) => {
+    // Sent live as `session_notification`; Grok's docs and session files name the channel `session/update`.
+    if (!/^_?x\.ai\/session(?:_notification|\/update)$/u.test(method)) return undefined;
+    const status = GROK_COMPACTION_STATUS[text(update.sessionUpdate) ?? ''];
+    return status ? { sessionUpdate: 'compaction_update', status, error: update.error } : undefined;
+  },
   settleRequest: (method, params) => {
     if (method.replace(/^_/u, '') !== 'x.ai/exit_plan_mode') return undefined;
     const plan = text(object(params).planContent)?.trim() || 'The agent exited plan mode without writing a plan.';
@@ -313,6 +340,7 @@ export const GROK_DIALECT: AcpDialect = {
     return { reason: text(object(parsed.cancellationContext).reason)?.trim() || '被 Hook 拦截' };
   },
   compactCommand: '/compact',
+  compactionUsageIsStale: true,
   // Prefer an API key in the environment, then the cached sign-in; never prompt interactively.
   authMethod: (advertised, env) =>
     env.XAI_API_KEY?.trim() && advertised.includes('xai.api_key') ? 'xai.api_key'
@@ -339,12 +367,14 @@ function normalizeOpenCodeToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
 }
 
 export const OPENCODE_DIALECT: AcpDialect = {
-  clientCapabilities: { elicitation: { form: {} } },
+  // OpenCode sends `compaction_update` only to clients that advertise `session.compaction`.
+  clientCapabilities: { elicitation: { form: {} }, session: { compaction: {} } },
   request: (method, params) =>
     method === ACP_FORM_ELICITATION_METHOD ? { kind: 'question', ...acpFormQuestions(params) } : undefined,
   normalizeToolUpdate: normalizeOpenCodeToolUpdate,
   compactCommand: '/compact',
   readOnlyMode: { value: 'plan', normal: 'build' },
+  sessionSteering: (initialized) => object(object(initialized._meta).steering).supported === true,
 };
 
 export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunchSpec>> = {

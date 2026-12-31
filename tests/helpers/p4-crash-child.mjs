@@ -73,7 +73,10 @@ if (scenario === 'cli-turn' || scenario === 'receipt') {
   await store.flushDurable();
   if (scenario === 'cli-turn') {
     await service.spawnAgent(service.personCaller(ws.id), { handle: 'hang', cli: 'codex', readOnly: true, brief: 'do it' });
-    const row = await waitFor(async () => (await profile.orchestration.listOutbox({ kind: 'cli-turn' })).find((r) => r.state === 'sending'));
+    const row = await waitFor(async () => {
+      if (turns.length === 0) return null;
+      return (await profile.orchestration.listOutbox({ kind: 'cli-turn' })).find((r) => r.state === 'sending');
+    });
     ready({ workstreamId: ws.id, outboxId: row.id, agentId: row.agentId, turns: turns.length });
   } else {
     // The receipt's final batch never reaches the worker: the claim and the spawn are durable, the result is not.

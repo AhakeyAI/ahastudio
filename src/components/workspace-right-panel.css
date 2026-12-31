@@ -139,15 +139,16 @@
 .wrp-icon-btn:disabled { opacity: 0.4; cursor: default; }
 
 .wrp-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.wrp-main { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.wrp-body.has-preview .wrp-main { flex: 0 0 calc(var(--wrp-split, 0.42) * (100% - 5px)); min-height: 120px; }
-.wrp-body.is-preview-max .wrp-main { display: none; }
-.wrp-preview-host { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 120px; background: var(--wrp-surface); }
-.wrp-body.is-preview-max .wrp-preview-host { min-height: 0; border-top: 1px solid var(--wrp-line); }
+.wrp-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; }
+/* The list comes first in the document and sits to the right of the preview. */
+.wrp-body.has-preview { flex-direction: row-reverse; }
+.wrp-body.has-preview .wrp-main { flex: 0 0 calc(var(--wrp-split, 0.38) * (100% - 5px)); min-width: 120px; }
+.wrp-body.is-list-hidden .wrp-main { display: none; }
+.wrp-preview-host { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-width: 120px; min-height: 0; background: var(--wrp-surface); }
 /* List / preview separator: 5px grab area, 1px hairline, accent while hovered or dragged. */
-.wrp-split-handle { border: 0; width: 100%; position: relative; flex: 0 0 5px; margin: -2px 0; z-index: 2; cursor: row-resize; touch-action: none; }
-.wrp-split-handle::after { content: ''; position: absolute; left: 0; right: 0; top: 2px; height: 1px; background: var(--wrp-line); transition: background-color var(--dur-fast) var(--ease-standard), height var(--dur-fast) var(--ease-standard); }
-.wrp-split-handle:hover::after, .wrp-split-handle[data-dragging]::after, .wrp-split-handle:focus-visible::after { top: 1px; height: 3px; background: var(--wrp-accent); }
+.wrp-split-handle { border: 0; position: relative; flex: 0 0 5px; margin: 0 -2px; z-index: 2; cursor: col-resize; touch-action: none; }
+.wrp-split-handle::after { content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 1px; background: var(--wrp-line); transition: background-color var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard); }
+.wrp-split-handle:hover::after, .wrp-split-handle[data-dragging]::after, .wrp-split-handle:focus-visible::after { left: 1px; width: 3px; background: var(--wrp-accent); }
 .wrp-split-handle:focus-visible { outline: none; }
 
 .wrp-git-target-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
@@ -185,6 +186,7 @@
 .wrp-check { display: inline-flex; align-items: center; gap: 6px; color: var(--wrp-muted); cursor: pointer; user-select: none; }
 .wrp-check input { margin: 0; }
 .wrp-chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 3px; background: var(--wrp-chip-bg); color: var(--wrp-chip-ink); font-size: 10px; line-height: 16px; white-space: nowrap; }
+.wrp-preview-origin { display: block; flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
 .wrp-chip.is-accent { background: var(--wrp-accent-soft); color: var(--wrp-accent-ink); }
 .wrp-chip.is-warn { background: var(--wrp-warn-bg); color: var(--wrp-warn-ink); }
 .wrp-warn { color: var(--wrp-warn-ink); }
@@ -210,6 +212,21 @@
 .wrp-git-tools select, .wrp-git-agent select, .wrp-git-remotes select { min-width: 0; flex: 1; height: 26px; font-size: var(--fs-label); color: var(--wrp-ink-soft); background: var(--wrp-input-bg); border: 1px solid var(--wrp-border); border-radius: var(--radius-xs); }
 .wrp-changes .wrp-inline-error { max-height: 96px; overflow: auto; flex-shrink: 0; margin: 4px 8px; padding: 5px 8px; }
 .wrp-branch-bar { display: flex; align-items: center; gap: 8px; padding: 8px 8px 4px; min-width: 0; }
+.wrp-pr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 4px; padding: 0 8px 6px 16px; font-size: var(--fs-label); color: var(--wrp-ink); }
+.wrp-pr.is-muted { display: flex; gap: 6px; margin: 0; color: var(--wrp-muted); }
+.wrp-pr svg { flex: none; }
+.wrp-pr-main { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.wrp-pr-main:hover .wrp-pr-text { text-decoration: underline; text-underline-offset: 3px; }
+.wrp-pr-number { color: var(--wrp-muted); font-variant-numeric: tabular-nums; }
+.wrp-pr-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wrp-pr.is-muted .wrp-pr-text { flex: 1; }
+.wrp-pr-facts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 10px; padding-left: 19px; color: var(--wrp-muted); }
+.wrp-pr-facts [data-tone='success'] { color: var(--wrp-ok-ink); }
+.wrp-pr-facts [data-tone='warning'] { color: var(--wrp-warn-ink); }
+.wrp-pr-facts [data-tone='danger'] { color: var(--wrp-err-ink); }
+.wrp-pr-facts [data-tone='accent'] { color: var(--wrp-accent); }
+.wrp-pr-link { margin-left: auto; }
+.wrp-pr-link:disabled { opacity: 0.5; cursor: default; }
 .wrp-branch { position: relative; min-width: 0; flex: 1; }
 .wrp-branch-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--wrp-ink); cursor: pointer; font-weight: 600; }
 .wrp-branch-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -288,6 +305,7 @@
 .wrp-wt-actions .wrp-icon-btn { margin-left: auto; }
 .wrp-wt-form { display: flex; flex-direction: column; gap: 8px; margin: 0 8px 8px; padding: 10px; border: 1px solid var(--wrp-border-accent); border-radius: var(--radius-sm); background: var(--wrp-surface-tint); }
 .wrp-wt-form-head { display: flex; align-items: center; justify-content: space-between; }
+.wrp-wt-trust { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-meta); }
 .wrp-segmented { display: inline-flex; align-self: flex-start; padding: 2px; border-radius: 5px; background: var(--wrp-segmented-bg); }
 .wrp-segmented button { border: 0; background: transparent; padding: 3px 10px; border-radius: var(--radius-xs); color: var(--wrp-muted); cursor: pointer; }
 .wrp-segmented button.is-on { background: var(--wrp-surface); color: var(--wrp-ink); box-shadow: var(--shadow-xs); }

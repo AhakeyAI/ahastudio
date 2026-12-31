@@ -2,7 +2,7 @@ import type { AgentDriverId } from '../agent-drivers/driver-capabilities.js';
 import type {
   AgentPermissionState, CodexAutoReviewDenial, EffectivePermissionState, PermissionExecutionScope,
 } from './agent-permissions.js';
-import type { CodexModelOption } from './codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from './codex-catalog.js';
 
 export type {
   AgentPermissionChoice, AgentPermissionMode, AgentPermissionState, EffectivePermissionState, PermissionExecutionScope,
@@ -249,6 +249,8 @@ export interface AgentSessionDriver {
   open(input: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
+    /** When true and `requiredTool` is null, warm optional MCP in the background instead of blocking `open()`. */
+    deferOptionalMcp?: boolean;
   } & DriverPermissionInput): Promise<string>;
   /** `model`, `effort`, `policy`, and `network` apply to this turn and stay in effect for later ones. */
   startTurn(input: {
@@ -265,6 +267,8 @@ export interface AgentSessionDriver {
   setName?(name: string): Promise<boolean>;
   /** Models the live process offered for this conversation; Codex lists its own through `CodexCatalog`. */
   models?(): CodexModelOption[];
+  /** Skills and slash commands the live process offered for this conversation (e.g. Claude `initialize.commands`). */
+  skills?(): CodexSkillOption[];
   /** Compacts the provider conversation's context window (Codex `thread/compact/start`). */
   compactThread?(turnKey: string): Promise<TurnDelivery>;
   /** Uploads thread logs and an optional reason to the provider (Codex `feedback/upload`). */

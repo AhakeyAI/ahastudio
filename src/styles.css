@@ -1,50 +1,3 @@
-/* ---------- Settings Window (standalone, opaque) ---------- */
-
-.settings-window {
-  display: flex;
-  flex-direction: column;
-  min-height: 100vh;
-  background: var(--bg-canvas);
-  color: var(--ink-primary);
-}
-
-.settings-window-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 20px 24px 16px;
-  border-bottom: 1px solid var(--border-subtle);
-  /* Draggable title bar region for macOS */
-  -webkit-app-region: drag;
-}
-
-.settings-window-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 0;
-}
-
-/* Force solid opaque backgrounds inside settings window — no glass effect */
-.settings-window-body .drawer-settings {
-  padding: 20px 24px;
-  border-bottom: 1px solid var(--border-subtle);
-  margin: 0;
-  background: var(--bg-sidebar);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
-.settings-window-body .drawer-settings:last-child {
-  border-bottom: none;
-}
-
-/* Override any bg-glass references inside the settings window */
-.settings-window [class*="glass"] {
-  background: var(--bg-sidebar);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
 /* ── Stage tab bar (dynamic windows) ─────────────────────────────────
    Base look; .local-terminal-workspace refines layout in local-terminal-workspace.css. */
 
@@ -208,106 +161,6 @@
 .shell-terminal .xterm { height: 100%; }
 .terminal-session-surface { height: 100%; width: 100%; overflow: hidden; }
 .local-terminal-body .shell-terminal > [role="status"] { padding: 8px 12px; color: var(--ink-muted); }
-
-/* Persistent settings band (voice lock etc.). The armed state uses the accent, not an alarm colour. */
-.drawer-settings {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-sidebar);
-}
-.drawer-settings-armed {
-  background: var(--accent-soft);
-  border-bottom: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-}
-.drawer-settings-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.drawer-settings-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.drawer-settings-title {
-  font-size: var(--fs-dense);
-  font-weight: 600;
-  color: var(--ink-strong);
-}
-.drawer-settings-armed .drawer-settings-title { color: var(--accent-text); }
-.voice-lock-title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.drawer-settings-hint {
-  font-size: var(--fs-label);
-  color: var(--ink-muted);
-  line-height: 1.4;
-}
-
-/* Stop button for an in-progress voice-lock capture. Stopping is not an error, so it stays neutral. */
-.voice-lock-cancel {
-  flex: 0 0 auto;
-  padding: 6px 14px;
-  font-size: var(--fs-meta);
-  font-weight: 600;
-  color: var(--ink-strong);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-pill);
-  box-shadow: var(--shadow-xs);
-  transition: background var(--dur-fast), border-color var(--dur-fast), transform var(--dur-fast);
-}
-.voice-lock-cancel:hover {
-  background: color-mix(in srgb, var(--ink-primary) 5%, var(--bg-surface));
-  border-color: var(--ink-muted);
-}
-.voice-lock-cancel:active { transform: scale(0.97); }
-
-.voice-lock-progress-track {
-  height: 4px;
-  background: var(--bg-hover);
-  border-radius: 2px;
-  margin-top: 8px;
-  overflow: hidden;
-}
-
-.voice-lock-progress-bar {
-  height: 100%;
-  background: var(--accent);
-  transition: width var(--dur-base) var(--ease-standard);
-}
-
-.voice-lock-toast {
-  margin-left: 8px;
-  font-size: var(--fs-label);
-}
-
-.voice-lock-toast-info { color: var(--accent-text); }
-.voice-lock-toast-warn { color: var(--status-warning-ink); }
-.voice-lock-toast-error { color: var(--status-danger-ink); }
-.voice-lock-toast-muted { color: var(--ink-muted); }
-
-.drawer-toggle {
-  position: relative;
-  flex: 0 0 auto;
-  width: 38px; height: 22px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-selected);
-  border: 1px solid var(--border-subtle);
-  transition: background var(--dur-fast), border-color var(--dur-fast);
-}
-.drawer-toggle-knob {
-  position: absolute;
-  top: 2px; left: 2px;
-  width: 16px; height: 16px;
-  border-radius: 50%;
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-xs);
-  transition: transform var(--dur-base) var(--ease-spring-soft), background-color var(--dur-fast) var(--ease-standard);
-}
-.drawer-toggle-on {
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.drawer-toggle-on .drawer-toggle-knob {
-  transform: translateX(16px);
-  background: var(--accent-ink);
-}
 
 /* ----- Orchestration & Workstream persistence health banners ----- */
 .orchestration-persistence-banner-stack {
@@ -620,29 +473,96 @@
   max-width: min(380px, 80vw);
 }
 
-/* BackendAvatar SVG in participant panel */
-.backend-avatar-svg {
-  border-radius: 50%;
+/* BackendAvatar: unified rounded-square CLI app-icon tiles */
+.backend-avatar-tile {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 24%;
+  user-select: none;
+}
+
+.backend-avatar-tile::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.backend-avatar-tile[data-surface="light"]::after {
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+.backend-avatar-tile[data-surface="dark"]::after {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12), var(--highlight-top);
+}
+
+.backend-avatar-tile[data-surface="brand"]::after {
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.22);
+}
+
+.backend-avatar-tile[data-surface="neutral"] {
+  background: var(--bg-hover);
+  color: var(--ink-strong);
+}
+
+.backend-avatar-tile[data-surface="neutral"]::after {
+  box-shadow: inset 0 0 0 1px var(--border-subtle), var(--highlight-top);
+}
+
+/* Official brand tile palettes */
+.backend-avatar-tile[data-cli="codex"] { background: #ffffff; color: #111114; }
+.backend-avatar-tile[data-cli="claude"] { background: #d97757; color: #ffffff; }
+.backend-avatar-tile[data-cli="opencode"] { background: #211e1e; color: #f1ecec; }
+.backend-avatar-tile[data-cli="qoder"] { background: #171717; }
+.backend-avatar-tile[data-cli="kimi"] { background: #000000; }
+.backend-avatar-tile[data-cli="qwen"] { background: linear-gradient(145deg, #7460ff 0%, #5843e6 100%); color: #ffffff; }
+.backend-avatar-tile[data-cli="pi"] { background: #18191f; color: #f4f4f5; }
+.backend-avatar-tile[data-cli="antigravity"] { background: #ffffff; }
+.backend-avatar-tile[data-cli="grok"] { background: #0a0a0d; color: #ffffff; }
+.backend-avatar-tile[data-cli="gemini"] { background: #ffffff; }
+
+.backend-avatar-tile > svg {
   display: block;
 }
 
-.backend-avatar-svg.backend-avatar-speaking {
+.backend-avatar-media {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.backend-avatar-media.is-cover {
+  object-fit: cover;
+}
+
+.backend-avatar-media.is-contain {
+  width: 68%;
+  height: 68%;
+  object-fit: contain;
+}
+
+/* kimi.jpeg has opaque pale corners outside its baked rounded square; slight overscan clips them cleanly. */
+.backend-avatar-tile[data-cli="kimi"] .backend-avatar-media {
+  transform: scale(1.08);
+}
+
+.backend-avatar-initial {
+  font-weight: 600;
+  line-height: 1;
+}
+
+.backend-avatar-tile.backend-avatar-speaking {
   animation: avatar-pulse 1.2s ease-in-out infinite;
 }
 
 @keyframes avatar-pulse {
   0%, 100% { filter: brightness(1); }
   50% { filter: brightness(1.15); }
-}
-
-.backend-avatar-img {
-  border-radius: 50%;
-  object-fit: cover;
-  display: block;
-}
-
-.backend-avatar-img.backend-avatar-speaking {
-  animation: avatar-pulse 1.2s ease-in-out infinite;
 }
 /* ==========================================================================
    Handheld UI mode. APPEND-ONLY block.

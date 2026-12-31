@@ -15,7 +15,10 @@ export interface VoiceLockEnrollState {
 }
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
+export type SettingsSection =
+  | 'appearance' | 'terminal' | 'voice-input'
+  | 'cli-agents' | 'agent-defaults' | 'collaboration' | 'memory' | 'environment' | 'hooks'
+  | 'forge' | 'updates' | 'about';
 
 export type AppUpdateChannel = 'stable' | 'beta';
 
@@ -714,6 +717,7 @@ export interface AgentSessionsApi {
   skills: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ skills: CodexSkillOption[] }>;
   setSkillEnabled: (opts: { id: string; path: string; enabled: boolean }) => AgentSessionResult;
   plugins: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ plugins: CodexPluginOption[] }>;
+  setPluginEnabled?: (opts: { id: string; pluginId: string; enabled: boolean }) => AgentSessionResult;
   searchFiles: (opts: { id: string; query: string }) => AgentSessionResult<{ files: CodexFileMatch[] }>;
   attachImage: (opts: { id: string; name: string; mime: string; data: string }) =>
     AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'localImage' }> }>;
@@ -742,11 +746,12 @@ export interface AgentSessionsApi {
   goal?: (opts: { id: string; action: AgentGoalAction }) => AgentSessionResult<{ goal: AgentSessionGoal | null; message: string }>;
   /** Uploads the current thread and Codex logs to OpenAI (`/feedback`). */
   uploadFeedback?: (opts: { id: string; reason?: string }) => AgentSessionResult<{ feedbackId: string }>;
-  /** Past Codex conversations in a folder, newest first, without Worker threads. */
-  history?: (opts: { cwd: string; search?: string; archived?: boolean; cursor?: string | null }) =>
+  /** Past provider conversations in a folder, newest first, without Worker threads. */
+  history?: (opts: { cwd: string; provider?: AgentDriverId; search?: string; archived?: boolean; cursor?: string | null }) =>
     AgentSessionResult<{ threads: CodexThreadSummary[]; nextCursor: string | null }>;
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
-  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy; provider?: AgentDriverId; cwd?: string; title?: string }) =>
+    AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
   onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;
   /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */
@@ -900,18 +905,25 @@ export interface DiagnosticsApi {
 
 export interface WidgetTheme { dark: boolean; vars: Record<string, string> }
 export interface WidgetRecord {
-  pinned?: boolean;
-  id: string; sessionId: string; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
+  id: string; sessionId: string | null; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
   errors: { source: string; text: string; at: number }[];
+  /** Absent: it belongs to its conversation. */
+  scope?: 'session' | 'workstream'; workstreamId?: string | null; pinned?: boolean; workspaceRead?: boolean;
+  /** An agent changed it since the person allowed the network; off until they allow it again. */
+  networkPaused?: boolean;
 }
+export type WidgetPlace = 'inline' | 'dialog' | 'panel' | 'canvas';
+/** What `aha.workspace` shows a widget; the renderer only passes it on. */
+export interface WidgetWorkspaceValue { seq: number; snapshot: Record<string, unknown> }
 export interface WidgetWindow {
-  frame: string; version: number; place: 'inline' | 'dialog' | 'canvas'; visible: boolean; width: number; height: number; since: number; value: unknown;
+  frame: string; version: number; place: WidgetPlace; visible: boolean; width: number; height: number; since: number; value: unknown;
 }
 export type WidgetStateSnapshot = { revision: number; value: Record<string, unknown> };
 export type WidgetEvent =
   | { kind: 'enabled'; enabled: boolean; canvas: boolean }
   | { kind: 'record'; record: WidgetRecord }
-  | { kind: 'removed'; id: string; sessionId: string }
+  | { kind: 'removed'; id: string; sessionId: string | null }
+  | { kind: 'workspace'; frame: string; value: WidgetWorkspaceValue }
   | ({ kind: 'state'; id: string } & WidgetStateSnapshot)
   | { kind: 'windows'; id: string; windows: WidgetWindow[] }
   | { kind: 'run'; frame: string; call: string; code: string };
@@ -929,13 +941,19 @@ export interface WidgetsApi {
   capture: (opts: { frame: string; id: string; version: number; x: number; y: number; width: number; height: number }) => WidgetResult<BrowserShot>;
   share: (opts: { id: string; version: number; png: string }) => WidgetResult<string>;
   exportHtml: (opts: { id: string; version: number }) => WidgetResult<boolean>;
-  list: (opts: { sessionId: string }) => WidgetResult<WidgetRecord[]>;
+  list: (opts: { sessionId: string } | { workstreamId: string }) => WidgetResult<WidgetRecord[]>;
   get: (opts: { id: string }) => WidgetResult<WidgetRecord | null>;
   source: (opts: { id: string; version?: number }) => WidgetResult<string>;
-  create: (opts: { sessionId: string; name: string; html: string }) => WidgetResult<WidgetRecord>;
+  create: (opts: { name: string; html: string } & ({ sessionId: string } | { workstreamId: string; workspaceRead?: boolean })) => WidgetResult<WidgetRecord>;
   remove: (opts: { id: string }) => WidgetResult;
   setNetwork: (opts: { id: string; on: boolean }) => WidgetResult;
-  open: (opts: { id: string; version?: number; place: WidgetWindow['place']; theme: WidgetTheme }) =>
+  /** Hands a conversation's widget to the Workstream that conversation belongs to. */
+  promote: (opts: { id: string }) => WidgetResult<WidgetRecord>;
+  setPinned: (opts: { id: string; on: boolean }) => WidgetResult;
+  setWorkspaceRead: (opts: { id: string; on: boolean }) => WidgetResult;
+  workspace: (opts: { frame: string; watch: boolean }) => WidgetResult<WidgetWorkspaceValue>;
+  workspaceDoc: (opts: { frame: string; path: string }) => WidgetResult<{ path: string; revision: number; content: string }>;
+  open: (opts: { id: string; version?: number; place: WidgetPlace; theme: WidgetTheme }) =>
     WidgetResult<{ frame: string; url: string; version: number; network: boolean; readOnly: boolean; snapshotAt: number | null; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
   update: (opts: { frame: string; visible?: boolean; width?: number; height?: number; ready?: true; value?: string }) => WidgetResult<boolean>;
   close: (opts: { frame: string }) => WidgetResult;
@@ -1114,6 +1132,7 @@ export interface VibeMeetApi {
     set: (state: PersistedWorkspaceState) => Promise<{ ok: boolean; error?: string }>;
   };
 
+  forge?: ForgeApi;
   git?: GitApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
@@ -1131,6 +1150,14 @@ export interface VibeMeetApi {
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
     /** Titles of the Workstreams with their own setting for a custom kind. */
     taskKindUsage?: (kind: CustomTaskKindId) => Promise<{ ok: true; workstreams: string[] } | { ok: false; error: string }>;
+    /** Discovered SKILL.md folders (global user skills, or project + user when `projectRoot` is given). */
+    listSkills?: (opts?: { projectRoot?: string | null }) => Promise<{ ok: true; skills: DiscoveredSkillOption[] } | { ok: false; error: string }>;
+    /** Opens a native directory picker and verifies the chosen folder contains `SKILL.md`. */
+    pickSkillDir?: (opts?: { defaultPath?: string | null }) => Promise<
+      | { ok: true; canceled: true }
+      | { ok: true; canceled: false; dirPath: string; name: string; description: string }
+      | { ok: false; error: string }
+    >;
     onChanged: (cb: () => void) => () => void;
   };
   agentSessions?: AgentSessionsApi;
@@ -1317,7 +1344,8 @@ export interface GitApi {
   compare: (opts: { cwd: string; sourceRef: string; targetRef: string; sourceWorktreePath?: string }) => Promise<GitBranchComparisonResult>;
   /** One file's diff between two pinned commits (branch outcome: `merge-base..branch`). */
   rangeDiff: (opts: { cwd: string; base: string; head: string; path: string; contextLines?: number }) => Promise<GitDiffResult>;
-  worktreeSetup: (opts: { cwd: string; command?: string }) => Promise<{ ok: true; command: string } | { ok: false; error: string }>;
+  worktreeSetup: (opts: { cwd: string; command?: string; revoke?: 'setup' | 'hooks' }) =>
+    Promise<{ ok: true; command: string; setupTrusted?: boolean; hooksTrusted?: boolean } | { ok: false; error: string }>;
   addWorktree: (opts: {
     cwd: string;
     worktreePath: string;
@@ -1472,6 +1500,27 @@ export type TaskKind = 'research' | 'review' | 'test' | 'integration' | CustomTa
 export interface CustomTaskKind { id: CustomTaskKindId; name: string; description: string }
 /** `task:<kind>` narrows the task agents' setting to one kind of work. */
 export type AgentModelRole = 'coordinator' | 'task' | `task:${TaskKind}` | 'swarm';
+export type TaskModelRole = 'task' | `task:${TaskKind}`;
+export type GlobalTaskSkillSettings = Partial<Record<TaskModelRole, string>>;
+export type TaskSkillSettings = Partial<Record<TaskModelRole, string | null>>;
+export interface EffectiveTaskSkill {
+  skill: string | null;
+  source: 'workstream' | 'global' | 'none';
+}
+export type TaskSkillOverrideValue =
+  | { mode: 'inherit' }
+  | { mode: 'none' }
+  | { mode: 'set'; skill: string };
+
+export interface DiscoveredSkillOption {
+  name: string;
+  description: string;
+  dirPath: string;
+  skillFilePath: string;
+  scope: 'project' | 'user';
+  rootLabel: string;
+  referenceCount: number;
+}
 
 export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
 
@@ -1499,6 +1548,9 @@ export interface WorkstreamAgentModelsView {
   override: AgentModelSettings;
   global: AgentModelSettings;
   effective: Record<AgentModelRole, EffectiveAgentModel>;
+  skillOverride?: TaskSkillSettings;
+  globalSkills?: GlobalTaskSkillSettings;
+  effectiveSkills?: Record<TaskModelRole, EffectiveTaskSkill>;
   kinds: CustomTaskKind[];
   orchestrator: { cliId: string; sessionId: string | null };
 }
@@ -1508,7 +1560,20 @@ export type WorkstreamObjectiveAction = 'pause' | 'resume' | 'confirm' | 'reject
 export interface WorkstreamObjectiveLimits { maxFollowUps: number; maxHours: number | null; maxAgentTurns: number | null }
 
 /** The goal of one Workstream with its acceptance criteria, limits and where it stands (null objective: none set). */
+/** A command the person allowed for every agent of one Workstream. */
+export interface TrustedCommand { id: string; summary: string }
+export interface NewWorkstreamInput {
+  title: string;
+  goal: string;
+  repoPaths: string[];
+  cliId?: string;
+  permission?: AgentPermissionState;
+  network?: boolean;
+  gitDelivery?: { config: Partial<GitDeliveryTargetConfig>; goal: GitDeliveryCeiling };
+  template?: { id: string; version: number };
+}
 export interface WorkstreamObjectiveView {
+  resumeByDefault?: boolean;
   /** The proposed goal while the objective is a draft. */
   goal: string;
   objective: {
@@ -1573,6 +1638,8 @@ export interface OrchestrationSettings {
   /** Global model defaults per role; a Workstream's own setting wins. */
   agentModels?: AgentModelSettings;
   taskKinds?: CustomTaskKind[];
+  /** Global SKILL.md bindings per task role (`task` or `task:<kind>`). */
+  taskSkills?: GlobalTaskSkillSettings;
 }
 
 export interface PermissionPolicySettings {
@@ -1598,6 +1665,8 @@ export interface OrchestrationSettingsPatch {
   agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
   /** One entry per custom kind to add or change; null deletes it. */
   taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
+  /** One entry per task role to bind a SKILL.md name or local directory; null clears it. */
+  taskSkills?: Partial<Record<TaskModelRole, string | null>>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1654,7 +1723,7 @@ export type WorkerTimelineItem =
       exitCode: number | null;
       durationMs: number | null;
     })
-  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; activityFileCount?: number })
+  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; error?: string | null; activityFileCount?: number })
   | (WorkerTimelineItemBase & {
       kind: 'tool_call';
       status: WorkerTimelineItemStatus;
@@ -1827,6 +1896,8 @@ export interface GitDeliveryTargetConfig {
   allowedRemotes: string[];
   allowedTargetBranches: string[];
   protectedBranches: string[];
+  /** Which pushes ask the person first; `sub-agents` is what older records do. */
+  pushApproval: 'sub-agents' | 'always' | 'never';
 }
 export interface GitPendingAction {
   operationId: string;
@@ -1897,9 +1968,9 @@ export interface GitDeliverySnapshot {
   issues?: GitDeliveryIssue[];
   /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
   recentActivity?: GitDeliveryActivity[];
-  /** Sub-agent GitCommit / GitPush requests waiting for the person (blocked only by unverified isolation). */
+  /** Sub-agent GitCommit / GitPush requests waiting for the person (untrusted hooks, or a push from an unverified CLI). */
   approvals?: GitDeliveryApprovalView[];
-  /** The person trusted managed commits / pushes for this session (in memory; ends on restart). */
+  /** The person trusted managed pushes for this session (in memory; ends on restart). */
   sessionTrusted?: boolean;
   sessionTrustedAt?: number | null;
 }
@@ -1925,6 +1996,9 @@ export interface GitDeliveryApprovalView {
   payloadHash: string;
   requiredLevel: GitDeliveryCeiling;
   driver: { cliId: string; platform: string; mode?: string | null } | null;
+  /** What stopped it; `hooks`: the repository's hooks are not trusted yet. */
+  cause: 'push' | 'hooks';
+  hooks: string[];
   reason: string;
   requestedAt: string;
 }
@@ -2021,7 +2095,7 @@ export interface SwarmMemberView {
   brief: string;
   pendingWakes: number;
   /** Permission requests waiting for the person; older main processes omit it. */
-  grantRequests?: Array<{ id: string; summary: string; reason: string; at: string }>;
+  grantRequests?: Array<{ id: string; summary: string; reason: string; at: string; rememberable?: boolean }>;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
   lastTurnText: string | null;
@@ -2213,7 +2287,8 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
-  pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
+  /** `rememberable`: the person may allow this exact command for the whole Workstream. */
+  pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string; rememberable?: boolean }>;
   createdAt: string;
   updatedAt: string;
 }
@@ -2305,7 +2380,48 @@ export interface WorkstreamSummaryCounts {
   inReview: number;
   pendingAsks: number;
   waitingOnYou: number;
+  /** Absent on older hosts. */
+  attention?: WorkstreamAttention[];
   readOnly: boolean;
+}
+
+/** One decision of a whole Workstream that waits for the person. */
+export interface WorkstreamAttention {
+  kind: 'objective-draft' | 'objective-review' | 'objective-paused' | 'plan' | 'deliver';
+  id: string;
+  text: string;
+  note: string | null;
+  at: string;
+  swarmId?: string;
+}
+
+/** What would go from the integration into the target branch right now. */
+export interface WorkstreamDeliveryReview {
+  integrationId: string;
+  branch: string;
+  targetBranch: string;
+  headOid: string;
+  targetOid: string;
+  sources: string[];
+  commits: string[];
+  commitCount: number;
+  files: { status: string; path: string }[];
+  fileCount: number;
+  blocked: string | null;
+  needsUpdate: boolean;
+}
+
+/** The integration went into the target through a pull request on the host. */
+export interface WorkstreamMergedPullRequest { url: string; number: number; at: string; targetBranch: string }
+
+export interface WorkstreamDelivery {
+  id: string;
+  targetBranch: string;
+  beforeOid: string;
+  afterOid: string;
+  commits: number;
+  at: string;
+  undoneAt: string | null;
 }
 
 export interface WorkstreamSnapshot {
@@ -2372,13 +2488,18 @@ export type WorkstreamDeleteResult =
 
 export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 
+/** `unknown`: the skill folders of this CLI are not known, or could not be read. */
+export type CliSkillStatus = 'installed' | 'missing' | 'unknown';
+
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
   setActive: (opts: { workstreamId: string }) => WorkstreamResult;
   boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
   askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
-  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }) => WorkstreamResult<{ workstream: Workstream }>;
+  createWorkstream: (opts: NewWorkstreamInput) => WorkstreamResult<{ workstream: Workstream }>;
+  /** Whether a skill is in the person's own skill folders of each CLI. */
+  skillStatus?: (opts: { skill: string; cliIds: string[] }) => WorkstreamResult<{ status: Record<string, CliSkillStatus> }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
   archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
   restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
@@ -2395,13 +2516,22 @@ export interface WorkstreamApi {
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
-  respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }) => WorkstreamResult<{ resolved: boolean }>;
+  respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }) => WorkstreamResult<{ resolved: boolean }>;
+  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: WorkstreamMergedPullRequest }>;
+  deliver?: (opts: { workstreamId: string; headOid: string; targetOid: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
+  undoDelivery?: (opts: { workstreamId: string; deliveryId: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
+  requestTargetUpdate?: (opts: { workstreamId: string }) => WorkstreamResult<object>;
+  setNetwork?: (opts: { workstreamId: string; network: boolean }) => WorkstreamResult<object>;
+  trustedCommands?: (opts: { workstreamId: string }) => WorkstreamResult<{ commands: TrustedCommand[] }>;
+  forgetTrustedCommand?: (opts: { workstreamId: string; id: string }) => WorkstreamResult<{ commands: TrustedCommand[] }>;
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator?: (opts: { workstreamId: string; mode: OrchestratorRolloverMode }) => WorkstreamResult<{ mode: OrchestratorRolloverMode; accepted: true }>;
   /** The model settings of one Workstream (null setting: inherit the global default). */
   agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
   setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  setTaskSkill?: (opts: { workstreamId: string; role: TaskModelRole; value: TaskSkillOverrideValue }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  listSkills?: (opts: { workstreamId: string }) => WorkstreamResult<{ skills: DiscoveredSkillOption[]; projectRoot: string | null }>;
   objective?: (opts: { workstreamId: string }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   setObjective?: (opts: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   objectiveAction?: (opts: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
@@ -2467,4 +2597,365 @@ export interface DeliveryReviewSummary {
   target: string;
   reason: string | null;
   createdAt: number;
+}
+
+/** GitHub, mirrored from `electron/forge/forge-types.ts`. */
+export type ForgeCredentialSource = 'app' | 'GH_TOKEN' | 'GITHUB_TOKEN' | 'gh';
+
+export interface ForgeRepoRef {
+  host: string;
+  /** `owner/name`; may hold more segments on hosts with nested groups. */
+  path: string;
+}
+
+export type ForgeErrorCode =
+  | 'signed_out' | 'unauthorized' | 'credential_unreadable' | 'encryption_unavailable' | 'invalid_token'
+  | 'forbidden' | 'sso_required' | 'not_found' | 'rate_limited' | 'offline' | 'timeout' | 'cancelled'
+  | 'unsupported_host' | 'bad_response' | 'server_error' | 'git_error' | 'rejected';
+
+export interface ForgeFailure {
+  code: ForgeErrorCode;
+  message: string;
+  /** Epoch ms after which the host accepts requests again. */
+  retryAt?: number;
+  /** A github.com page where the person can solve the problem (SAML authorization). */
+  url?: string;
+  source?: ForgeCredentialSource;
+}
+
+export interface ForgeAccount {
+  host: string;
+  login: string;
+  source: ForgeCredentialSource;
+}
+
+export interface ForgeHostStatus {
+  host: string;
+  /** Where the credential in use comes from, or null when there is none. */
+  source: ForgeCredentialSource | null;
+  /** A token is saved in the app, readable or not. */
+  saved: boolean;
+  account: ForgeAccount | null;
+  failure: ForgeFailure | null;
+}
+
+export type ForgeChecksState = 'none' | 'pending' | 'passing' | 'failing' | 'unavailable';
+
+export interface ForgeChecksSummary {
+  state: ForgeChecksState;
+  total: number;
+  failed: number;
+  pending: number;
+}
+
+export interface ForgePullRequestRef {
+  repo: ForgeRepoRef;
+  number: number;
+  headRepo: string;
+  headBranch: string;
+}
+
+export interface ForgePullRequestSummary extends ForgePullRequestRef {
+  title: string;
+  url: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  headOid: string;
+  baseBranch: string;
+  checks: ForgeChecksSummary;
+  reviewDecision: 'approved' | 'changes_requested' | 'review_required' | null;
+  /** Null when the credential may not read review threads. */
+  unresolvedThreads: number | null;
+  /** The pull request has more threads than were read, so the count is a lower bound. */
+  unresolvedIncomplete: boolean;
+  /** Names of the checks that failed; null when the credential may not read checks. */
+  failedChecks: string[] | null;
+  /** Unresolved threads somebody else started; null when the credential may not read them. */
+  openThreads: string[] | null;
+}
+
+/** What went wrong with a linked pull request since the person last knew. */
+export interface ForgeAlert {
+  at: number;
+  checks: string[];
+  threads: number;
+  changesRequested: boolean;
+}
+
+/** `session:<id>` or `workstream:<id>`. */
+export type ForgeLinkOwner = `session:${string}` | `workstream:${string}`;
+
+export interface ForgeLinkedPullRequest {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+  /** Linked by the person or by creating it here, rather than read from the branch. */
+  explicit: boolean;
+  /** What GitHub last said; null before the first answer. */
+  pullRequest: ForgePullRequestSummary | null;
+  /** Why the last read failed. */
+  failure: ForgeFailure | null;
+  alert: ForgeAlert | null;
+}
+
+export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
+
+/** A conversation or Workstream working in a checkout of a repository. */
+export interface ForgePlace {
+  owner: ForgeLinkOwner;
+  /** Its working folder, or the root of the Workstream's repository. */
+  cwd: string;
+  /** Null while no branch is checked out. */
+  branch: string | null;
+}
+
+export type ForgeReviewSection = 'mine' | 'requested' | 'team';
+
+export interface ForgePullRequestQuery {
+  sections: ForgeReviewSection[];
+  text: string;
+  state: 'open' | 'closed';
+  /** Continues one section after the rows already shown. */
+  cursor?: string;
+}
+
+export interface ForgePullRequestItem {
+  repo: ForgeRepoRef;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  createdAt: string;
+  updatedAt: string;
+  checks: ForgeChecksState;
+}
+
+export interface ForgePullRequestList {
+  items: ForgePullRequestItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgePullRequestLists {
+  sections: Partial<Record<ForgeReviewSection, ForgePullRequestList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeReviewer {
+  name: string;
+  state: 'requested' | 'approved' | 'changes_requested' | 'commented' | 'dismissed';
+}
+
+export interface ForgeCheck {
+  /** `run:<check run id>`, or `status:<name>` for a service that only reports a state. */
+  id: string;
+  name: string;
+  /** The workflow it belongs to. */
+  group: string | null;
+  state: 'passed' | 'failed' | 'cancelled' | 'pending' | 'skipped';
+  url: string | null;
+}
+
+/** How the author of a comment relates to the repository; `outside` is everyone who may not write to it. */
+export type ForgeRelation = 'self' | 'owner' | 'member' | 'collaborator' | 'outside';
+
+export interface ForgeComment {
+  id: string;
+  author: string;
+  relation: ForgeRelation;
+  /** Untrusted Markdown. */
+  body: string;
+  at: string;
+  url: string;
+}
+
+export type ForgeActivity =
+  | ({ kind: 'comment' } & ForgeComment)
+  | ({ kind: 'review'; state: Exclude<ForgeReviewer['state'], 'requested'> } & ForgeComment)
+  | {
+    kind: 'thread'; id: string; at: string; path: string; line: number | null; resolved: boolean; outdated: boolean;
+    comments: ForgeComment[]; omitted: number;
+  }
+  | { kind: 'commit'; id: string; oid: string; title: string; author: string; at: string }
+  | {
+    kind: 'event'; id: string; author: string; at: string;
+    event: 'opened' | 'merged' | 'closed' | 'reopened' | 'ready' | 'drafted' | 'force_pushed';
+  };
+
+export interface ForgePullRequestDetail {
+  summary: ForgePullRequestSummary;
+  /** Untrusted Markdown. */
+  body: string;
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  conflicting: boolean;
+  labels: { name: string; color: string | null }[];
+  reviewers: ForgeReviewer[];
+  checkRuns: ForgeCheck[];
+  checkRunsOmitted: number;
+  /** Oldest first. */
+  activity: ForgeActivity[];
+  activityIncomplete: boolean;
+}
+
+/** What the person picked to have fixed, by the ids of the pull request's checks, threads, comments and reviews. */
+export interface ForgeFixRequest {
+  repo: string;
+  number: number;
+  checks: string[];
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export interface ForgeFixPrompt {
+  text: string;
+  included: number;
+  total: number;
+  /** What could not be read, such as an expired log. */
+  notes: string[];
+}
+
+export interface ForgeIssueRef {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+}
+
+/** `repos`: every issue of the repositories in the query. */
+export type ForgeIssueSection = 'assigned' | 'repos' | 'mine';
+
+export interface ForgeIssueQuery {
+  sections: ForgeIssueSection[];
+  text: string;
+  state: 'open' | 'closed';
+  repos: string[];
+  /** Continues one section after the rows already shown. */
+  cursor?: string | undefined;
+}
+
+export interface ForgeIssueItem extends ForgeIssueRef {
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'completed' | 'not_planned';
+  createdAt: string;
+  updatedAt: string;
+  comments: number;
+  labels: { name: string; color: string | null }[];
+}
+
+export interface ForgeIssueList {
+  items: ForgeIssueItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgeIssueLists {
+  sections: Partial<Record<ForgeIssueSection, ForgeIssueList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeIssueDetail extends ForgeIssueItem {
+  /** Untrusted Markdown. */
+  body: string;
+  relation: ForgeRelation;
+  defaultBranch: string | null;
+  assignees: string[];
+  /** Pull requests that close it, merged or not. */
+  pullRequests: { repo: string; number: number; title: string; state: 'open' | 'closed' | 'merged' }[];
+  /** Oldest first; `omitted` earlier ones are left out. */
+  discussion: ForgeComment[];
+  omitted: number;
+}
+
+export interface ForgeIssueRequest extends ForgeIssueRef {
+  /** Ids of the comments to include. */
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export type ForgeImportResult = ForgeIssueRef & (
+  | { status: 'created' | 'exists'; taskId: string; note: string | null }
+  | { status: 'failed'; message: string }
+);
+
+/** Commits of a checkout compared with the pull request on GitHub, read now. */
+export type ForgePushState =
+  | { kind: 'ready'; head: string; ahead: number; uncommitted: number }
+  | { kind: 'up-to-date'; uncommitted: number }
+  | { kind: 'behind' | 'diverged' }
+  | { kind: 'blocked'; reason: string };
+
+export interface ForgeFileChange {
+  path: string;
+  previousPath: string | null;
+  status: 'added' | 'removed' | 'renamed' | 'modified';
+  additions: number;
+  deletions: number;
+  /** Null when GitHub sends none: a binary or very large file. */
+  patch: string | null;
+}
+
+export interface ForgeFilePage {
+  files: ForgeFileChange[];
+  more: boolean;
+}
+
+export type ForgeBranchStatus =
+  | { kind: 'not-git' | 'no-branch' | 'no-remote' }
+  | { kind: 'unsupported-host'; host: string }
+  | { kind: 'no-pull-request'; repo: ForgeRepoRef; branch: string }
+  | { kind: 'pull-request'; repo: ForgeRepoRef; branch: string; localHead: string | null; pullRequest: ForgePullRequestSummary }
+  | { kind: 'failed'; failure: ForgeFailure };
+
+export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
+
+export interface ForgeApi {
+  hostStatus(opts: { host: string }): Promise<ForgeReply<ForgeHostStatus>>;
+  saveToken(opts: { host: string; token: string }): Promise<ForgeReply<ForgeAccount>>;
+  deleteToken(opts: { host: string }): Promise<ForgeReply<void>>;
+  branchStatus(opts: { cwd: string }): Promise<ForgeReply<ForgeBranchStatus>>;
+  pullRequests(query: ForgePullRequestQuery): Promise<ForgeReply<ForgePullRequestLists>>;
+  pullRequest(ref: { repo: string; number: number }): Promise<ForgeReply<ForgePullRequestDetail>>;
+  pullRequestFiles(ref: { repo: string; number: number; page: number }): Promise<ForgeReply<ForgeFilePage>>;
+  /** Tells the host what is on screen, which it reads more often, and returns every linked pull request. */
+  links(opts: { viewed: ForgeLinkOwner | null }): Promise<ForgeReply<ForgeLinks>>;
+  link(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<void>>;
+  unlink(opts: { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  /** A draft asking an agent to fix the picked checks and comments, read again from GitHub. */
+  fixPrompt(request: ForgeFixRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  pushState(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<ForgePushState>>;
+  /** `head`: the commit the person saw as not pushed yet. */
+  pushFixes(opts: { owner: ForgeLinkOwner; repo: string; number: number; head: string }): Promise<ForgeReply<void>>;
+  /** Finds or creates a checkout of the pull request's branch among the repositories in `folders`. */
+  openCheckout(opts: { repo: string; number: number; folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
+  /** Which conversations and Workstreams work in a checkout of one of these repositories. */
+  places(opts: { repos: string[] }): Promise<ForgeReply<ForgePlace[]>>;
+  /** The GitHub repositories of these folders, as `owner/name`. */
+  repositories(opts: { folders: string[] }): Promise<ForgeReply<string[]>>;
+  issues(query: ForgeIssueQuery): Promise<ForgeReply<ForgeIssueLists>>;
+  issue(ref: ForgeIssueRef): Promise<ForgeReply<ForgeIssueDetail>>;
+  /** A draft asking an agent to work on the issue, read again from GitHub. */
+  issuePrompt(request: ForgeIssueRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  /** Finds or creates a worktree on a branch for the issue among the repositories in `folders`. */
+  openIssueCheckout(opts: ForgeIssueRef & { folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
+  /** The conversation or Orchestrator works on the issue, so its pull request can name it. */
+  takeIssue(opts: ForgeIssueRef & { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  issueOwners(ref: ForgeIssueRef): Promise<ForgeReply<ForgeLinkOwner[]>>;
+  /** Files issues as tasks; one that already is a task is not filed again. */
+  importIssues(opts: { workstreamId: string; issues: ForgeIssueRef[] }): Promise<ForgeReply<ForgeImportResult[]>>;
+  onLinksChanged(cb: (links: ForgeLinks) => void): () => void;
+  onCredentialsChanged(cb: () => void): () => void;
 }

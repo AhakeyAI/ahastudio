@@ -2,14 +2,17 @@ import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import { AGENT_PERMISSION_CHOICES, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, snapshotRunningPermission } from '../orchestration/agent-permissions.js';
-import { normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
+import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
+import type { CliSkillStatus } from '../local-tools/cli-skills.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
-import { AGENT_MODEL_ROLES, isAgentModelRole, taskModelRole, type AgentModelRole } from '../agent-runtime/model-settings.js';
+import { AGENT_MODEL_ROLES, BUILTIN_TASK_MODEL_ROLES, isAgentModelRole, isTaskModelRole, taskModelRole, type AgentModelRole, type TaskModelRole } from '../agent-runtime/model-settings.js';
+import { discoverSkills } from '../agent-runtime/skill-bundle.js';
 import type { IpcContext } from './context.js';
-import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
+import { forgetCommand, trustedCommands, workstreamCommandScope } from '../shared/person-trust.js';
+import { gitApprovalId, gitCeiling, gitDeliveryConfigSchema } from './swarm.js';
 import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
@@ -31,7 +34,8 @@ const askAnswers = z.record(
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
-  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective',
+  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective', 'skill-status',
+  'delivery-review', 'trusted-commands', 'list-skills',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -52,6 +56,8 @@ export interface WorkstreamIpcHost {
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
   /** Resolves a folder to its Git root and default branch (null: not a repository). */
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
+  /** Whether a skill is in the person's own folders of a CLI. */
+  skillStatus?: (cliId: string, skill: string) => Promise<CliSkillStatus>;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
   defaultAutonomy?: (cliId?: string) => Partial<WorkstreamAutonomyConfig>;
@@ -145,7 +151,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('git-delivery-update', z.object({
     workstreamId,
     config: gitDeliveryConfigSchema.nullable().optional(),
-    goal: z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']).nullable().optional(),
+    goal: gitCeiling.nullable().optional(),
   }).strict(), async (input) => {
     writable(input.workstreamId);
     const ws = await service.updateGitDelivery(input.workstreamId, {
@@ -193,27 +199,50 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     title: z.string().trim().min(1).max(200), goal: z.string().max(4_000), repoPaths: z.array(absolutePath).min(1).max(12),
     cliId: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/).optional(),
     permission: z.object({ permissionMode: z.enum(AGENT_PERMISSION_CHOICES), readOnly: z.boolean() }).strict().optional(),
+    network: z.boolean().optional(),
+    gitDelivery: z.object({ config: gitDeliveryConfigSchema, goal: gitCeiling }).strict().optional(),
+    template: z.object({ id: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/), version: z.number().int().min(1).max(10_000) }).strict().optional(),
   }).strict(), async (input) => {
-    const repos = [];
-    for (const path of input.repoPaths) {
-      const repo = await resolveRepo(path);
-      repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
+    const settledRepos = await Promise.allSettled(input.repoPaths.map((path) => resolveRepo(path)));
+    const repos: Array<{ rootPath: string; defaultBranch: string }> = [];
+    for (const outcome of settledRepos) {
+      if (outcome.status === 'rejected') throw outcome.reason;
+      repos.push({ rootPath: outcome.value.rootPath, defaultBranch: outcome.value.defaultBranch });
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
     // The person's pick replaces the default ceiling, limited to what this CLI enforces.
     const memberCeiling = input.permission && snapshotRunningPermission({
-      permission: clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[normalizeDriverId(cliId)], input.permission).state, network: false,
+      permission: clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[normalizeDriverId(cliId)], input.permission).state, network: input.network === true,
     });
     const workstream = service.store.createWorkstream({
       title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}),
       autonomy: { ...host.defaultAutonomy?.(cliId), ...(memberCeiling ? { memberCeiling } : {}) },
     });
+    if (input.gitDelivery) await service.updateGitDelivery(workstream.id, input.gitDelivery);
     service.store.setActiveWorkstream(workstream.id);
+    if (input.template) {
+      await service.store.flushDurable();
+      await service.recordTemplate(workstream.id, input.template);
+    }
     return { workstream: service.store.getWorkstream(workstream.id) };
   });
+  secure('skill-status', z.object({
+    skill: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), cliIds: z.array(z.string().regex(/^[a-z][a-z0-9-]{1,31}$/)).min(1).max(8),
+  }).strict(), async (input) => ({
+    status: Object.fromEntries(await Promise.all(input.cliIds.map(async (cliId) => [cliId, await host.skillStatus?.(cliId, input.skill) ?? 'unknown']))),
+  }));
   secure('rename', z.object({ workstreamId, title: z.string().trim().min(1).max(200) }).strict(), (input) => {
     writable(input.workstreamId);
     return { workstream: service.store.updateWorkstream(input.workstreamId, { title: input.title }) };
+  });
+  secure('set-network', z.object({ workstreamId, network: z.boolean() }).strict(), (input) => {
+    writable(input.workstreamId);
+    const orchestrator = service.store.getAgent(input.workstreamId, service.store.getWorkstream(input.workstreamId)!.orchestratorAgentId);
+    if (driverCapabilities(normalizeDriverId(orchestrator?.cliId)).network) {
+      throw new WorkstreamError('operation_rejected', '这个协调者有自己的联网开关，请在对话输入框里切换。');
+    }
+    service.setNetwork(input.workstreamId, input.network);
+    return {};
   });
   secure('archive', z.object({ workstreamId }).strict(), async (input) => {
     writable(input.workstreamId);
@@ -335,13 +364,39 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   ));
   secure('respond-permission', z.object({
     workstreamId, agentId, requestId: z.string().regex(/^(perm_[a-f0-9]{4,32}|g[a-f0-9]{6})$/), allow: z.boolean(), reason: z.string().max(1_000).optional(),
-  }).strict(), (input) => {
+    remember: z.boolean().optional(),
+  }).strict(), async (input) => {
     writable(input.workstreamId);
+    if (input.allow && input.remember) await service.rememberAgentCommand(input.workstreamId, input.agentId, input.requestId);
     if (input.requestId.startsWith('g')) {
       return { resolved: true, result: service.respondSwarmGrantRequest(input.workstreamId, input.agentId, input.requestId, input.allow, input.reason) };
     }
     if (input.allow) return { resolved: true, result: service.grantAgentPermission(input.workstreamId, input.agentId, input.requestId, { via: 'ui' }) };
     return { resolved: service.denyAgentPermission(input.workstreamId, input.agentId, input.requestId, input.reason) };
+  });
+  // The person's review card: what would go into the target branch, merging it, and taking that back.
+  const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i);
+  secure('delivery-review', z.object({ workstreamId }).strict(), (input) => service.git.deliveryReview(input.workstreamId));
+  secure('deliver', z.object({ workstreamId, headOid: oid, targetOid: oid }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { delivery: await service.git.deliverToTarget(input.workstreamId, input) };
+  });
+  secure('undo-delivery', z.object({ workstreamId, deliveryId: z.string().uuid() }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { delivery: await service.git.undoDelivery(input.workstreamId, input.deliveryId) };
+  });
+  secure('request-target-update', z.object({ workstreamId }).strict(), async (input) => {
+    writable(input.workstreamId);
+    await host.ensureOrchestratorSession(input.workstreamId);
+    service.git.requestTargetUpdate(input.workstreamId);
+    return {};
+  });
+  const trusted = (id: string) => ({ commands: trustedCommands(workstreamCommandScope(id)) });
+  secure('trusted-commands', z.object({ workstreamId }).strict(), (input) => trusted(input.workstreamId));
+  secure('forget-trusted-command', z.object({ workstreamId, id: z.string().regex(/^[a-f0-9]{64}$/) }).strict(), async (input) => {
+    writable(input.workstreamId);
+    await forgetCommand(workstreamCommandScope(input.workstreamId), input.id);
+    return trusted(input.workstreamId);
   });
   // W3a: compact the Orchestrator's context, or roll it over onto a fresh thread with the host briefing.
   secure('rollover-orchestrator', z.object({ workstreamId, mode: z.enum(['compact', 'rollover']) }).strict(), async (input) => {
@@ -353,11 +408,16 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const models = service.agentModels;
     const kinds = models?.customKinds() ?? [];
     const role = (name: AgentModelRole) => models?.effective(id, name) ?? { setting: null, source: 'none' as const, followsTask: false };
+    const taskRoles: TaskModelRole[] = [...BUILTIN_TASK_MODEL_ROLES, ...kinds.map((kind) => taskModelRole(kind.id))];
+    const skillRole = (name: TaskModelRole) => models?.effectiveSkill(id, name) ?? { skill: null, source: 'none' as const };
     return {
       agentModels: {
         override: models?.override(id) ?? {},
         global: models?.global() ?? {},
         effective: Object.fromEntries([...AGENT_MODEL_ROLES, ...kinds.map((kind) => taskModelRole(kind.id))].map((name) => [name, role(name)])),
+        skillOverride: models?.skillOverride(id) ?? {},
+        globalSkills: models?.globalSkills() ?? {},
+        effectiveSkills: Object.fromEntries(taskRoles.map((name) => [name, skillRole(name)])),
         kinds,
         orchestrator: { cliId: service.orchestratorCli(id), sessionId: host.orchestratorSessionId(id) },
       },
@@ -377,6 +437,26 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     writable(input.workstreamId);
     await service.setAgentModel(input.workstreamId, input.role as AgentModelRole, input.setting);
     return agentModels(input.workstreamId);
+  });
+  secure('set-task-skill', z.object({
+    workstreamId,
+    role: z.string().max(40).refine(isTaskModelRole, 'unknown task role'),
+    value: z.discriminatedUnion('mode', [
+      z.object({ mode: z.literal('inherit') }).strict(),
+      z.object({ mode: z.literal('none') }).strict(),
+      z.object({ mode: z.literal('set'), skill: z.string().trim().min(1).max(512) }).strict(),
+    ]),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    const next = input.value.mode === 'inherit' ? undefined : input.value.mode === 'none' ? null : input.value.skill;
+    await service.setTaskSkill(input.workstreamId, input.role as TaskModelRole, next);
+    return agentModels(input.workstreamId);
+  });
+  secure('list-skills', z.object({ workstreamId }).strict(), (input) => {
+    const ws = service.store.getWorkstream(input.workstreamId);
+    const primaryRepo = ws?.repos.find((repo) => repo.repoId === ws.primaryRepoId) ?? ws?.repos[0];
+    const projectRoot = primaryRepo?.rootPath ?? ws?.orchestratorCwd ?? null;
+    return { skills: discoverSkills({ projectRoot }), projectRoot };
   });
   // The objective of one Workstream: only the person sets, resumes, confirms or removes it.
   const objective = (id: string) => ({ objective: service.objectiveView(id) });

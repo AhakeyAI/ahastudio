@@ -1,12 +1,12 @@
 // Pure state for the right panel's single-row tab strip, mode switching (Workstream vs standalone
 // project conversation / terminal) and [+] tool launcher.
 
-export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'changes' | 'files' | 'worktrees' | 'settings';
+export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'widgets' | 'memory' | 'changes' | 'files' | 'worktrees' | 'settings';
 
 export type RightPanelMode = 'workstream' | 'project';
 
 /** Sub-views of the fused Workstream panel (`SwarmPanelTab`), kept structural to avoid a component import. */
-export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
+export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'widgets' | 'graph' | 'settings';
 
 /** The right panel's persisted top-level tab (`RightPanelTab`). */
 export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
@@ -26,7 +26,7 @@ export const DEFAULT_PROJECT_TOOLS: readonly RightPanelToolId[] = ['changes', 'f
 
 /** Launcher order in Workstream mode: the pinned tools first, then the closable ones. */
 export const RIGHT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
-  'agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees',
+  'agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'widgets', 'memory', 'changes', 'files', 'worktrees',
 ];
 
 /** Launcher order in standalone project / conversation mode (plus `agents` when coordinating a Swarm). */
@@ -40,6 +40,7 @@ export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; de
   graph: { label: '关系图', description: '代理之间的实时协作关系' },
   board: { label: '公告板', description: '所有代理的动态与消息' },
   docs: { label: '文档', description: 'Workstream 的共享文件与产出' },
+  widgets: { label: '面板', description: '固定在这个 Workstream 的看板、清单和表单' },
   memory: { label: '记忆', description: '项目记忆：搜索与编辑' },
   changes: { label: '变更', description: 'Git 差异与工作树审阅' },
   files: { label: '文件', description: '仓库文件与预览' },
@@ -132,6 +133,7 @@ export function viewForTool(id: RightPanelToolId): { view: RightPanelView; sub: 
     case 'graph': return { view: 'swarm', sub: 'graph' };
     case 'board': return { view: 'swarm', sub: 'board' };
     case 'docs': return { view: 'swarm', sub: 'docs' };
+    case 'widgets': return { view: 'swarm', sub: 'widgets' };
     case 'settings': return { view: 'swarm', sub: 'settings' };
     default: return { view: id, sub: null };
   }

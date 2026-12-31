@@ -27,7 +27,7 @@ type Access = { domain: Domain; write: boolean };
 const appWrites = new Set<keyof AppState>([
   'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
   'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
-  'saveWidget', 'saveWidgetState', 'deleteWidgets',
+  'saveWidget', 'saveWidgetState', 'deleteWidgets', 'saveForgeSecret', 'deleteForgeSecret', 'saveForgeLink', 'saveForgeAlerts', 'saveForgeIssues',
 ]);
 const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
 const orchestrationWrites = new Set<keyof OrchestrationState>([
@@ -226,6 +226,10 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       send<Awaited<ReturnType<AppState[K]>>>({ type: 'application', call: { method, args } as AppCall });
     const appState: AppState = {
       readSettings: operation('readSettings'), saveSettings: operation('saveSettings'),
+      readForgeSecrets: operation('readForgeSecrets'), saveForgeSecret: operation('saveForgeSecret'), deleteForgeSecret: operation('deleteForgeSecret'),
+      readForgeLinks: operation('readForgeLinks'), saveForgeLink: operation('saveForgeLink'),
+      readForgeAlerts: operation('readForgeAlerts'), saveForgeAlerts: operation('saveForgeAlerts'),
+      readForgeIssues: operation('readForgeIssues'), saveForgeIssues: operation('saveForgeIssues'),
       readWorkspace: operation('readWorkspace'), saveWorkspace: operation('saveWorkspace'),
       readSetup: operation('readSetup'), saveSetup: operation('saveSetup'), trustSetup: operation('trustSetup'),
       projects: operation('projects'), saveProject: operation('saveProject'),
@@ -236,6 +240,9 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       readAgentModels: operation('readAgentModels'), saveAgentModels: operation('saveAgentModels'),
       readObjectives: operation('readObjectives'), saveObjective: operation('saveObjective'),
+      readTrust: operation('readTrust'), saveTrust: operation('saveTrust'),
+      readDeliveries: operation('readDeliveries'), saveDeliveries: operation('saveDeliveries'),
+      saveWorkstreamTemplate: operation('saveWorkstreamTemplate'),
       readWidgets: operation('readWidgets'), readWidgetHtml: operation('readWidgetHtml'), readWidgetState: operation('readWidgetState'),
       readWidgetVersion: operation('readWidgetVersion'),
       saveWidget: operation('saveWidget'), saveWidgetState: operation('saveWidgetState'), deleteWidgets: operation('deleteWidgets'),

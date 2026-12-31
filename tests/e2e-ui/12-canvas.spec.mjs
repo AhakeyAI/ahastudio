@@ -307,7 +307,7 @@ spec(
     let legacy;
     try {
       legacy = await store.create(sessionId, '早期周报', HTML);
-      await store.setPinned(legacy.id, true);
+      await store.setCanvasPinned(legacy.id, true);
       await store.changeState(legacy.id, [['s', ['minutes'], 470]]);
       await store.write(legacy.id, { html: HTML.replace('每周阅读报告', '早期周报') });
       await store.write(id, { html: HTML.replace('每周阅读报告', '本周阅读趋势') });

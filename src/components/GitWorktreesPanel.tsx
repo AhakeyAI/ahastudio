@@ -590,14 +590,17 @@ function OutcomeFiles({
 function SetupForm({ cwd, onClose, onNotify }: { cwd: string; onClose: () => void; onNotify: (message: string) => void }) {
   const api = window.vibeMeet.git!;
   const [command, setCommand] = useState('');
+  const [trust, setTrust] = useState({ setup: false, hooks: false });
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   useEffect(() => {
     let current = true;
     void api.worktreeSetup({ cwd }).then((result) => {
       if (!current) return;
-      if (result.ok) setCommand(result.command);
-      else setError(result.error);
+      if (result.ok) {
+        setCommand(result.command);
+        setTrust({ setup: Boolean(result.setupTrusted), hooks: Boolean(result.hooksTrusted) });
+      } else setError(result.error);
     }).catch((err) => { if (current) setError(errorText(err)); })
       .finally(() => { if (current) setBusy(false); });
     return () => { current = false; };
@@ -617,6 +620,20 @@ function SetupForm({ cwd, onClose, onNotify }: { cwd: string; onClose: () => voi
     }
   }
 
+  async function revoke(kind: 'setup' | 'hooks') {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api.worktreeSetup({ cwd, revoke: kind });
+      if (!result.ok) return setError(result.error);
+      setTrust({ setup: Boolean(result.setupTrusted), hooks: Boolean(result.hooksTrusted) });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <form className="wrp-wt-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
       <div className="wrp-wt-form-head">
@@ -628,7 +645,15 @@ function SetupForm({ cwd, onClose, onNotify }: { cwd: string; onClose: () => voi
         <input disabled={busy} value={command} maxLength={2048} placeholder="例如 npm ci" spellCheck={false}
           onChange={(event) => setCommand(event.target.value)} />
       </label>
-      <p className="wrp-hint">本仓库新建工作树后、启动 Agent 前执行。首次运行或版本变更时需确认。限时 10 分钟，请勿填写密钥。</p>
+      <p className="wrp-hint">本仓库新建工作树后、启动 Agent 前执行。首次运行或版本变更时需确认，也可以在确认时选择此仓库始终信任。限时 10 分钟，请勿填写密钥。</p>
+      {trust.setup && (
+        <div className="wrp-wt-trust"><span>已始终信任这条命令，修改后失效</span>
+          <button type="button" className="wrp-btn" disabled={busy} onClick={() => void revoke('setup')}>撤销</button></div>
+      )}
+      {trust.hooks && (
+        <div className="wrp-wt-trust"><span>已允许子 Agent 提交和推送时运行本仓库的 Git Hook</span>
+          <button type="button" className="wrp-btn" disabled={busy} onClick={() => void revoke('hooks')}>撤销</button></div>
+      )}
       {error && <p className="wrp-inline-error">{error}</p>}
       <button type="submit" className="wrp-btn is-primary" disabled={busy}>保存</button>
     </form>

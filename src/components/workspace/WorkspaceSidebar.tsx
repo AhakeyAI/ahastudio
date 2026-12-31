@@ -1,6 +1,7 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { useFolderBranches } from '../../hooks/useFolderBranches';
+import { useForgeLinks } from '../../hooks/useForgeLinks';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
 import { groupByRecency, isProjectCollapsed, projectKey, readSidebarGrouping, writeSidebarGrouping, type SidebarGrouping } from '../../lib/sidebar-layout';
@@ -11,7 +12,7 @@ import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { toast } from '../../lib/toast';
 import { workstreamClient } from '../../lib/workstream-client';
 import { filterNonOrchestratorLineage, formatRelativeTime, orchestratorSessionIds } from '../../lib/workstream-ui-model';
-import type { AgentPaneStatus, AgentSessionInfo } from '../../types';
+import type { AgentPaneStatus, AgentSessionInfo, ForgeLinkOwner } from '../../types';
 import { AgentStatusBadge } from '../AgentStatusBadge';
 import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
 import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from '../sidebar/ProjectRowMenu';
@@ -47,6 +48,8 @@ import {
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
 import { ActivityEntry, type ActivityEntryProps } from '../activity/ActivityEntry';
+import { CodeReviewEntry, type CodeReviewEntryProps } from '../forge/CodeReviewEntry';
+import { PullRequestChip, PullRequestMenuItems } from '../forge/LinkedPullRequest';
 import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
@@ -76,6 +79,8 @@ function windowKindLabel(win: StageWindow): string {
   return '终端';
 }
 
+const linkOwnerOf = (win: StageWindow): ForgeLinkOwner | null => (win.type === 'agent-session' && win.workerId ? `session:${win.workerId}` : null);
+
 function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, onDelete }: {
   kit: 'dropdown' | 'context';
   win: StageWindow;
@@ -87,6 +92,7 @@ function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, o
 }) {
   const Item = kit === 'dropdown' ? DropdownMenuItem : ContextMenuItem;
   const Separator = kit === 'dropdown' ? DropdownMenuSeparator : ContextMenuSeparator;
+  const owner = linkOwnerOf(win);
   return (
     <>
       {!archived && (
@@ -106,6 +112,7 @@ function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, o
           归档
         </Item>
       )}
+      {!archived && owner && <PullRequestMenuItems owner={owner} Item={Item} Separator={Separator} />}
       <Separator />
       <Item variant="destructive" onSelect={onDelete}>
         <Trash2 size={14} aria-hidden="true" />
@@ -154,6 +161,7 @@ export interface WorkspaceSidebarProps {
   windowActions?: SidebarWindowActions;
   /** Global activity & to-do center entry; the badge counts work waiting on the person. */
   activity?: ActivityEntryProps;
+  codeReview?: CodeReviewEntryProps;
   /** Opens the Mod+K palette (the sidebar search bar is its trigger). */
   onOpenQuickJump: () => void;
   onNewConversation: () => void;
@@ -168,7 +176,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, footer,
-    archivedWindows = [], windowActions, activity, onOpenQuickJump, onNewConversation, folderOf,
+    archivedWindows = [], windowActions, activity, codeReview, onOpenQuickJump, onNewConversation, folderOf,
   } = props;
   const [grouping, setGrouping] = useState<SidebarGrouping>(() => readSidebarGrouping(localStorage));
   const changeGrouping = (next: string) => {
@@ -179,6 +187,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; draft: string } | null>(null);
   const [deleting, setDeleting] = useState<StageWindow | null>(null);
+  const { links } = useForgeLinks();
   const menuFor = (win: StageWindow, archived: boolean) => ({
     win,
     archived,
@@ -303,6 +312,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     // The tab keeps its launch name until renamed; the conversation's own title says what it is about.
     const launchName = directSession ? `${DRIVER_LABELS[directSession.provider]} 会话` : null;
     const title = directSession && win.title === launchName ? directSession.title || '新对话' : win.title;
+    const owner = linkOwnerOf(win);
+    const link = owner ? links[owner] : undefined;
     const status = (() => {
       if (isSession) {
         if (directSession && (directSession.status === 'running' || directSession.status === 'starting')) return <small className="is-agent">运行中</small>;
@@ -346,10 +357,16 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         {twoLine ? (
           <span className="sidebar-session-text">
             <span className="sidebar-session-title">{title}</span>
-            <span className="sidebar-session-sub">{rowDetail(win, folder)}</span>
+            <span className="sidebar-session-sub">
+              {link && <PullRequestChip link={link} />}
+              <span className="sidebar-session-place">{rowDetail(win, folder)}</span>
+            </span>
           </span>
         ) : (
-          <span>{title}</span>
+          <>
+            <span>{title}</span>
+            {link && <PullRequestChip link={link} />}
+          </>
         )}
         {status}
       </button>
@@ -402,6 +419,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           <ShortcutChip keys={['Mod', 'N']} />
         </button>
         {activity && <ActivityEntry {...activity} />}
+        {codeReview && <CodeReviewEntry {...codeReview} />}
       </div>
       <WorkstreamSidebarSwitcher
         onOpenOrchestrator={switcher.onOpenOrchestrator}

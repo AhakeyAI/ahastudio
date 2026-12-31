@@ -1,9 +1,39 @@
 import { useEffect, useState } from 'react';
 import { useRemoteVoiceLock } from '../hooks/useRemoteVoiceLock';
 import { useVoiceInputPreferences } from '../hooks/useVoiceInputPreferences';
+import { SettingsGroup, SettingsPage, SettingsRow, SettingsSwitchRow } from './settings/SettingsLayout';
+import { Button, Input } from './ui';
 import { VoiceLockPanel } from './VoiceLockPanel';
 
 export type VoiceLockController = ReturnType<typeof useRemoteVoiceLock>;
+
+/** A write-only key: the saved value never comes back, so the field says whether one exists. */
+function SecretRow({ id, title, label, value, configured, disabled, onChange, onClear }: {
+  id: string;
+  title: string;
+  label: string;
+  value: string;
+  configured: boolean;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  onClear: () => void;
+}) {
+  return (
+    <SettingsRow title={title} htmlFor={id}>
+      {configured && <Button variant="ghost" size="sm" disabled={disabled} aria-label={`清除${label}`} onClick={onClear}>清除</Button>}
+      <Input
+        id={id}
+        className="settings-field"
+        type="password"
+        aria-label={label}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={configured ? '已保存，输入以替换' : '未设置'}
+        autoComplete="off"
+      />
+    </SettingsRow>
+  );
+}
 
 /**
  * `voiceLock` is the main window's own pipeline when the panel is embedded there; the standalone
@@ -28,7 +58,7 @@ export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLo
     setPolishModel(preferences.voicePolishModel);
   }, [loaded]);
 
-  if (!loaded) return <div className="settings-panel settings-muted">正在读取语音输入设置…</div>;
+  if (!loaded) return <SettingsPage title="语音输入" />;
 
   const asrDirty = appId !== preferences.xfyunAsr.appId || Boolean(xfyunApiKey || xfyunApiSecret);
   const polishDirty = polishBaseUrl !== preferences.voicePolishBaseUrl
@@ -62,133 +92,94 @@ export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLo
     }
   };
 
+  const editing = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    setSaved(null);
+  };
+
   return (
-    <div className="settings-panel">
-      <div className="settings-panel-heading">
-        <h2>语音输入</h2>
-        <p>配置写入当前终端的语音识别、文本整理和声纹锁。</p>
-      </div>
+    <SettingsPage title="语音输入" description="把说的话写进当前终端。">
+      {error && <div className="settings-notice" data-tone="danger" role="alert">{error}</div>}
 
-      {error && <div className="settings-error" role="alert">{error}</div>}
-
-      <section className="settings-card">
-        <div className="settings-card-title">
-          <h3>讯飞 ASR</h3>
-          <p>密钥留空表示保持原值；保存后会重新探测并重连麦克风。</p>
-        </div>
-        <label className="settings-field">
-          <span>AppID</span>
-          <input className="settings-input" value={appId} onChange={(event) => { setAppId(event.target.value); setSaved(null); }} placeholder="AppID" />
-        </label>
-        <label className="settings-field">
-          <span>API Key</span>
-          <div className="settings-secret-input">
-            <input
-              className="settings-input"
-              type="password"
-              aria-label="讯飞 API Key"
-              value={xfyunApiKey}
-              onChange={(event) => { setXfyunApiKey(event.target.value); setSaved(null); }}
-              placeholder={preferences.xfyunAsr.apiKeyConfigured ? '已保存，输入以替换' : 'API Key'}
-              autoComplete="off"
-            />
-            {preferences.xfyunAsr.apiKeyConfigured && (
-              <button type="button" className="settings-link-button" disabled={saving} onClick={() => void update({ xfyunAsr: { apiKey: '' } })}>清除</button>
-            )}
-          </div>
-        </label>
-        <label className="settings-field">
-          <span>API Secret</span>
-          <div className="settings-secret-input">
-            <input
-              className="settings-input"
-              type="password"
-              aria-label="讯飞 API Secret"
-              value={xfyunApiSecret}
-              onChange={(event) => { setXfyunApiSecret(event.target.value); setSaved(null); }}
-              placeholder={preferences.xfyunAsr.apiSecretConfigured ? '已保存，输入以替换' : 'API Secret'}
-              autoComplete="off"
-            />
-            {preferences.xfyunAsr.apiSecretConfigured && (
-              <button type="button" className="settings-link-button" disabled={saving} onClick={() => void update({ xfyunAsr: { apiSecret: '' } })}>清除</button>
-            )}
-          </div>
-        </label>
-        <div className="settings-actions">
-          <button type="button" className="settings-button is-primary" disabled={saving || !asrDirty} onClick={() => void saveAsr()}>
-            {saving ? '保存中…' : '保存并重连麦克风'}
-          </button>
-          {saved === 'asr' && <span className="settings-save-success">已保存</span>}
-        </div>
-      </section>
-
-      <section className="settings-card">
-        <div className="settings-row">
-          <div>
-            <h3>语音整理</h3>
-            <p>{preferences.voicePolishEnabled ? '口语整理为书面语后再写入当前终端。' : '识别文本原样写入当前终端。'}</p>
-          </div>
-          <button
-            type="button"
-            className={`drawer-toggle ${preferences.voicePolishEnabled ? 'drawer-toggle-on' : ''}`}
-            aria-label="语音整理"
-            aria-pressed={preferences.voicePolishEnabled}
-            disabled={saving}
-            onClick={() => void update({ voicePolishEnabled: !preferences.voicePolishEnabled })}
-          >
-            <span className="drawer-toggle-knob" />
-          </button>
-        </div>
-        {!preferences.voicePolishApiKeyConfigured && !polishApiKey && (
-          <div className="settings-warning">尚未配置 API Key，开启语音整理也不会改变识别文本。</div>
-        )}
-        <label className="settings-field">
-          <span>API Key</span>
-          <div className="settings-secret-input">
-            <input
-              className="settings-input"
-              type="password"
-              aria-label="语音整理 API Key"
-              value={polishApiKey}
-              onChange={(event) => { setPolishApiKey(event.target.value); setSaved(null); }}
-              placeholder={preferences.voicePolishApiKeyConfigured ? '已保存，输入以替换' : '语音整理专用 API Key'}
-              autoComplete="off"
-            />
-            {preferences.voicePolishApiKeyConfigured && (
-              <button type="button" className="settings-link-button" disabled={saving} onClick={() => void update({ voicePolishApiKey: '' })}>清除</button>
-            )}
-          </div>
-        </label>
-        <label className="settings-field">
-          <span>Base URL</span>
-          <input className="settings-input" value={polishBaseUrl} onChange={(event) => { setPolishBaseUrl(event.target.value); setSaved(null); }} placeholder="可选，兼容 Anthropic Messages API" />
-        </label>
-        <label className="settings-field">
-          <span>模型</span>
-          <input className="settings-input" value={polishModel} onChange={(event) => { setPolishModel(event.target.value); setSaved(null); }} placeholder="claude-sonnet-4-20250514" />
-        </label>
-        <div className="settings-actions">
-          <button type="button" className="settings-button is-primary" disabled={saving || !polishDirty} onClick={() => void savePolish()}>
-            {saving ? '保存中…' : '保存语音整理配置'}
-          </button>
-          {saved === 'polish' && <span className="settings-save-success">已保存</span>}
-        </div>
-      </section>
-
-      <section className="settings-card settings-voice-lock-card">
-        <VoiceLockPanel
-          enabled={voiceLock.voiceLockEnabled}
-          enrolledAt={voiceLock.voicePrint?.enrolledAt ?? null}
-          modelMatches={true}
-          enrollment={voiceLock.enrollment}
-          recentlyRejected={voiceLock.recentlyRejected}
-          enrollmentToast={voiceLock.enrollmentToast}
-          onToggleEnabled={voiceLock.handleToggleVoiceLock}
-          onStartEnroll={voiceLock.handleStartEnrollment}
-          onCancelEnroll={voiceLock.handleCancelEnrollment}
-          onClearEnrollment={voiceLock.handleClearEnrollment}
+      <SettingsGroup title="语音识别" description="使用讯飞语音听写。密钥留空表示保持原值。" settingId="voice-asr">
+        <SettingsRow title="AppID" htmlFor="voice-asr-app-id">
+          <Input id="voice-asr-app-id" className="settings-field" value={appId} placeholder="未设置" onChange={(event) => editing(setAppId)(event.target.value)} />
+        </SettingsRow>
+        <SecretRow
+          id="voice-asr-key"
+          title="API Key"
+          label="讯飞 API Key"
+          value={xfyunApiKey}
+          configured={preferences.xfyunAsr.apiKeyConfigured}
+          disabled={saving}
+          onChange={editing(setXfyunApiKey)}
+          onClear={() => void update({ xfyunAsr: { apiKey: '' } })}
         />
-      </section>
-    </div>
+        <SecretRow
+          id="voice-asr-secret"
+          title="API Secret"
+          label="讯飞 API Secret"
+          value={xfyunApiSecret}
+          configured={preferences.xfyunAsr.apiSecretConfigured}
+          disabled={saving}
+          onChange={editing(setXfyunApiSecret)}
+          onClear={() => void update({ xfyunAsr: { apiSecret: '' } })}
+        />
+        <div className="settings-card-foot">
+          <span role="status">{saved === 'asr' ? '已保存' : '保存后会重新连接麦克风。'}</span>
+          <Button size="sm" disabled={saving || !asrDirty} onClick={() => void saveAsr()}>
+            {saving ? '保存中…' : '保存并重连'}
+          </Button>
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup title="语音整理" settingId="voice-polish">
+        <SettingsSwitchRow
+          title="整理为书面语"
+          description={preferences.voicePolishEnabled ? '口语整理为书面语后再写入当前终端。' : '识别文本原样写入当前终端。'}
+          checked={preferences.voicePolishEnabled}
+          disabled={saving}
+          onCheckedChange={(checked) => void update({ voicePolishEnabled: checked })}
+        />
+        {!preferences.voicePolishApiKeyConfigured && !polishApiKey && (
+          <div className="settings-notice is-inset" data-tone="warning">尚未配置 API Key，开启语音整理也不会改变识别文本。</div>
+        )}
+        <SecretRow
+          id="voice-polish-key"
+          title="API Key"
+          label="语音整理 API Key"
+          value={polishApiKey}
+          configured={preferences.voicePolishApiKeyConfigured}
+          disabled={saving}
+          onChange={editing(setPolishApiKey)}
+          onClear={() => void update({ voicePolishApiKey: '' })}
+        />
+        <SettingsRow title="Base URL" description="可选，需兼容 Anthropic Messages API。" htmlFor="voice-polish-url">
+          <Input id="voice-polish-url" className="settings-field" value={polishBaseUrl} placeholder="默认地址" onChange={(event) => editing(setPolishBaseUrl)(event.target.value)} />
+        </SettingsRow>
+        <SettingsRow title="模型" htmlFor="voice-polish-model">
+          <Input id="voice-polish-model" className="settings-field" value={polishModel} placeholder="claude-sonnet-4-20250514" onChange={(event) => editing(setPolishModel)(event.target.value)} />
+        </SettingsRow>
+        <div className="settings-card-foot">
+          <span role="status">{saved === 'polish' ? '已保存' : ''}</span>
+          <Button size="sm" disabled={saving || !polishDirty} onClick={() => void savePolish()}>
+            {saving ? '保存中…' : '保存'}
+          </Button>
+        </div>
+      </SettingsGroup>
+
+      <VoiceLockPanel
+        enabled={voiceLock.voiceLockEnabled}
+        enrolledAt={voiceLock.voicePrint?.enrolledAt ?? null}
+        modelMatches={true}
+        enrollment={voiceLock.enrollment}
+        recentlyRejected={voiceLock.recentlyRejected}
+        enrollmentToast={voiceLock.enrollmentToast}
+        onToggleEnabled={voiceLock.handleToggleVoiceLock}
+        onStartEnroll={voiceLock.handleStartEnrollment}
+        onCancelEnroll={voiceLock.handleCancelEnrollment}
+        onClearEnrollment={voiceLock.handleClearEnrollment}
+      />
+    </SettingsPage>
   );
 }

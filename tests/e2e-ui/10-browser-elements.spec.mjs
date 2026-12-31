@@ -187,6 +187,10 @@ spec(
     await btn('修改').click();
     await shot('01-comment');
     await card.getByLabel('选区说明').press('ControlOrMeta+Enter');
+    // Saving a note goes back to the page to pick more; the review opens on demand.
+    await card.waitFor({ state: 'hidden' });
+    await page.getByText('Shift 多选 · 回车注释').waitFor();
+    await btn('查看反馈 (2)').click();
     await page
       .getByText(/ReportAction.tsx:42/)
       .first()

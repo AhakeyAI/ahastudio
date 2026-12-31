@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { Command } from 'cmdk';
-import { Activity, FolderOpen, FolderPlus, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings, SquareTerminal } from 'lucide-react';
+import { Activity, FolderOpen, FolderPlus, GitPullRequest, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings, SquareTerminal } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { quickJumpWorkstreams } from '../../lib/new-conversation-model';
 import {
@@ -53,6 +53,7 @@ export interface QuickJumpPaletteProps {
   onToggleRightPanel: () => void;
   onToggleSidebar?: () => void;
   onToggleActivity?: () => void;
+  onToggleCodeReview?: () => void;
   onOpenSettings?: (section: SettingsSection) => void;
   onQuickStart?: () => void;
   onNotify?: (message: string) => void;
@@ -91,6 +92,7 @@ export function QuickJumpPalette({
   onToggleRightPanel,
   onToggleSidebar,
   onToggleActivity,
+  onToggleCodeReview,
   onOpenSettings,
   onQuickStart,
   onNotify,
@@ -263,6 +265,14 @@ export function QuickJumpPalette({
                       <ShortcutChip keys={['Ctrl', 'Shift', 'A']} />
                     </Command.Item>
                   )}
+                  {onToggleCodeReview && (
+                    <Command.Item value="page:code-review" keywords={['代码审查', 'pr', 'pull request', 'github', 'review']} onSelect={run(onToggleCodeReview)} className="qjp-item">
+                      <GitPullRequest size={14} aria-hidden="true" />
+                      <span className="qjp-item-label">代码审查</span>
+                      <span className="qjp-item-meta">浏览 GitHub 上的 PR 和改动</span>
+                      <ShortcutChip keys={['Ctrl', 'Shift', 'R']} />
+                    </Command.Item>
+                  )}
                   {onQuickStart && (
                     <Command.Item value="command:quick-start" keywords={['快速开始', '引导', '检测', 'onboarding', 'welcome']} onSelect={run(onQuickStart)} className="qjp-item">
                       <Rocket size={14} aria-hidden="true" />
@@ -279,7 +289,7 @@ export function QuickJumpPalette({
                     <Command.Item
                       key={section.id}
                       value={`settings:${section.id}`}
-                      keywords={['设置', 'settings', section.label]}
+                      keywords={['设置', 'settings', section.label, ...section.keywords]}
                       onSelect={run(() => onOpenSettings(section.id))}
                       className="qjp-item"
                     >

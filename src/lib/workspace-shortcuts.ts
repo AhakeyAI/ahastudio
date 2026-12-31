@@ -13,6 +13,7 @@ export type WorkspaceShortcut =
   | 'new-conversation'
   | 'toggle-right-panel'
   | 'toggle-activity'
+  | 'toggle-code-review'
   | 'toggle-stage-split'
   | 'nav-back'
   | 'nav-forward'
@@ -81,6 +82,7 @@ export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutC
   if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return null;
   if (key === 'g') return 'toggle-right-panel';
   if (key === 'a') return 'toggle-activity';
+  if (key === 'r') return 'toggle-code-review';
   if (event.key === 'PageUp') return ctx.activeKind === 'none' ? null : 'prev-tab';
   if (event.key === 'PageDown') return ctx.activeKind === 'none' ? null : 'next-tab';
   if (key === 'w') return ctx.activeKind === 'none' ? null : 'close-tab';
@@ -108,6 +110,7 @@ export function overlayShortcutAction(shortcut: WorkspaceShortcut): OverlayShort
     case 'new-conversation':
     case 'toggle-right-panel':
     case 'toggle-activity':
+    case 'toggle-code-review':
       return 'dismiss-and-run';
     default:
       return 'blocked';

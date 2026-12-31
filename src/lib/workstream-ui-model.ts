@@ -45,6 +45,29 @@ export function workstreamTaskToolName(tool: unknown): WorkstreamTaskToolName | 
   return last === 'CreateTask' || last === 'UpdateTask' ? last : null;
 }
 
+/** The arguments of a `SpawnAgent` call that also opens its task (`taskTitle`), or null. */
+function spawnedTaskArgs(item: TaskToolItemLike): Record<string, unknown> | null {
+  if (item.kind !== 'tool_call' || !/(?:^|__|[./:])SpawnAgent$/.test(item.tool ?? '') || !item.args?.includes('"taskTitle"')) return null;
+  const args = parseJson(item.args) as Record<string, unknown> | null;
+  return typeof args?.taskTitle === 'string' ? args : null;
+}
+
+/** Reads such a call as the task it opened: the brief is the task's notes, the new agent its link. */
+function spawnedTaskItem(item: TaskToolItemLike, args: Record<string, unknown>): TaskToolItemLike {
+  const result = unwrapToolResult(item.output);
+  const task = result && typeof result.taskId === 'string' ? {
+    id: result.taskId,
+    status: 'in_progress',
+    links: [{ kind: 'session', sessionId: result.agentId, label: `@${String(result.handle ?? args.handle)}` }],
+    fields: { ...(result.cliId ? { CLI: result.cliId } : {}), ...(result.queuedFor ? { 排队: result.queuedFor } : {}) },
+  } : null;
+  return {
+    ...item, tool: 'CreateTask',
+    args: JSON.stringify({ title: args.taskTitle, notes: args.brief, repoId: args.repoId }),
+    ...(task ? { output: JSON.stringify({ task }) } : {}),
+  };
+}
+
 export interface TaskToolItemLike {
   kind: string;
   tool?: string;
@@ -55,7 +78,7 @@ export interface TaskToolItemLike {
 }
 
 export function isWorkstreamTaskToolItem(item: TaskToolItemLike): boolean {
-  return item.kind === 'tool_call' && workstreamTaskToolName(item.tool) !== null;
+  return item.kind === 'tool_call' && (workstreamTaskToolName(item.tool) !== null || spawnedTaskArgs(item) !== null);
 }
 
 export interface TaskCardLink {
@@ -154,8 +177,10 @@ export function previewNotes(notes: string): { preview: string; truncated: boole
   return { preview, truncated };
 }
 
-/** Builds the compact receipt of a `CreateTask` / `UpdateTask` call from its arguments and result. */
+/** Builds the compact receipt of a `CreateTask` / `UpdateTask` / task-opening `SpawnAgent` call from its arguments and result. */
 export function parseTaskToolCard(item: TaskToolItemLike): TaskToolCardModel | null {
+  const spawned = spawnedTaskArgs(item);
+  if (spawned) item = spawnedTaskItem(item, spawned);
   const action = item.kind === 'tool_call' ? workstreamTaskToolName(item.tool) : null;
   if (!action) return null;
   const args = (parseJson(item.args) ?? {}) as Record<string, unknown>;
@@ -849,7 +874,7 @@ export function sidebarWorkstreamRows(
         id: ws.id,
         title: ws.title,
         tooltip: `${ws.title} · ${repos ? `${repos} 个仓库` : '未绑定仓库'}`,
-        attention: (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0),
+        attention: (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0) + (summary?.attention?.length ?? 0),
         live,
         current: Boolean(opts.activeSessionId && session && session.id === opts.activeSessionId),
         active: ws.id === snapshot.activeWorkstreamId,

@@ -17,7 +17,7 @@ export function formatPostsForPrompt(posts: readonly SwarmPost[]): string {
  * The only rules a member gets in prose; everything enforceable is enforced by the host
  * (permissions, single-writer worktrees), so this stays short.
  */
-export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false, findings = ''): string {
+export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false, findings = '', commits = false): string {
   const team = roster.map((m) => `- @${m.name} (${m.cliId}${m.readOnly ? ', read-only' : ''}${m.channels.length ? `, #${m.channels.join(' #')}` : ''})`);
   return [
     `You are @${member.name}, a member of the AhaStudio Swarm "${session.title}".`,
@@ -38,13 +38,16 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
       ...(member.integrationId ? [
         '- You are a temporary integration member: your directory is the coordinator\'s integration worktree with a merge stopped on conflicts. Resolve only the conflicted files, never commit, push or run git merge yourself, then post `[done]` with the files you resolved; the coordinator stops you and continues the merge.',
       ] : [
-        '- Never run git commit, reset, rebase, checkout, merge or push yourself, and never touch other worktrees. By default leave your changes uncommitted for the person to review. When the coordinator asks for commits, use the `GitCommit` tool (exact paths, a message, the HEAD you reviewed) and `GitPush` only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it (older Swarms: keep-changes).',
+        '- Never run git commit, reset, rebase, checkout, merge or push yourself, and never touch other worktrees.',
+        commits
+          ? '- Commit each finished and checked piece of work with the GitCommit tool (exact paths, a message, the HEAD you reviewed); never commit work you know is broken. Use GitPush only when you are asked to, and only for your own branch.'
+          : '- Leave your changes uncommitted for the person to review. `GitCommit` and `GitPush` are refused at this delivery level unless the person changes it.',
       ]),
     ]),
     '- Do not ask the person questions mid-turn; you run unattended. Ask @coordinator on the board instead.',
     autonomous
       ? '- You run autonomously: any command inside your own worktree is allowed without approval (installing dependencies, scripts, builds, tests, edits). Only these are refused: writing outside your worktree, touching the main checkout or other members\' worktrees, and shell Git steps (commit, reset, rebase, checkout, merge, push, stash) — managed commits and pushes go only through GitCommit / GitPush. Adapt instead of retrying a refused call.'
-      : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection)${member.readOnly ? '' : ' and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
+      : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection)${member.readOnly ? '' : ' and plain file edits'}. ${member.readOnly ? 'Anything else is refused: adapt instead of retrying.' : 'Anything else pauses your turn until the person answers, so prefer a permitted approach when there is one.'}`,
     '',
     buildMemoryProtocol('swarm-member'),
   ].join('\n');

@@ -2,10 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { gitDeliveryRank, type GitDeliveryCeiling, type GitDeliveryRole } from './git-delivery-policy.js';
 
 /**
- * Person-only ASK approvals for managed `GitCommit` / `GitPush` whose only missing limit is verified
- * driver isolation (ADR D7.1; see docs/adr-d7-1-managed-git-delivery.md). Everything here is in memory and per integration scope (a
- * Workstream incl. its nested Swarms, or a standalone Swarm): pending requests and session trust never
- * survive a restart and are never persisted as a standing grant. Only the person's IPC calls
+ * Person-only ASK approvals for managed Git steps (ADR D7.1; see docs/adr-d7-1-managed-git-delivery.md):
+ * a `GitPush` the person wants to see first or whose only missing limit is verified driver isolation, and a `GitCommit` / `GitPush` that
+ * would run repository hooks the person has not trusted. Everything here is in memory and per integration
+ * scope (a Workstream incl. its nested Swarms, or a standalone Swarm): pending requests and session trust
+ * never survive a restart. Trusted hooks are kept by `shared/person-trust.ts`. Only the person's IPC calls
  * `respond` / `revokeTrust`; agents, wakes and tool arguments have no path here.
  */
 
@@ -42,6 +43,10 @@ export interface GitDeliveryApprovalView {
   /** Delivery level the operation needs (`local-commit` / `push-branch`); lowering the ceiling below it prunes the request. */
   requiredLevel: GitDeliveryCeiling;
   driver: { cliId: string; platform: string; mode?: string | null } | null;
+  /** What stopped it: `allow-session` trusts these hooks for the repository (`hooks`), or this session's pushes. */
+  cause: 'push' | 'hooks';
+  /** Untrusted repository hooks the operation will run on the host. */
+  hooks: string[];
   reason: string;
   requestedAt: string;
 }
@@ -57,6 +62,8 @@ interface Entry {
   view: GitDeliveryApprovalView;
   /** Re-verifies everything under the scope lock and runs the exact approved operation. */
   execute: () => Promise<Record<string, unknown>>;
+  /** Stores what `allow-session` trusts beyond this session (the hooks shown in the request). */
+  remember?: () => Promise<void>;
   /** Tells the requesting agent what happened (it never re-issues the call). */
   notify: (text: string) => void;
 }
@@ -106,7 +113,7 @@ export function approvalNotice(view: GitDeliveryApprovalView, decision: GitAppro
   if (decision === 'deny') {
     return `[git approval] 人拒绝了你的 ${what} 请求（${view.id}）。不要重复申请同一操作；改动保留在工作树里给人审阅，继续其余工作或说明情况。`;
   }
-  const trust = decision === 'allow-session' ? '（并信任本次会话的受控提交 / 推送）' : '';
+  const trust = decision !== 'allow-session' ? '' : view.cause === 'hooks' ? '（并信任此仓库当前的 Hook）' : '（并信任本次会话的受控推送）';
   if (result && result.ok === true) {
     const done = view.tool === 'GitCommit'
       ? `已提交 ${String(result.commitOid ?? '')}`
@@ -166,7 +173,7 @@ export class GitDeliveryApprovals {
     }
     const id = `gap_${randomBytes(8).toString('hex')}`;
     const view: GitDeliveryApprovalView = { ...input.view, paths: [...input.view.paths], id, requestedAt: new Date(this.nowMs()).toISOString() };
-    s.pending.set(id, { view, execute: input.execute, notify: input.notify });
+    s.pending.set(id, { view, execute: input.execute, notify: input.notify, ...(input.remember ? { remember: input.remember } : {}) });
     this.onChange(scope);
     return { approvalId: id, deduped: false };
   }
@@ -194,6 +201,10 @@ export class GitDeliveryApprovals {
     const epoch = this.trustEpochs.get(scope) ?? 0;
     this.onChange(scope);
     let result: Record<string, unknown> | null = null;
+    if (decision === 'allow-session' && entry.remember) {
+      // About the hooks the person saw, not about this operation: a commit its own hook refuses keeps the answer.
+      await entry.remember().catch((error) => console.warn('[git-approval] could not store the hook trust:', error));
+    }
     if (decision !== 'deny') {
       try {
         result = await entry.execute();
@@ -201,7 +212,7 @@ export class GitDeliveryApprovals {
         result = errorResult(error);
       }
     }
-    if (decision === 'allow-session' && result?.ok === true && (this.trustEpochs.get(scope) ?? 0) === epoch) {
+    if (decision === 'allow-session' && entry.view.cause === 'push' && result?.ok === true && (this.trustEpochs.get(scope) ?? 0) === epoch) {
       const current = this.state(scope, true);
       if (current.trustedAt === null) current.trustedAt = this.nowMs();
     }

@@ -1,6 +1,6 @@
 import type {
-  AgentDriverId, AgentHarness, AgentModelFallback, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, CustomTaskKind, CustomTaskKindId, EffectiveAgentModel, ProviderModels,
-  WorkstreamAgentModelsView,
+  AgentDriverId, AgentHarness, AgentModelFallback, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, CustomTaskKind, CustomTaskKindId, EffectiveAgentModel,
+  GlobalTaskSkillSettings, ProviderModels, TaskModelRole, TaskSkillOverrideValue, TaskSkillSettings, WorkstreamAgentModelsView,
 } from '../types';
 import { effortLabel } from './composer-tokens';
 import { DRIVER_LABELS } from './session-capabilities';
@@ -15,6 +15,7 @@ export const kindRoles = (kinds: readonly CustomTaskKind[]): AgentModelRole[] =>
 export const modelRoles = (kinds: readonly CustomTaskKind[]): AgentModelRole[] => [...MAIN_ROLES, ...kindRoles(kinds)];
 
 export const isKindRole = (role: AgentModelRole): boolean => role.startsWith('task:');
+export const isTaskRole = (role: AgentModelRole): role is TaskModelRole => role === 'task' || role.startsWith('task:');
 export const mainRole = (role: AgentModelRole): MainRole => (isKindRole(role) ? 'task' : role as MainRole);
 
 export const customKindId = (role: AgentModelRole): CustomTaskKindId | null => (role.startsWith('task:custom-') ? role.slice('task:'.length) as CustomTaskKindId : null);
@@ -59,6 +60,70 @@ export function kindProblem(kind: CustomTaskKind, kinds: readonly CustomTaskKind
 
 export const sameKind = (a: CustomTaskKind, b: CustomTaskKind | undefined): boolean =>
   Boolean(b) && oneLine(a.name) === b!.name && oneLine(a.description) === b!.description;
+
+export interface SkillDraft {
+  mode: 'inherit' | 'none' | 'custom';
+  value: string;
+}
+
+const SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const SKILL_PATH_MAX_CHARS = 512;
+const isAbsolutePathLike = (text: string) => /^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(text);
+
+/** Short label for a bound skill ref (shows folder name when it is a local path). */
+export function skillShortLabel(skillRef: string): string {
+  const trimmed = skillRef.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  if (!/[\\/]/.test(trimmed)) return trimmed;
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  const last = parts[parts.length - 1] ?? trimmed;
+  return last.toLowerCase() === 'skill.md' && parts.length >= 2 ? parts[parts.length - 2]! : last;
+}
+
+/** Mirrors `parseSkillBinding(..., { allowPath: true })` in `electron/agent-runtime/skill-bundle.ts`. */
+export function skillDraftProblem(draft: SkillDraft): string | null {
+  if (draft.mode !== 'custom') return null;
+  const value = draft.value.trim();
+  if (!value) return '请选择一个 Skill，或输入技能名称 / 本地目录路径。';
+  if (/[\u0000-\u001f\u007f]/.test(value)) return 'Skill 名称或路径不能包含控制字符。';
+  if (SKILL_NAME_RE.test(value) && !value.includes('..')) return null;
+  if (isAbsolutePathLike(value)) {
+    if (value.length > SKILL_PATH_MAX_CHARS) return `Skill 路径不能超过 ${SKILL_PATH_MAX_CHARS} 个字符。`;
+    if (value.split(/[\\/]+/).includes('..')) return 'Skill 路径不能包含 .. 相对跳转。';
+    return null;
+  }
+  return 'Skill 请填写有效的技能名称（字母/数字开头，可含 . _ -，最多 64 字符）或包含 SKILL.md 的本地绝对目录路径。';
+}
+
+export function skillDraftFrom(
+  scope: ModelScope, stored: TaskSkillSettings | GlobalTaskSkillSettings | undefined, role: TaskModelRole,
+): SkillDraft {
+  const hasOwn = Boolean(stored && Object.prototype.hasOwnProperty.call(stored, role));
+  const raw = hasOwn ? stored![role] ?? null : undefined;
+  if (scope === 'workstream') {
+    if (!hasOwn) return { mode: 'inherit', value: '' };
+    if (raw === null) return { mode: 'none', value: '' };
+    return { mode: 'custom', value: raw ?? '' };
+  }
+  return raw ? { mode: 'custom', value: raw } : { mode: 'none', value: '' };
+}
+
+export function skillOverrideFromDraft(scope: ModelScope, draft: SkillDraft): TaskSkillOverrideValue {
+  if (scope === 'workstream' && draft.mode === 'inherit') return { mode: 'inherit' };
+  if (draft.mode === 'custom') return { mode: 'set', skill: draft.value.trim() };
+  return { mode: 'none' };
+}
+
+export function skillDraftChanged(
+  scope: ModelScope,
+  draft: SkillDraft | undefined,
+  stored: TaskSkillSettings | GlobalTaskSkillSettings | undefined,
+  role: TaskModelRole,
+): boolean {
+  if (!draft) return false;
+  const baseline = skillDraftFrom(scope, stored, role);
+  return draft.mode !== baseline.mode || (draft.mode === 'custom' && draft.value.trim() !== baseline.value.trim());
+}
 
 /** Every role's own stored choice, null while it inherits. */
 export const storedSettings = (settings: AgentModelSettings, kinds: readonly CustomTaskKind[] = []): Record<AgentModelRole, AgentModelSetting | null> =>
@@ -208,6 +273,13 @@ export interface AgentModelRow {
   overridden: boolean;
   /** 固定 / 默认, only for a concrete choice of a sub-agent role. */
   mode: string | null;
+  /** Effective SOP skill bound to this task role (optional). */
+  skill?: string | null;
+  skillOrigin?: string | null;
+  /** True when a Workstream explicitly overrides this role's skill (including disabling an inherited global skill). */
+  skillOverridden?: boolean;
+  /** True when this Workstream explicitly disables an inherited global skill binding. */
+  skillDisabled?: boolean;
   note: string | null;
 }
 
@@ -238,7 +310,19 @@ export function workstreamModelRows(view: WorkstreamAgentModelsView): AgentModel
     }
     const value = setting ? modelSummary(setting) : '由协调者决定';
     if (followsTask && !overridden && source === 'workstream') base.origin = '跟随';
-    return { ...base, cliId: setting?.cliId ?? null, value: followsTask ? `跟随 Task agent（${value}）` : value, mode: modeLabel(setting), note: followsTask ? null : fallbackNote(setting) };
+    const taskSkill = role === 'task' ? view.effectiveSkills?.task : undefined;
+    const taskSkillOverridden = role === 'task' && Boolean(view.skillOverride && Object.prototype.hasOwnProperty.call(view.skillOverride, 'task'));
+    const taskSkillDisabled = taskSkillOverridden && view.skillOverride?.task === null && Boolean(view.globalSkills?.task);
+    return {
+      ...base,
+      cliId: setting?.cliId ?? null,
+      value: followsTask ? `跟随 Task agent（${value}）` : value,
+      mode: modeLabel(setting),
+      ...(taskSkill?.skill ? { skill: taskSkill.skill, skillOrigin: ORIGIN_LABELS[taskSkill.source] } : {}),
+      ...(taskSkillOverridden ? { skillOverridden: true } : {}),
+      ...(taskSkillDisabled ? { skillDisabled: true } : {}),
+      note: followsTask ? null : fallbackNote(setting),
+    };
   });
 }
 
@@ -250,6 +334,9 @@ export function workstreamKindRows(view: WorkstreamAgentModelsView): AgentModelR
     const { setting, followsTask } = view.effective[role];
     const overridden = Boolean(view.override[role]);
     const shadowed = !overridden && view.override.task ? view.global[role] : null;
+    const skillInfo = isTaskRole(role) ? view.effectiveSkills?.[role] : undefined;
+    const skillOverridden = isTaskRole(role) && Boolean(view.skillOverride && Object.prototype.hasOwnProperty.call(view.skillOverride, role));
+    const skillDisabled = skillOverridden && isTaskRole(role) && view.skillOverride?.[role] === null && Boolean(view.globalSkills?.[role]);
     return {
       role,
       label: roleMeta(role, view.kinds).label,
@@ -258,15 +345,21 @@ export function workstreamKindRows(view: WorkstreamAgentModelsView): AgentModelR
       cliId: setting?.cliId ?? null,
       value: followsTask ? followValue(setting) : setting ? modelSummary(setting) : '由协调者决定',
       mode: modeLabel(setting),
+      ...(skillInfo?.skill ? { skill: skillInfo.skill, skillOrigin: ORIGIN_LABELS[skillInfo.source] } : {}),
+      ...(skillOverridden ? { skillOverridden: true } : {}),
+      ...(skillDisabled ? { skillDisabled: true } : {}),
       note: shadowed ? `全局默认里这一类是「${modelSummary(shadowed)}」，但当前 Workstream 单独设置了 Task agent，所以在这里不生效。`
         : followsTask ? null : fallbackNote(setting),
     };
   });
 }
 
-export function globalKindRows(settings: AgentModelSettings, kinds: readonly CustomTaskKind[] = []): AgentModelRow[] {
+export function globalKindRows(
+  settings: AgentModelSettings, kinds: readonly CustomTaskKind[] = [], skills: GlobalTaskSkillSettings = {},
+): AgentModelRow[] {
   return kindRoles(kinds).map((role) => {
     const setting = settings[role] ?? null;
+    const skill = isTaskRole(role) ? skills[role] ?? null : null;
     return {
       role,
       label: roleMeta(role, kinds).label,
@@ -275,6 +368,7 @@ export function globalKindRows(settings: AgentModelSettings, kinds: readonly Cus
       cliId: (setting ?? settings.task)?.cliId ?? null,
       value: setting ? modelSummary(setting) : followValue(settings.task ?? null),
       mode: modeLabel(setting ?? settings.task ?? null),
+      ...(skill ? { skill, skillOrigin: '全局' } : {}),
       note: fallbackNote(setting),
     };
   });
@@ -290,12 +384,15 @@ export function globalSetting(settings: AgentModelSettings, role: AgentModelRole
   return { cliId: defaultCoordinatorCli as AgentDriverId, model: null, effort: null, mode: 'fixed' };
 }
 
-export function globalModelRows(settings: AgentModelSettings, defaultCoordinatorCli: string | null): AgentModelRow[] {
+export function globalModelRows(
+  settings: AgentModelSettings, defaultCoordinatorCli: string | null, skills: GlobalTaskSkillSettings = {},
+): AgentModelRow[] {
   return MAIN_ROLES.map((role) => {
     const setting = globalSetting(settings, role, defaultCoordinatorCli);
     const follows = role === 'swarm' && (!setting || Boolean(setting.follow));
     const unset = role === 'coordinator' ? '自动选择可用的 CLI' : '由协调者决定';
     const hidden = role === 'coordinator' && settings.coordinator?.cliId && settings.coordinator.cliId !== setting?.cliId ? settings.coordinator : null;
+    const taskSkill = role === 'task' ? skills.task ?? null : null;
     return {
       role,
       label: ROLE_META[role].label,
@@ -304,6 +401,7 @@ export function globalModelRows(settings: AgentModelSettings, defaultCoordinator
       cliId: setting?.cliId ?? null,
       value: follows ? '跟随 Task agent' : setting?.cliId ? modelSummary(setting) : unset,
       mode: role === 'coordinator' ? null : modeLabel(setting),
+      ...(taskSkill ? { skill: taskSkill, skillOrigin: '全局' } : {}),
       note: hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : fallbackNote(setting),
     };
   });

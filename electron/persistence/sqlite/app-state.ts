@@ -18,11 +18,18 @@ const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
 const agentModelsPrefix = 'agent-models:';
 const objectivePrefix = 'objective:';
+const trustPrefix = 'person-trust:';
+const deliveriesPrefix = 'git-deliveries:';
+const templatePrefix = 'workstream-template:';
+const forgeLinkPrefix = 'forge:link:';
 // One HTML widget: its record, its state, and one document per version (big ones are read alone).
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
 const widgetHtmlDomain = (id: string, version: number) => `widget-html:${id}:${version}`;
 const widgetSnapshot = (id: string, version: number) => `widget-snapshot:${id}:${version}`;
+// app_secrets has two owners: the settings document (these names) and Forge tokens (this prefix, then the host).
+const settingsSecrets: readonly string[] = ['voicePolishApiKeyEncrypted', 'xfyunAsrEncrypted'];
+const forgeTokenPrefix = 'forge:token:';
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -125,20 +132,38 @@ export function appRepository(db: DatabaseSync, root: string) {
   return {
     readSettings() {
       const secrets: Record<string, string> = {};
-      for (const row of db.prepare('SELECT * FROM app_secrets').all()) secrets[String(row.name)] = String(row.ciphertext);
+      for (const name of settingsSecrets) {
+        const row = db.prepare('SELECT ciphertext FROM app_secrets WHERE name=?').get(name);
+        if (row) secrets[name] = String(row.ciphertext);
+      }
       return { ...read('settings'), secrets };
     },
     saveSettings({ document, secrets, revision }: SettingsWrite) {
       if (Object.keys(document).some(k => /apiKey|xfyunAsr/i.test(k)) ||
-          Object.keys(secrets).some(k => !['voicePolishApiKeyEncrypted', 'xfyunAsrEncrypted'].includes(k))) {
+          Object.keys(secrets).some(k => !settingsSecrets.includes(k))) {
         throw new StorageError('INVALID_PROFILE', 'Unexpected credential field');
       }
       return immediate(db, () => {
         const next = save('settings', revision, document);
-        db.exec('DELETE FROM app_secrets');
+        for (const name of settingsSecrets) db.prepare('DELETE FROM app_secrets WHERE name=?').run(name);
         for (const [name, value] of Object.entries(secrets)) db.prepare('INSERT INTO app_secrets VALUES (?,?)').run(name, value);
         return next;
       });
+    },
+    readForgeSecrets(): { host: string; ciphertext: string }[] {
+      return db.prepare('SELECT name,ciphertext FROM app_secrets WHERE substr(name,1,?)=? ORDER BY name').all(forgeTokenPrefix.length, forgeTokenPrefix)
+        .map(row => ({ host: String(row.name).slice(forgeTokenPrefix.length), ciphertext: String(row.ciphertext) }));
+    },
+    saveForgeSecret({ host, ciphertext }: { host: string; ciphertext: string }) {
+      // Current GitHub / GitLab tokens have a `_` or `-`, so requiring plain base64 catches one passed unencrypted.
+      if (!/^[a-z0-9.-]+(?::\d+)?$/.test(host) || !/^[A-Za-z0-9+/]+={0,2}$/.test(ciphertext)) {
+        throw new StorageError('INVALID_PROFILE', 'Invalid Forge credential');
+      }
+      db.prepare('INSERT INTO app_secrets VALUES (?,?) ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext')
+        .run(forgeTokenPrefix + host, ciphertext);
+    },
+    deleteForgeSecret(host: string) {
+      db.prepare('DELETE FROM app_secrets WHERE name=?').run(forgeTokenPrefix + host);
     },
     readWorkspace() {
       const { revision, document } = read('workspace');
@@ -198,6 +223,62 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = objectivePrefix + workstreamId;
       immediate(db, () => {
         if (objective) save(domain, read(domain).revision, objective);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readTrust(): { scope: string; values: unknown }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(trustPrefix.length, trustPrefix)
+        .map(row => ({ scope: String(row.domain).slice(trustPrefix.length), values: parse<Json>(row.payload).values }));
+    },
+    saveTrust({ scope, values }: { scope: string; values: string[] }) {
+      const domain = trustPrefix + scope;
+      immediate(db, () => {
+        if (values.length) save(domain, read(domain).revision, { values });
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readDeliveries(): { workstreamId: string; entries: unknown }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(deliveriesPrefix.length, deliveriesPrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(deliveriesPrefix.length), entries: parse<Json>(row.payload).entries }));
+    },
+    saveDeliveries({ workstreamId, entries }: { workstreamId: string; entries: Json[] }) {
+      const domain = deliveriesPrefix + workstreamId;
+      immediate(db, () => {
+        if (entries.length) save(domain, read(domain).revision, { entries });
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    /** The pull request of a conversation or Workstream (`owner`): the reference only. */
+    readForgeLinks(): { owner: string; link: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(forgeLinkPrefix.length, forgeLinkPrefix)
+        .map(row => ({ owner: String(row.domain).slice(forgeLinkPrefix.length), link: parse<Json>(row.payload) }));
+    },
+    saveForgeLink({ owner, link }: { owner: string; link: Json | null }) {
+      const domain = forgeLinkPrefix + owner;
+      immediate(db, () => {
+        if (link) save(domain, read(domain).revision, link);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    /** What the person was already told about their linked pull requests. */
+    readForgeAlerts(): Json | null {
+      return read('forge:alerts').document;
+    },
+    saveForgeAlerts(document: Json) {
+      immediate(db, () => { save('forge:alerts', read('forge:alerts').revision, document); });
+    },
+    /** The issues conversations and Workstreams work on: the references only. */
+    readForgeIssues(): Json | null {
+      return read('forge:issues').document;
+    },
+    saveForgeIssues(document: Json) {
+      immediate(db, () => { save('forge:issues', read('forge:issues').revision, document); });
+    },
+    /** Which template a Workstream was created from; it cannot be worked out later. */
+    saveWorkstreamTemplate({ workstreamId, template }: { workstreamId: string; template: { id: string; version: number } | null }) {
+      const domain = templatePrefix + workstreamId;
+      immediate(db, () => {
+        if (template) save(domain, read(domain).revision, template);
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

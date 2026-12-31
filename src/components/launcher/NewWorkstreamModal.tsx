@@ -1,6 +1,6 @@
 // NewWorkstreamModal — starts a Workstream in two steps: pick a template for the person's role, then
 // name it and choose where it runs, its models and its autonomy. The template's playbook becomes a
-// shared document the Orchestrator and its agents start with.
+// shared document the Orchestrator and its agents start with, and its panels are pinned in the Workstream.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
@@ -11,9 +11,11 @@ import { useAgentHarnesses } from '../../hooks/useAgentHarnesses';
 import { useProviderModels } from '../../hooks/useProviderModels';
 import { choiceProblem, cliLabel, findModel, type ModelChoice } from '../../lib/agent-model-settings';
 import {
-  AGENT_PERMISSION_CHOICES, PERMISSION_CHOICE_LABELS, isUnsandboxedChoice, permissionChoiceDescription, sessionPermissionSupport,
+  AGENT_PERMISSION_CHOICES, PERMISSION_CHOICE_LABELS, isUnsandboxedChoice, permissionChoiceDescription, sessionPermissionSupport, fallbackReasonText,
   type AgentPermissionChoice,
 } from '../../lib/agent-permissions';
+import { AUTONOMY_PRESETS, AUTONOMY_PRESET_IDS, DEFAULT_AUTONOMY_PRESET, autonomySetup, type AutonomyPresetId } from '../../lib/autonomy-presets';
+import { parseListInput, remoteNameProblem } from '../../lib/git-delivery-ui-model';
 import { agentPermissionsClient } from '../../lib/agent-permissions-client';
 import { effortLabel } from '../../lib/composer-tokens';
 import {
@@ -23,15 +25,17 @@ import { composerFocusRequests } from '../../lib/launch-actions';
 import { isSamePath } from '../../lib/git-panel-model';
 import { localToolsStore } from '../../lib/local-tools-store';
 import { repoConflicts, uniqueFolders, type NewWorkstreamRequest } from '../../lib/new-conversation-model';
-import { initialModelSetup, modelSetupChanges, type WorkstreamModelSetup } from '../../lib/new-workstream-setup';
+import { initialModelSetup, modelSetupChanges, skillClis, skillOffer, type WorkstreamModelSetup } from '../../lib/new-workstream-setup';
 import { folderName } from '../../lib/session-title';
+import { widgetsApi } from '../../lib/widget-client';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
-  PLAYBOOK_PATH, WORKSTREAM_CATEGORIES, defaultWorkstreamName, readTemplateCategory, workstreamCategory, workstreamPlaybook, writeTemplateCategory,
+  ANSWERS_MAX_BYTES, PLAYBOOK_PATH, WORKSTREAM_CATEGORIES, answersBytes, defaultWorkstreamName, readTemplateCategory, workstreamCategory, workstreamGoal,
+  workstreamPlaybook, writeTemplateCategory,
   type WorkstreamTemplateArt as ArtName,
 } from '../../lib/workstream-templates';
-import type { AgentDriverId, AgentHarness, AgentModelSettings, Workstream } from '../../types';
+import type { AgentDriverId, AgentHarness, AgentModelSettings, CliSkillStatus, Workstream } from '../../types';
 import { ModelFields } from '../AgentModelEditor';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import {
@@ -44,6 +48,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
@@ -64,10 +69,10 @@ const TEMPLATE_ICONS: Record<ArtName, LucideIcon> = {
 
 const AUTONOMY_LEVEL: Record<AgentPermissionChoice, number> = { own: 0, ask: 1, 'accept-edits': 2, auto: 2, 'full-access': 3 };
 
-function AutonomyBars({ choice }: { choice: AgentPermissionChoice }) {
+function AutonomyBars({ level: on }: { level: number }) {
   return (
     <span className="nws-bars" aria-hidden="true">
-      {[1, 2, 3].map((level) => <i key={level} data-on={level <= AUTONOMY_LEVEL[choice] || undefined} />)}
+      {[1, 2, 3].map((level) => <i key={level} data-on={level <= on || undefined} />)}
     </span>
   );
 }
@@ -190,15 +195,56 @@ function NewWorkstreamBody({
     ?? (!models.sameForAgents && models.agent.cliId ? choiceProblem('task', models.agent, harnesses) : null));
 
   const permissionSettings = useSyncExternalStore(agentPermissionsClient.subscribe, agentPermissionsClient.getSnapshot);
-  const [autonomyPick, setAutonomyPick] = useState<AgentPermissionChoice | null>(null);
-  const { permission } = resolveLaunchPermission(cliId, cli?.capabilities, permissionSettings, autonomyPick && { permissionMode: autonomyPick, readOnly: false });
+  /** A preset, or one tool permission with everything else at its default. */
+  const [autonomy, setAutonomy] = useState<AutonomyPresetId | AgentPermissionChoice>(DEFAULT_AUTONOMY_PRESET);
+  const preset = AUTONOMY_PRESET_IDS.find((id) => id === autonomy) ?? null;
+  const [remotes, setRemotes] = useState('');
+  const remoteList = parseListInput(remotes);
+  const remoteProblem = preset === 'autonomous' ? remoteList.map(remoteNameProblem).find(Boolean) ?? null : null;
+  const setup = preset && autonomySetup(preset, remoteList);
+  const { permission, fallbackReason } = resolveLaunchPermission(cliId, cli?.capabilities, permissionSettings, {
+    permissionMode: setup ? setup.permissionMode : autonomy as AgentPermissionChoice, readOnly: false,
+  });
+  const autonomyLabel = preset ? AUTONOMY_PRESETS[preset].label : PERMISSION_CHOICE_LABELS[permission.permissionMode];
   const autonomyModes = AGENT_PERMISSION_CHOICES.filter((choice) =>
     sessionPermissionSupport({ provider: cliId, capabilities: cli?.capabilities ?? null }).permissionModes.includes(choice));
+
+  /** Per template, so going back to look at another one loses nothing. */
+  const [allAnswers, setAllAnswers] = useState<Record<string, string[]>>({});
+  const answers = allAnswers[template.id] ?? [];
+  const setAnswer = (index: number, text: string) => setAllAnswers((all) => {
+    const next = (template.questions ?? []).map((_, at) => all[template.id]?.[at] ?? '');
+    next[index] = text;
+    return { ...all, [template.id]: next };
+  });
+  const answersTooLong = answersBytes(answers) > ANSWERS_MAX_BYTES;
+
+  const skill = template.skill?.name ?? null;
+  const skillKey = skill && globalModels ? [skill, ...skillClis(models)].join(' ') : null;
+  const [skillCheck, setSkillCheck] = useState<{ key: string; status: Record<string, CliSkillStatus> } | null>(null);
+  useEffect(() => {
+    if (!skillKey) return;
+    let live = true;
+    const [name, ...cliIds] = skillKey.split(' ');
+    void getWorkstreamTransport().skillStatus({ skill: name, cliIds })
+      .then((res) => { if (live) setSkillCheck({ key: skillKey, status: res.ok ? res.status : {} }); });
+    return () => { live = false; };
+  }, [skillKey]);
+  const offer = skillKey && skillCheck?.key === skillKey ? skillOffer(models, skillCheck.status, cliLabel) : null;
+  const [skillPick, setSkillPick] = useState<boolean | null>(null);
+  const useSkill = Boolean(offer?.usable && (skillPick ?? offer.preset));
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A failed start continues where it stopped, so a retry never creates a second Workstream.
-  const progress = useRef<{ workstream: Workstream | null; playbook: boolean; running: boolean }>({ workstream: null, playbook: false, running: false });
+  const progress = useRef<{
+    workstream: Workstream | null;
+    models: Set<string>;
+    playbook: boolean;
+    widgets: Set<number>;
+    widgetsOff: boolean;
+    running: boolean;
+  }>({ workstream: null, models: new Set(), playbook: false, widgets: new Set(), widgetsOff: false, running: false });
   const [created, setCreated] = useState<string | null>(null);
 
   const blocker = !snapshot
@@ -210,7 +256,8 @@ function NewWorkstreamBody({
         : null;
   const suggestedName = defaultWorkstreamName(template, repos[0] ? folderName(repos[0]) : null);
   const finalName = (name ?? suggestedName).trim();
-  const canStart = !blocker && !modelProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName);
+  const canStart = !blocker && !modelProblem && !remoteProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName)
+    && !answersTooLong && (!skill || offer !== null);
 
   const chooseCategory = (id: string) => {
     const next = workstreamCategory(id);
@@ -244,24 +291,60 @@ function NewWorkstreamBody({
     try {
       const transport = getWorkstreamTransport();
       if (!run.workstream) {
-        const res = await transport.createWorkstream({ title: finalName, goal: '', repoPaths: repos, cliId, permission });
+        const res = await transport.createWorkstream({
+          title: finalName, goal: workstreamGoal(template, answers), repoPaths: repos, cliId, permission, template: { id: template.id, version: template.version ?? 1 },
+          ...(setup ? { network: setup.network, gitDelivery: setup.gitDelivery } : {}),
+        });
         if (!res.ok) return setError(res.error);
         run.workstream = res.workstream;
         setCreated(res.workstream.title);
         void workstreamClient.refresh();
       }
       const workstream = run.workstream;
-      // The Orchestrator reads its model settings and setup notes when it starts, so both come first.
+      // The Orchestrator reads its model settings and setup notes when it starts, so they finish before ensureOrchestrator;
+      // the independent writes run in parallel while preserving per-item retry idempotency.
+      const setupTasks: Promise<string | null>[] = [];
       for (const { role, setting } of modelSetupChanges(models, globalModels ?? {})) {
-        const res = await transport.setAgentModel({ workstreamId: workstream.id, role, setting });
-        if (!res.ok) return setError(`模型设置没有保存：${res.error}`);
+        if (run.models.has(role)) continue;
+        setupTasks.push(
+          transport.setAgentModel({ workstreamId: workstream.id, role, setting }).then((res) => {
+            if (!res.ok) return `模型设置没有保存：${res.error}`;
+            run.models.add(role);
+            return null;
+          }, (cause: unknown) => `模型设置没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+        );
       }
-      const playbook = workstreamPlaybook(template);
+      const playbook = workstreamPlaybook(template, { answers, useSkill });
       if (playbook && !run.playbook) {
-        const res = await transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook });
-        if (!res.ok) return setError(`模板规则没有保存：${res.error}`);
-        run.playbook = true;
+        setupTasks.push(
+          transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook }).then((res) => {
+            if (!res.ok) return `模板规则没有保存：${res.error}`;
+            run.playbook = true;
+            return null;
+          }, (cause: unknown) => `模板规则没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+        );
       }
+      const widgets = run.widgetsOff ? null : widgetsApi();
+      if (widgets) {
+        for (const [index, widget] of (template.initialWidgets ?? []).entries()) {
+          if (run.widgets.has(index)) continue;
+          setupTasks.push(
+            widgets.create({ workstreamId: workstream.id, name: widget.name, html: widget.html, workspaceRead: widget.workspaceRead === true }).then((res) => {
+              // Widgets are switched off in the settings (or absent): the Workstream starts without its panels.
+              if (!res || (!res.ok && res.detail === 'off')) {
+                run.widgetsOff = true;
+                return null;
+              }
+              if (!res.ok) return `初始面板没有保存：${res.error}`;
+              run.widgets.add(index);
+              return null;
+            }, (cause: unknown) => `初始面板没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+          );
+        }
+      }
+      const setupErrors = await Promise.all(setupTasks);
+      const firstSetupError = setupErrors.find((msg): msg is string => Boolean(msg));
+      if (firstSetupError) return setError(firstSetupError);
       const activeError = await workstreamClient.setActive(workstream.id);
       if (activeError) return setError(activeError);
       const orchestrator = await transport.ensureOrchestrator({ workstreamId: workstream.id });
@@ -401,6 +484,36 @@ function NewWorkstreamBody({
             <Pencil size={14} aria-hidden="true" />
           </div>
 
+          {template.questions && (
+            <section className="nws-brief" aria-labelledby="nws-brief">
+              <h3 className="nws-section" id="nws-brief">先说清楚<small>可以不填，协调者会先问你</small></h3>
+              {template.questions.map((question, index) => (
+                <label key={question.label} className="nws-field">
+                  <span className="nws-label">{question.label}</span>
+                  <textarea
+                    className="aha-ui-input nws-answer" rows={1} value={answers[index] ?? ''} placeholder={question.placeholder} disabled={locked}
+                    aria-invalid={answersTooLong || undefined} aria-describedby={answersTooLong ? 'nws-brief-error' : undefined}
+                    onChange={(event) => setAnswer(index, event.target.value)}
+                  />
+                </label>
+              ))}
+              {answersTooLong && <p id="nws-brief-error" className="nws-error" role="alert">写得太长了，合计大约 400 个汉字以内。更多细节可以启动后在对话里说。</p>}
+              {skill && (
+                <div className="nws-field">
+                  {offer?.usable && (
+                    <label className="nws-same">
+                      <input type="checkbox" checked={useSkill} disabled={locked} aria-describedby="nws-skill-status" onChange={(event) => setSkillPick(event.target.checked)} />
+                      使用 {skill} skill
+                    </label>
+                  )}
+                  <p id="nws-skill-status" className="nws-hint" role="status">
+                    {!offer ? `正在检查 ${skill} skill…` : offer.usable ? offer.text : `没有找到 ${skill} skill，会按模板自带的步骤进行。`}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+
           <h3 className="nws-section" id="nws-where">运行位置</h3>
           <div className="nws-where" role="group" aria-labelledby="nws-where">
             <span className="nws-select is-static"><Monitor size={14} aria-hidden="true" /><span>本机</span></span>
@@ -467,13 +580,20 @@ function NewWorkstreamBody({
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button type="button" className="nws-select" aria-labelledby="nws-autonomy-label nws-autonomy-value" disabled={locked}>
-                    <AutonomyBars choice={permission.permissionMode} />
-                    <span id="nws-autonomy-value">{PERMISSION_CHOICE_LABELS[permission.permissionMode]}</span>
+                    <AutonomyBars level={preset ? AUTONOMY_PRESETS[preset].level : AUTONOMY_LEVEL[permission.permissionMode]} />
+                    <span id="nws-autonomy-value">{autonomyLabel}</span>
                     <ChevronDown size={14} aria-hidden="true" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="nws-menu">
-                  <DropdownMenuRadioGroup value={permission.permissionMode} onValueChange={(value) => setAutonomyPick(value as AgentPermissionChoice)}>
+                  <DropdownMenuRadioGroup value={autonomy} onValueChange={(value) => setAutonomy(value as AutonomyPresetId | AgentPermissionChoice)}>
+                    {AUTONOMY_PRESET_IDS.map((id) => (
+                      <DropdownMenuRadioItem key={id} value={id}>
+                        <span className="nws-choice"><span>{AUTONOMY_PRESETS[id].label}</span><small>{AUTONOMY_PRESETS[id].description}</small></span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>只选工具权限（不联网，不推送）</DropdownMenuLabel>
                     {autonomyModes.map((choice) => (
                       <DropdownMenuRadioItem key={choice} value={choice}>
                         <span className="nws-choice"><span>{PERMISSION_CHOICE_LABELS[choice]}</span><small>{permissionChoiceDescription(choice, cliId)}</small></span>
@@ -482,7 +602,19 @@ function NewWorkstreamBody({
                   </DropdownMenuRadioGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
-              <p className={`nws-hint${isUnsandboxedChoice(permission.permissionMode, cliId) ? ' is-warning' : ''}`}>{permissionChoiceDescription(permission.permissionMode, cliId)}</p>
+              <p className={`nws-hint${isUnsandboxedChoice(permission.permissionMode, cliId) ? ' is-warning' : ''}`}>
+                {preset ? AUTONOMY_PRESETS[preset].description : permissionChoiceDescription(permission.permissionMode, cliId)}
+              </p>
+              {fallbackReason && (
+                <p className="nws-hint is-warning">{cliLabel(cliId)}{fallbackReasonText(fallbackReason)}，会按「{PERMISSION_CHOICE_LABELS[permission.permissionMode]}」运行，所以审批会更多。</p>
+              )}
+              {preset === 'autonomous' && (
+                <label className="nws-field">
+                  <span className="nws-label">允许自动推送到的远程</span>
+                  <input className="nws-select" value={remotes} placeholder="例如 origin；留空则不推送" spellCheck={false} disabled={locked} onChange={(event) => setRemotes(event.target.value)} />
+                  {remoteProblem && <span className="nws-hint is-warning">{remoteProblem}</span>}
+                </label>
+              )}
             </div>
           </div>
 

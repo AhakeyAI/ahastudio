@@ -1,5 +1,6 @@
 // Phase S2.5 + D7: confirmations in the main conversation, the lobby (start_swarm without a restart),
 // one-time permission grants, and member worktree cleanup on kill.
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -161,7 +162,7 @@ test('a lobby conversation starts its own Swarm with start_swarm and its token b
   assert.equal(starts.length, 1);
 });
 
-test('a refused request can be granted once from chat; Git and worktree boundaries are never offered', async (t) => {
+test('a waiting request can be granted once from chat; Git and worktree boundaries are never offered', async (t) => {
   const repo = makeRepo(t);
   const { service, personTurn } = await makeService(t);
   const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo, coordinatorSessionId: 'agent-session-g' });
@@ -169,10 +170,10 @@ test('a refused request can be granted once from chat; Git and worktree boundari
   const member = await service.addMember(coordinator, { name: 'api', cli: 'claude', brief: 'build' });
   const ask = (command) => service.onRequest(member.id, { kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal: new AbortController().signal });
 
-  assert.equal((await ask('npm install left-pad')).decision, 'decline');
-  assert.equal((await ask('npm install left-pad')).decision, 'decline');
+  const waiting = ask('npm install left-pad');
+  assert.equal(await answerOrHold(waiting), 'hold');
   const notices = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]'));
-  assert.equal(notices.length, 1, 'one notice per distinct request');
+  assert.equal(notices.length, 1, 'one notice per waiting request');
   assert.ok(notices[0].mentions.includes('coordinator'));
   assert.equal(service.store.getMember(member.id).pendingWakeSeqs.includes(notices[0].seq), false, 'the notice does not wake the member');
   const requestId = service.store.getMember(member.id).grantRequests[0].id;
@@ -183,9 +184,9 @@ test('a refused request can be granted once from chat; Git and worktree boundari
   await delay(10);
   personTurn('可以装');
   assert.match((await coord.call('swarm', { action: 'grant', name: 'api', request: requestId })).granted, /npm install left-pad/);
-  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.includes('[permission granted]') && p.mentions.includes('api')));
-  assert.equal((await ask('npm install left-pad')).decision, 'accept', 'the grant works once');
-  assert.equal((await ask('npm install left-pad')).decision, 'decline', 'and only once');
+  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.includes('[permission granted]')));
+  assert.equal((await waiting).decision, 'accept', 'the waiting step goes on');
+  assert.equal(await answerOrHold(ask('npm install left-pad')), 'hold', 'and only once');
 
   // Under default workspace-write too, Git and worktree boundaries are never grantable and cannot be bypassed by grants.
   const beforeStrict = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length;
@@ -200,7 +201,7 @@ test('a refused request can be granted once from chat; Git and worktree boundari
   assert.equal((await ask('git push origin main')).decision, 'decline');
 
   // Refused requests with secrets are redacted before saving or posting to the board; empty-arg tools are never grantable.
-  assert.equal((await ask('npm run deploy --token ghp_topsecret1234567890')).decision, 'decline');
+  assert.equal(await answerOrHold(ask('npm run deploy --token ghp_topsecret1234567890')), 'hold');
   const secretPost = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).at(-1);
   assert.ok(secretPost && !secretPost.text.includes('ghp_topsecret1234567890'), 'secrets are redacted from board permission notices');
   const beforeEmpty = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length;

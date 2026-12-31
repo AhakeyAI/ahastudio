@@ -315,3 +315,21 @@ test('building and grouping hundreds of rows stays fast', () => {
   assert.ok(built.items.length >= 300, `rows: ${built.items.length}`);
   assert.ok(perRound < 25, `one rebuild took ${perRound.toFixed(1)} ms`);
 });
+
+const NOW_FOR_ATTENTION = Date.parse('2026-01-01T00:00:00Z');
+test('workstream decisions show from the index summary, one row each; only an unwanted merge can be cleared', () => {
+  const attention = [
+    { kind: 'objective-review', id: 'objective-review:1', text: '迁移设置页', note: null, at: new Date(NOW_FOR_ATTENTION).toISOString() },
+    { kind: 'deliver', id: 'deliver:abc', text: '登录重构', note: null, at: new Date(NOW_FOR_ATTENTION).toISOString() },
+  ];
+  const index = {
+    workstreams: [{ id: 'ws1', title: '登录重构', status: 'active', repos: [] }, { id: 'ws2', title: '旧的', status: 'archived', repos: [] }],
+    summaries: { ws1: { inProgress: 0, inReview: 0, pendingAsks: 0, waitingOnYou: 0, attention, readOnly: false }, ws2: { attention } },
+    activeWorkstreamId: null, agents: [], askUserQueue: [],
+  };
+  const { items, unloadedNeeds } = m.buildActivityItems({ sessions: [], timeline: () => null, terminals: [], workstreams: [], index, now: NOW_FOR_ATTENTION });
+  assert.deepEqual(items.map((item) => [item.group, item.statusLabel, item.workstreamId]), [['needs', '等你验收', 'ws1'], ['needs', '可以合入', 'ws1']]);
+  assert.equal(unloadedNeeds, 0, 'not counted twice');
+  assert.deepEqual(items.map((item) => m.isDismissible(item)), [false, true]);
+  assert.deepEqual(m.visibleItems(items, new Set(items.map(m.dismissKey))).map((item) => item.statusLabel), ['等你验收']);
+});

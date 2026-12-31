@@ -85,7 +85,7 @@ flowchart LR
 
 以下不变量贯穿整个运行时，不得被任何新功能削弱：
 
-1. **ADR D7.1（人工定界的受控 Git 交付）**：宿主不运行自动化验证流水线、不执行出口盲审，也不恢复已退役的 v1 `sync` / `land` / `publish_to_main` 流程。受管 Git 仅通过 5 个 MCP 工具（`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`）按每次调用重新计算有效权限上限执行，副作用前先写持久化 WAL；驱动隔离未实测通过时由人工 ASK 逐次审批或会话信任放行。详见 [ADR D7.1](./adr-d7-1-managed-git-delivery.md)。
+1. **ADR D7.1（人工定界的受控 Git 交付）**：宿主不运行自动化验证流水线、不执行出口盲审，也不恢复已退役的 v1 `sync` / `land` / `publish_to_main` 流程。受管 Git 仅通过 5 个 MCP 工具（`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`）按每次调用重新计算有效权限上限执行，副作用前先写持久化 WAL；子 Agent 在自己分支上的提交直接执行；推送按 `pushApproval` 询问，仓库 Git Hook 每个仓库由人信任一次（内容变化后重新询问）。Agent 的工作树边界是防误操作的护栏，不是沙箱。详见 [ADR D7.1](./adr-d7-1-managed-git-delivery.md)。
 2. **单写者与 OS 级退出栅栏**：无论是子 Agent 停止/归档/中断、跨 CLI 热接力（`HandoffAgent`），还是原生会话与交互终端之间的热接管（`handoffToTerminal` / `reclaim`），写者槽位（`WriterFence`）**仅在驱动确认 OS 进程已退出（`processExited` / `exitConfirmed`）后才释放**，绝不因传输断连或 `close()` 超时提前释放。有活写者时拒绝 `InspectAgentOutcome`；强杀中断将结果标为未知（I4）。
 3. **仅人工可确认与权限天花板继承**：高影响确认（`/teamwork` 蓝图审批 `swarm(action="approve_plan")`、一次性越界授权 `swarm(action="grant")`）仅在由用户本人消息启动的回合内（校验 `submittedAt` / 原始 `queuedAt`）有效，系统唤醒或宿主组装回合永远不可代为确认。Worktree 边界与主机归属 Git 命令（`commit`/`reset`/`rebase`/`checkout`/`merge`/`push`/`stash`）永不可经 `grant` 放行。子 Agent 始终继承协调者/Orchestrator 对话权限作为上限且只降不升。
 4. **Schema 前向安全与旧文件零触碰**：所有业务数据仅存于 `<userData>/profiles/default/`，单次运行态文件存于 `<userData>/runtime/`。AhaStudio 绝不读取、写入、迁移、`stat` 或删除历史遗留 JSON 存储；高版本或未完成的高版本升级保持整组只读且零副作用；编排持久化提交失败立即熔断后续写入。详见 [SQLite 存储与恢复契约](./sqlite-storage.md)。
@@ -100,11 +100,11 @@ flowchart LR
 
 - **6 款原生无头会话驱动**：
   - **Codex**（App Server）：支持完整编排、实时转向（Steer）、网络控制、压缩、模型/强度、历史、技能、插件与终端续接。
-  - **Claude Code**（Stream-JSON）：支持完整编排、实时转向、压缩、模型/强度、重命名与终端续接。
-  - **Antigravity**（ACP）：支持完整编排、模型/强度、图片与终端续接。
+  - **Claude Code**（Stream-JSON）：支持完整编排、实时转向、压缩、模型/强度、历史、技能/命令、插件、重命名与终端续接。
+  - **Antigravity**（ACP）：支持完整编排、实时转向、压缩、模型/强度、历史、技能/命令、插件、图片与终端续接。
   - **Grok**（ACP）：支持完整编排、压缩、模型/强度与终端续接。
-  - **OpenCode**（ACP）：支持直接会话、压缩、模型与终端续接（不启用编排）。
-  - **Pi**（RPC）：支持直接会话、实时转向、模型/强度、重命名、终端续接与无工具后台记忆整理（不启用编排）。
+  - **OpenCode**（ACP）：支持完整编排、实时转向、压缩、模型、历史、技能/命令、图片与终端续接。
+  - **Pi**（RPC）：支持完整编排、实时转向、压缩、模型/强度、图片、重命名、终端续接与无工具后台记忆整理。
 - **4 款终端托管 CLI**：**Gemini CLI**、**Qwen Code**、**Qoder CLI**（`qoder` / `qodercli`）、**Kimi**，经持久化 PTY 终端运行，其中 Gemini CLI 与 Qwen Code 额外支持终端 Agent Hooks 状态感知。
 
 ### 4.2 5 档权限模型与双轨边界
@@ -162,7 +162,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 `WORKSTREAM_TOOL_NAMES` 共包含 29 个受控工具（外加挂载的 3 个 Auto Memory 工具）：
 
-- **任务管理**：`CreateTask`、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
+- **任务管理**：`SpawnAgent(taskTitle)` 一次完成建任务和派发（简报即任务说明）；`CreateTask`（稍后才开始或有依赖的任务）、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
 - **子 Agent 生命周期与热接力**：`SpawnAgent`（可写 Agent 立即返回并异步后台建工作树 `workspacePending`，失败自动退场并唤醒 `[spawn-failed]`）、`ListAgents`、`ReadAgentTranscript`、`InspectAgentOutcome`、`SendMessage`（含实时 `steer`）、`InterruptAgent`、`HandoffAgent`（同 Worktree / 分支跨 CLI 接力）、`RenameAgent`、`ArchiveAgent`
 - **人机协同与共享空间**：`AskUser`、`WithdrawAskUser`、`RequestAttention`、`SpaceDoc`
 - **目标**：`ReportObjective`（仅 Orchestrator；读取目标、提议目标、在人同意后开始或继续、附逐条证据报告完成、或说明无法继续）
@@ -199,6 +199,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - Task agent 和 Swarm 成员可以再设一个备用配置（`fallback`，必须是另一个 CLI，因为额度按 CLI 计算）。主配置的 CLI 处于 `AgentAdmission` 的用量冷却时，新建的 Agent 改用备用，并在 `modelNotes` 和看板里标明「因额度切换到备用」；冷却结束后新建的又用回主配置。备用也在冷却、未安装或不满足权限档位时仍用主配置排队，并说明原因。已有的 Agent 和 `HandoffAgent` 不受影响。冷却只来自子 Agent 遇到的限额，保存在内存里，重启后清空。
 - Task agent 可以再按任务类型（调研与规划、审查、测试、整合冲突）单独设置，存为 `task:<类型>`。类型由协调者在 `SpawnAgent` 的 `kind` 里给出，整合 Agent 由宿主识别；没有给出或没有单独设置时使用 Task agent 的配置。顺序是：当前 Workstream 的该类型 > 当前 Workstream 的 Task agent > 全局的该类型 > 全局的 Task agent。每个 Agent 的类型记在同一份设置文档的 `agentKinds` 里，协调者交接它时按该类型判断。
 - 人可以在全局设置里另加最多 8 个自定义类型（名称和「什么时候用」），存为 `OrchestrationSettings.taskKinds`，所有 Workstream 共用。协调者按名称填 `kind`，填了不存在的名称会被拒绝，错误里列出现有类型。删除后读取立即忽略它，随后清掉各 Workstream 的相关设置，已建的 Agent 按普通 Task agent 处理。协调者的规则在进程启动时固定，所以模型设置或类型改变后，运行中的协调者会在下一轮收到一次更新说明（`changedModelGuidance`）。
+- 每个任务类型（含内置的调研与规划、审查、测试、整合冲突、默认 Task agent 与自定义类型）还可独立绑定一个 `SKILL.md` SOP（`OrchestrationSettings.taskSkills` 全局默认，单 Workstream 可通过 `workstream:set-task-skill` 覆盖或显式关闭，不跨类型误继承；`electron/agent-runtime/skill-bundle.ts` 按项目 `.agents/skills` / `.claude/skills` 等优先、全局目录兜底解析，支持人指定的本地目录）。协调者亦可在 `SpawnAgent(skill="<名称>")` 为单个子 Agent 临时指定技能名（拒绝路径）。派发时宿主在首轮消息中自动注入去除了 frontmatter 的 `SKILL.md` 与 `references/**`（Codex 48 KiB / 其他 CLI 64 KiB 字节预算截断，拦截符号链接越界，不进入 CLI 命令行参数，也不污染时间线正文），并在 `HandoffAgent` 换 CLI 后继续生效。
 - 协调者的模型和思考等级从下一轮生效。中途换 CLI 走 `AgentSessionManager.switchProvider`：只在空闲时允许，旧进程确认退出后才启动新 CLI，对话 ID 和聊天记录不变，新 CLI 从空白上下文加交接简报开始；启动失败时旧对话仍可继续。
 - 只有人能改这些设置（`workstream:set-agent-model` 与应用设置 IPC）；已归档或只读的 Workstream 不可修改。
 
@@ -218,6 +219,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 | **崩溃防护与脱敏诊断** | `electron/diagnostics/`、`electron/ipc/diagnostics.ts`、`src/lib/renderer-diagnostics.ts` | 主进程与终端守护进程共用 `process-guards.ts`（忽略良性 `EIO`/`EPIPE`、致命异常写记录后有序退出）、窗口崩溃恢复与 GPU 健康降级（`window-recovery.ts`）、滚动脱敏日志（`runtime/logs/{main,terminal-daemon,renderer-errors}.log`）、Crashpad 本地转储（不上传）与一键导出脱敏诊断包 |
 | **受控应用更新** | `electron/updater/`、`electron/ipc/app-update.ts`、`src/components/AppUpdate{Banner,SettingsPanel}.tsx` | 基于 `electron-updater` 检查与下载安装包，校验来源与完整性；支持在有活任务时安排“空闲后安装”（`busy-work.ts`），并通过 `runtime/app-update-state.json` 在下次启动核对更新失败恢复 |
 | **Git 工作台与工作树初始化** | `electron/git/`、`src/components/Git{Changes,Worktrees}Panel.tsx`、`src/components/diff/UnifiedDiffView.tsx` | 封装非交互 Git 执行器、操作锁、远程 fetch/ff-pull/push、AI 生成脱敏提交说明（复用无工具 CLI 执行器）、每仓库工作树初始化脚本（`worktree_setups`，带 revision 信任校验、`AHA_WORKTREE_PATH` / `AHA_WORKTREE_PORT` 与 10 分钟超时）以及全应用唯一的 `UnifiedDiffView` 渲染器 |
+| **GitHub PR / Issues** | `electron/forge/`、`electron/ipc/forge.ts`、`src/components/forge/` | 仅支持 `github.com`；除本人在对话里要求提交 PR、点击「推送修复」外只读。凭据按“应用内 Token > 环境变量 > gh”取用，应用内 Token 用 `safeStorage` 加密存入 `app_secrets`，不会返回给界面；提供「代码审查」页（PR 列表、说明、活动、检查与差异）和 Git 面板的当前分支 PR 状态。本人在普通对话里说「提交 PR」，由对话里的 Agent 写标题和说明并调用 `PullRequestCheck` / `PullRequestCreate`（`forge-mcp.ts`），默认草稿；宿主核对这一轮确实是本人发来并要求 PR，子 Agent 和 Swarm 成员不可用。对 Workstream 的协调者说同样的话，则从整合分支向交付目标提交，受保护分支也可以；合入后整合记录写入 `deliveredByPr`（不等于 `finalizedOid`，不允许据此推送目标分支），Squash / Rebase 用实时查询到的 PR 合并时提交证明分支可以清理。创建时先查已有 PR，再推送并确认 GitHub 上的提交，最后只发送一次创建请求；超时或断线后重新查询，查不到就显示「结果未知」，不自动重试。对话与 PR 的关联由 `forge-watch.ts` 管理：在对话里创建的 PR 自动关联，已有的由本人在 Git 面板点击关联；只有独占一个独立工作树的对话才按分支自动关联。`state_documents`（`forge:link:*`）只存引用，状态按 25 秒 / 90 秒 / 3 分钟读取，失焦或断网时暂停，合并或关闭后停止。「代码审查」页的 PR 详情列出关联的对话和 Workstream，可跳转、取消或新增关联；`forge-places.ts` 判断哪些对话在同一仓库工作，跳转后标题栏的返回胶囊回到原来的 PR。「让 Agent 修复」把失败检查的标注与日志、未解决的评审整理成脱敏、限长、带围栏的请求，只填入已关联、同仓库或新建（PR 分支的工作树）对话的输入框，由本人发送，外部用户的评论默认不选；修好后由本人点「推送修复」，只把所见的那个提交快进推送到 PR 的来源分支，分叉或有对话正在运行时拒绝。新的失败检查和未解决评审在活动中心各提醒一次，重启后不重复。Issue 列表与详情由 `github-issues.ts` 读取，可从 Issue 建立默认分支上的独立工作树、填入新对话或已有对话的草稿，或通过仅限本人的 IPC 按 URL 去重导入 Workstream 任务；专属 Issue 分支建 PR 时会补上 `Closes #N`（跨仓库为 `owner/repo#N`），目标不是默认分支时提示不会自动关闭。GitHub 上的文字按不可信内容渲染：不执行 HTML、不加载图片、只打开网页链接 |
 | **流式语音与声纹锁定** | `electron/asr/`、`electron/asr-polish.ts`、`src/hooks/use{Asr,VoiceLock,VoiceCapture}.ts` | 讯飞 IAT 流式 WebSocket 转写 + 浏览器端 Silero VAD + 本地 ONNX 声纹嵌入比对过滤旁人语音 + 可选提示词润色；凭据强制存 `app_secrets`（系统 `safeStorage` 密文） |
 
 ---
@@ -229,7 +231,8 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - **真实 Git 与权限跨层 E2E**：`npm run test:e2e` 运行 `tests/workstream-swarm-git-e2e.test.mjs` 与 `tests/permission-cross-layer-e2e.test.mjs`（`.github/workflows/e2e-adversarial-review.yml`）。
 - **真实 Electron UI E2E**：`npm run test:e2e:ui` 通过 Playwright 驱动构建产物执行黄金路径界面回归（`.github/workflows/e2e-ui.yml`）。
 - **可选真实 CLI 评测（消耗额度，不进入默认测试/CI）**：
-  - Orchestrator 行为评测：`npm run eval:workstream -- --agent claude|codex`
+  - Orchestrator 行为评测：`npm run eval:workstream -- --agent claude|codex|agy`
+  - 对比 Workstream 手册：加 `--suite coverage --playbook none --playbook current=template:engineering-core --playbook next=<文件> --results <文件>.json`，结果旁会生成 HTML 报告；中断后加 `--resume` 继续
   - Auto Memory 实测：`node --import ./tests/register-electron-stub.mjs scripts/memory-acceptance.mjs --cli codex`、`node scripts/project-brain-acceptance.mjs`
   - Swarm 实测：`node scripts/swarm-acceptance.mjs`
   - 驱动隔离探针：`node scripts/verify-git-driver-isolation.mjs`

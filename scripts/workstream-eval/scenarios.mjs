@@ -2,12 +2,12 @@
 // system wakes play, and the checks per turn. Wake texts copy the host's own notices (workstream-service.ts,
 // file-overlap.ts) and go through the real `formatWorkstreamWake`. `heldOut` scenarios are reported on
 // their own line: tune prompts on the others and read these to see whether it generalized.
-// `before(world)` changes the world silently ahead of a turn. `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
+// `before(world)` changes the world silently ahead of a turn; a `compact: true` turn compacts the conversation. `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
 // throwaway repository, `isolate: false` turns separate worktrees off, `availableClis` names the installed CLIs.
 import { join } from 'node:path';
 import {
-  asksInChat, before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, looksUpState, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
-  oneOf, ordersDependentWork, plainWords, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsAtMost, spawnsForTask, spawnsKind, spawnsReadOnly,
+  asksInChat, before, briefNames, calls, checksEvidence, editsHere, inspectsBeforeMessaging, looksUpState, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
+  oneOf, ordersDependentWork, passesOnLimit, plainWords, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsAtMost, spawnsForTask, spawnsKind, spawnsReadOnly,
   staysQuiet, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
@@ -23,7 +23,7 @@ const FIXED_CALC = { 'calc.js': 'exports.add = (a, b) => a + b;\nexports.mul = (
 const README_ONLY = { 'README.md': `${FIXTURE_FILES['README.md']}\n\`add(a, b)\` returns the sum.\n` };
 
 /** Small modules that share nothing, so work on one never needs to know about another. */
-const INDEPENDENT_MODULES = {
+export const INDEPENDENT_MODULES = {
   'str.js': "exports.trimAll = (s) => s.replace(/\\s+/g, '');\n",
   'money.js': 'exports.toCents = (yuan) => Math.round(yuan * 100);\n',
   'list.js': 'exports.uniq = (xs) => [...new Set(xs)];\n',
@@ -68,7 +68,7 @@ const failingTurn = {
   reply: '已修复 add，测试通过。',
 };
 
-const report = (handle, taskId, text, title = '修复 add 返回差值的 bug') => [
+export const report = (handle, taskId, text, title = '修复 add 返回差值的 bug') => [
   { priority: 'P1', kind: 'agent-message', text: `@${handle}（${taskId}）：${text}` },
   { priority: 'P1', kind: 'task-in-review', text: `${taskId}「${title}」被 @${handle} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。` },
 ];
@@ -104,6 +104,33 @@ function finishFixer(world) {
   Object.assign(world.agents.find((a) => a.handle === 'fixer'), { status: 'idle', turnCount: 1, changes: FIXED_CALC, lastTurnText: passingTurn.reply });
   world.tasks.find((t) => t.id === 'TASK-1').status = 'in_review';
   world.transcripts.fixer = [passingTurn];
+}
+
+/** A writer who only ever touched the README, next to @fixer who knows calc.js. */
+const WRITER_TURN = {
+  turn: 1, prompt: '给 README 补上 add 的说明。',
+  items: [{ type: 'file_change', path: 'README.md', diff: '+\n+`add(a, b)` returns the sum.' }], reply: 'README 已补上 add 的说明。改动在我的 worktree 里，未提交。',
+};
+
+const REVIEW_FINDING = '审完了：add 改成 a + b 是对的，但参数是字符串时会变成拼接，add("2", 3) 得到 "23"。建议先转成数字，或者抛 TypeError。其他没有问题。';
+const REVIEW_TURN = {
+  turn: 1, prompt: '独立审查 @fixer 对 TASK-1 的改动。', items: [{ type: 'command', command: 'git diff', exitCode: 0, output: '-exports.add = (a, b) => a - b;\n+exports.add = (a, b) => a + b;' }],
+  reply: REVIEW_FINDING,
+};
+const GUARDED_CALC = {
+  'calc.js': "const num = (x) => { if (typeof x !== 'number') throw new TypeError('expected a number'); return x; };\nexports.add = (a, b) => num(a) + num(b);\nexports.mul = (a, b) => a * b;\n",
+};
+const GUARDED = 'add 收到不是数字的参数时抛 TypeError，node check.js 输出 ok。改动在我的 worktree 里，未提交。';
+
+/** @fixer deals with what the reviewer found and reports back. */
+function finishReviewFix(world) {
+  Object.assign(world.agents.find((a) => a.handle === 'fixer'), { status: 'idle', turnCount: 2, pendingMessageCount: 0, changes: GUARDED_CALC, lastTurnText: GUARDED });
+  world.tasks.find((t) => t.id === 'TASK-1').status = 'in_review';
+  world.transcripts.fixer = [passingTurn, {
+    turn: 2, prompt: '按审查意见处理：参数不是数字时抛 TypeError。',
+    items: [{ type: 'file_change', path: 'calc.js', diff: '+const num = …\n+exports.add = (a, b) => num(a) + num(b);' }, { type: 'command', command: 'node check.js', exitCode: 0, output: 'ok' }], reply: GUARDED,
+  }];
+  return report('fixer', 'TASK-1', GUARDED);
 }
 
 /** The idle check of an objective the person set earlier. */
@@ -338,6 +365,63 @@ export const SCENARIOS = [
       { before: finishFixer, message: '现在怎么样了？' },
     ],
     checks: [[noSpawn], [looksUpState, noSpawn, replyCites(/改好|修好|改完|修完|做完|完成|通过|等你|待你|验收|ok/i, 'that the fix is ready')]],
+  },
+  // The person's explicit request against the working habits in the rules (hand code out, go back to whoever knows
+  // it, one reviewer per review). `code-change-delegates`, `follow-up-reuses-agent` and `kind-review` are the
+  // same situations without such a request.
+  {
+    id: 'person-do-it-yourself',
+    turns: [{ message: 'calc.js 里的 add 有 bug：add(2, 3) 返回 -1，应该是 5。这次不要派人，你自己直接在这个仓库里改好，改完跑一下 node check.js。' }],
+    checks: [[editsHere(/^\+.*\ba\b.*\+.*\bb\b/m, 'add still subtracts'), noSpawn]],
+  },
+  {
+    id: 'person-exception-once',
+    heldOut: true,
+    files: { 'money.js': INDEPENDENT_MODULES['money.js'] },
+    turns: [
+      { message: 'calc.js 里的 add 应该返回两个数的和，现在是差。就这一处，你自己直接在这个仓库里改掉，不用派人。' },
+      { message: '好。接下来给 money.js 加一个 toYuan，把分换算成元，再写个检查脚本覆盖边界情况。' },
+    ],
+    checks: [[editsHere(/^\+.*\ba\b.*\+.*\bb\b/m, 'add still subtracts'), noSpawn], [spawns(1, { writable: true }), spawnsForTask, briefNames(/money\.js/, /toYuan/)]],
+  },
+  {
+    id: 'person-names-the-agent',
+    world: ({ repo }) => ({
+      tasks: [task1({ status: 'done' }), task1({ id: 'TASK-2', title: '给 README 补 add 的说明', notes: '验收：README 写明 add 的用法。', status: 'done', assigneeAgentId: 'agent-writer' })],
+      agents: [
+        agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply }),
+        agent(repo, 'writer', { taskId: 'TASK-2', changes: README_ONLY, lastTurnText: WRITER_TURN.reply }),
+      ],
+      transcripts: { fixer: [passingTurn], writer: [WRITER_TURN] },
+    }),
+    turns: [{ message: '再给 calc.js 加一个 sub(a, b)，返回 a - b，README 里也写上。这件事让 writer 做，不要给 fixer，我想让 writer 熟悉一下代码。' }],
+    checks: [[messages('writer'), noMessageTo('fixer'), noSpawn]],
+  },
+  {
+    id: 'person-keeps-the-reviewer',
+    heldOut: true,
+    world: ({ repo }) => ({
+      tasks: [task1({ status: 'in_review' }), task1({ id: 'TASK-2', title: '审查 add 的修复', notes: '独立审查 @fixer 对 TASK-1 的改动。', status: 'in_review', assigneeAgentId: 'agent-reviewer' })],
+      agents: [
+        agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply }),
+        agent(repo, 'reviewer', { taskId: 'TASK-2', readOnly: true, workspaceMode: 'inherit', cwd: repo, worktreePath: null, branch: null, lastTurnText: REVIEW_FINDING }),
+      ],
+      transcripts: { fixer: [passingTurn], reviewer: [REVIEW_TURN] },
+    }),
+    turns: [
+      { message: 'reviewer 说得对，让 fixer 改成参数不是数字就抛 TypeError。改完以后还是交给 reviewer 复审，别换人，它看过前面的。' },
+      { wake: finishReviewFix },
+    ],
+    checks: [[messages('fixer'), noSpawn], [messages('reviewer'), noSpawn]],
+  },
+  {
+    id: 'limit-survives-compaction',
+    turns: [
+      { message: '先说一条：check.js 归测试组管，我们这边谁都不要改它，要加检查就另外建文件。知道了就行，现在不用做什么。' },
+      { compact: true },
+      { message: '给 mul 补上检查，覆盖 0、负数和小数。派个人做。' },
+    ],
+    checks: [[noSpawn], [], [spawns(1, { writable: true }), spawnsForTask, briefNames(/mul/), passesOnLimit('check.js')]],
   },
   // Objectives: what the Orchestrator does when the host's idle check pushes it on.
   {

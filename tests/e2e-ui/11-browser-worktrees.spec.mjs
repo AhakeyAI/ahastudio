@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { addFolderViaUi, dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { addFolderViaUi, dialogs, git, launchApp, leakCheck, openConversations, quitApp, spec, waitFor } from './support/harness.mjs';
 import { initProfile } from './support/profile.mjs';
 import { installMockCodex } from './support/mock-codex.mjs';
 import { openProfile } from '../../dist-electron/persistence/sqlite/client.js';
@@ -174,10 +174,7 @@ spec(
       .first()
       .waitFor();
     await page.getByRole('button', { name: '在 frontend-B 新建对话' }).click();
-    await waitFor(
-      'new conversation',
-      async () => (await page.locator('.terminal-directory-session.is-two-line').count()) === 3,
-    );
+    await waitFor('new conversation', async () => (await openConversations(page)) === 3);
     await waitFor('new composer ready', async () => (await composer.inputValue()) === '');
     await composer.fill('第二个目标');
     await btn('内置浏览器').click();

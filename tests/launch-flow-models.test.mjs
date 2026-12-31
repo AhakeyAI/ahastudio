@@ -254,6 +254,7 @@ test('shortcuts: global keys work on every tab kind; pane keys need a terminal; 
   const cs = { ctrlKey: true, shiftKey: true };
   assert.equal(keys.resolveWorkspaceShortcut(ev('G', cs), ctx()), 'toggle-right-panel');
   assert.equal(keys.resolveWorkspaceShortcut(ev('A', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'toggle-activity');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('R', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'toggle-code-review');
   assert.equal(keys.resolveWorkspaceShortcut(ev('a', { ctrlKey: true }), ctx()), null, 'plain Ctrl+A stays select-all');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageDown', cs), ctx({ activeKind: 'session' })), 'next-tab');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageUp', cs), ctx({ activeKind: 'none' })), null);
@@ -296,12 +297,41 @@ test('new conversation: returns to an empty conversation of the same folder and 
   assert.equal(pick([session('a')]), 'w-a');
   assert.equal(pick([session('a', { status: 'starting' })]), 'w-a');
   for (const used of [
-    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' },
+    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed', providerSessionId: null }, { status: 'failed', providerSessionId: 't1' },
+    { queued: [{ id: 'm' }] }, { swarmId: 's' },
     { handoff: { ptyId: 'p', at: 1 } }, { sessionRole: 'orchestrator' }, { cwd: 'D:/other' }, { provider: 'claude' },
   ]) assert.equal(pick([session('a', used)]), null, JSON.stringify(used));
-  assert.equal(pick([session('a')], { hasDraft: () => true }), null);
+  const drafted = { hasDraft: (id) => id === 'd' };
+  assert.equal(pick([session('a'), session('d')], drafted), 'w-d', 'the one with a draft comes back');
+  assert.equal(pick([session('a'), session('d', { provider: 'claude' })], drafted), 'w-d', 'a draft is found again after switching agents');
+  assert.equal(pick([session('d', { status: 'failed', providerSessionId: null })], drafted), 'w-d', 'a failed blank tab with a draft is still returned to');
+  assert.equal(pick([session('d', { cwd: 'D:/other' })], drafted), null);
   assert.equal(pick([session('a')], { cwd: undefined }), null);
   assert.equal(ncm.reusableEmptyTab([], [session('a')], { cwd: 'D:/app', provider: 'codex', hasDraft: () => false }), null, 'a closed tab is not reused');
+});
+
+test('a conversation is listed from its first message on, and blank ones left behind are closed', () => {
+  const session = (id, extra = {}) => ({ id, title: '', cwd: 'D:/app', provider: 'codex', status: 'idle', queued: [], ...extra });
+  const win = (id) => ({ id: `w-${id}`, type: 'agent-session', workerId: id });
+  const unsent = (extra) => ncm.isUnsentTab(win('a'), [session('a', extra)]);
+  for (const status of ['idle', 'starting', 'suspended']) assert.equal(unsent({ status }), true, status);
+  assert.equal(unsent({ status: 'failed', providerSessionId: null }), true, 'failed before start stays hidden');
+  assert.equal(unsent({ status: 'failed' }), true, 'failed without providerSessionId stays hidden');
+  for (const used of [{ title: '修登录' }, { status: 'running' }, { status: 'failed', providerSessionId: 't1' }, { queued: [{ id: 'm' }] }, { swarmId: 's' }, { sessionRole: 'orchestrator' }]) {
+    assert.equal(unsent(used), false, JSON.stringify(used));
+  }
+  assert.equal(ncm.isUnsentTab({ id: 't', type: 'terminal' }, []), false);
+  assert.equal(ncm.isUnsentTab(win('a'), []), false, 'a session not loaded yet is not hidden');
+
+  const sessions = [
+    session('new'), session('split'), session('draft'), session('left', { cwd: 'D:/other' }),
+    session('failed-blank', { status: 'failed', providerSessionId: null }),
+    session('failed-used', { status: 'failed', providerSessionId: 't-used' }),
+    session('used', { title: 'x' }),
+  ];
+  const windows = [...sessions.map((one) => win(one.id)), { id: 't', type: 'terminal' }];
+  const left = ncm.abandonedEmptyTabs(windows, sessions, { shown: ['w-new', 'w-split', null], hasDraft: (id) => id === 'draft' });
+  assert.deepEqual(left.map((one) => one.id), ['w-left', 'w-failed-blank']);
 });
 
 test('Workstream templates: every role offers five, playbooks are complete and fit the setup-notes budget', () => {
@@ -323,6 +353,73 @@ test('Workstream templates: every role offers five, playbooks are complete and f
     assert.ok(item.steps.length >= 3 && item.rules.length && item.done.length, item.id);
     assert.ok(Buffer.byteLength(text) <= templates.PLAYBOOK_MAX_BYTES, `${item.id}: ${Buffer.byteLength(text)} bytes`);
   }
+});
+
+test('templates with panels: whole widget documents in the app\'s own look, without network or fixed colours', () => {
+  const widgets = templates.WORKSTREAM_CATEGORIES.flatMap((one) => one.templates).flatMap((one) => one.initialWidgets ?? []);
+  assert.deepEqual(widgets.map((one) => one.name), ['项目进度', '发布检查']);
+  for (const { name, html, workspaceRead } of widgets) {
+    assert.equal(workspaceRead, true, name);
+    assert.match(html, /^<!doctype html>/);
+    assert.match(html, /aha\.workspace\?\./, `${name} copes without the access`);
+    assert.doesNotMatch(html, /#[0-9a-f]{3,8}\b(?=[;"'\s}])|rgba?\(|hsla?\(|https?:|innerHTML|100vh/i, name);
+    for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) assert.doesNotThrow(() => new Function('aha', script), name);
+  }
+});
+
+test('Workstream templates: answers and the skill go into the playbook; only the pilots ask', () => {
+  const all = templates.WORKSTREAM_CATEGORIES.flatMap((category) => category.templates);
+  const pilots = all.filter((item) => item.questions);
+  assert.deepEqual(pilots.map((item) => [item.id, item.version, item.questions.length, item.skill?.name]), [
+    ['general-research', 2, 3, undefined], ['engineering-experiments', 2, 3, 'autoresearch'],
+  ]);
+  const [research, experiments] = pilots;
+
+  for (const item of all.filter((one) => !one.questions)) {
+    const plain = templates.workstreamPlaybook(item);
+    assert.equal(templates.workstreamPlaybook(item, { answers: ['x', 'y'], useSkill: true }), plain, item.id);
+    assert.equal(templates.workstreamGoal(item, ['x']), '', item.id);
+    assert.ok(!plain?.includes('这次的要求'), item.id);
+  }
+
+  const none = templates.workstreamPlaybook(experiments);
+  assert.match(none, /- 我还没说明，协调者开工前先问我：想优化什么指标，目标是多少？用什么命令或方法测量？哪些不能变差或不能改？/);
+  assert.ok(!none.includes('autoresearch'));
+  const some = templates.workstreamPlaybook(experiments, { answers: ['构建时间\n\n## 假标题', '  ', '测试要通过'], useSkill: true });
+  assert.match(some, /^- 想优化什么指标，目标是多少？构建时间 ## 假标题$/m, 'an answer stays on its line');
+  assert.match(some, /^- 哪些不能变差或不能改？测试要通过$/m);
+  assert.match(some, /先问我：用什么命令或方法测量？$/m);
+  assert.match(some, /先加载 autoresearch skill/);
+  assert.equal(templates.workstreamGoal(experiments, [' 构建\n时间 ']), '构建 时间');
+  assert.ok(!templates.workstreamPlaybook(research, { answers: ['a', 'b', 'c'], useSkill: true }).includes('skill'));
+  assert.ok(!templates.workstreamPlaybook(research, { answers: ['a', 'b', 'c'] }).includes('我还没说明'));
+
+  // The longest allowed answers still reach the agents whole: 4 KiB minus the header the app adds.
+  const longest = Array.from({ length: 3 }, () => '长'.repeat(templates.ANSWERS_MAX_BYTES / 9 | 0));
+  assert.ok(templates.answersBytes(longest) <= templates.ANSWERS_MAX_BYTES);
+  assert.ok(templates.answersBytes([...longest, '再长一点']) > templates.ANSWERS_MAX_BYTES);
+  for (const item of pilots) {
+    assert.ok(Buffer.byteLength(templates.workstreamPlaybook(item, { useSkill: true })) <= templates.PLAYBOOK_MAX_BYTES, item.id);
+    assert.ok(Buffer.byteLength(templates.workstreamPlaybook(item, { answers: longest, useSkill: true })) <= 4_096 - 200, item.id);
+  }
+});
+
+test('new Workstream skill: looked up per CLI, preset once one has it, never offered when all lack it', () => {
+  const pick = (cliId) => ({ cliId, model: '', effort: null });
+  const same = { coordinator: pick('codex'), sameForAgents: true, agent: pick(null) };
+  const mixed = { coordinator: pick('codex'), sameForAgents: false, agent: pick('claude') };
+  const open = { ...mixed, agent: pick(null) };
+  const label = (id) => id.toUpperCase();
+  assert.deepEqual([same, mixed, open].map(setupModel.skillClis), [['codex'], ['codex', 'claude'], ['codex']]);
+  assert.deepEqual(setupModel.skillOffer(same, { codex: 'installed' }, label), { usable: true, preset: true, text: 'CODEX：已安装' });
+  assert.deepEqual(setupModel.skillOffer(mixed, { codex: 'missing', claude: 'installed' }, label),
+    { usable: true, preset: true, text: '协调者（CODEX）：没有找到；子 Agent（CLAUDE）：已安装' });
+  assert.deepEqual(setupModel.skillOffer(open, { codex: 'installed' }, label),
+    { usable: true, preset: true, text: '协调者（CODEX）：已安装；子 Agent：CLI 由协调者决定，无法确认' });
+  const none = setupModel.skillOffer(mixed, { codex: 'missing', claude: 'missing' }, label);
+  assert.deepEqual([none.usable, none.preset], [false, false]);
+  const unknown = setupModel.skillOffer(same, {}, label);
+  assert.deepEqual([unknown.usable, unknown.preset, unknown.text], [true, false, 'CODEX：无法确认']);
 });
 
 test('new Workstream name: the template, or the project for a blank one', () => {
@@ -372,4 +469,17 @@ test('policy: the renderer fallback tiers mirror the host driver capabilities', 
     assert.deepEqual([...catalogMod.staticDriverPolicies(id)], [...capabilities.policies], id);
     assert.equal(catalogMod.ORCHESTRATOR_DRIVER_IDS.includes(id), capabilities.orchestration, `${id} orchestration`);
   }
+});
+
+test('autonomy presets: standard by default, only the person’s named remotes push unasked, cautious keeps work uncommitted', async () => {
+  const presets = await import(emit('autonomy-presets'));
+  assert.equal(presets.DEFAULT_AUTONOMY_PRESET, 'standard');
+  assert.deepEqual(presets.autonomySetup('standard'), {
+    permissionMode: 'auto', network: true, gitDelivery: { config: { ceiling: 'push-branch', allowedRemotes: ['origin'], pushApproval: 'always' }, goal: 'push-branch' },
+  });
+  assert.deepEqual(presets.autonomySetup('autonomous', ['upstream']).gitDelivery.config, { ceiling: 'push-branch', allowedRemotes: ['upstream'], pushApproval: 'never' });
+  assert.deepEqual(presets.autonomySetup('autonomous').gitDelivery.config.allowedRemotes, [], 'no remote named, nowhere to push');
+  const cautious = presets.autonomySetup('supervised');
+  assert.deepEqual([cautious.permissionMode, cautious.network, cautious.gitDelivery.goal], ['accept-edits', false, 'keep-changes']);
+  for (const id of presets.AUTONOMY_PRESET_IDS) assert.notEqual(presets.autonomySetup(id, ['origin']).gitDelivery.goal, 'deliver-target', 'no preset merges into the target branch');
 });

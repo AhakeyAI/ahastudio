@@ -3,10 +3,11 @@
 // - src/main/acp/protocol/acp-session-runtime.ts, acp-session-setup.ts, acp-permission-requests.ts
 // - src/main/acp/timeline/acp-session-update.ts, acp-tool-timeline.ts
 // - src/main/acp/requests/acp-structured-permission-handler.ts
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import { appClientInfo } from '../../app-identity.js';
-import { validateApprovedTools } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError, validateApprovedTools } from '../../orchestration/agent-session-driver.js';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -16,9 +17,9 @@ import {
   toLegacySessionPolicy, type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
   type PermissionExecutionScope,
 } from '../../orchestration/agent-permissions.js';
-import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from '../../orchestration/codex-catalog.js';
 import { ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
-import type { WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
+import type { WorkerTimelineEvent, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import { driverCapabilities } from '../driver-capabilities.js';
@@ -27,6 +28,8 @@ import {
 } from '../jsonl-rpc.js';
 import { AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
+import { acpFileChanges } from '../file-edit-diff.js';
+import { acpSkillDirsSignature, parseAcpAvailableCommands, scanAcpDiskSkills, type AcpSkillDriver } from './acp-skills.js';
 
 const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
   own: '沿用 CLI 配置', ask: '逐项确认', 'accept-edits': '自动接受编辑', auto: '智能代审', 'full-access': '完全访问',
@@ -61,6 +64,12 @@ interface AcpTurn {
   retries: number;
   evidence: boolean;
   onEvidence: (() => void) | null;
+  promptSeq: number;
+  supersededResult: { seq: number; result: Obj; error: JsonlRpcError | null } | null;
+  steering: boolean;
+  compacting: boolean;
+  compactionNoticed: boolean;
+  compacted: boolean;
   cancelRequested: boolean;
   abort: AbortController;
   idle: Promise<void>;
@@ -86,10 +95,17 @@ export interface AcpDriverOptions {
   secrets?: readonly string[];
   /** The 5-choice state the session starts in; `open`'s `permission` / `policy` win when given. */
   permission?: AgentPermissionState;
-  /** Absent means `sandboxed-worker`: only a direct conversation may get launch-granted full access. */
+  /**
+   * Execution scope for this driver instance. Absent defaults to `'sandboxed-worker'`: only a
+   * direct desktop conversation may get launch-granted full access or disk skill traversal.
+   * Security invariant: direct sessions MUST pass `executionScope: 'direct'` here at construction;
+   * `open()` and `startTurn()` only narrow `direct -> sandboxed-worker` and never widen back.
+   */
   executionScope?: PermissionExecutionScope;
   /** The process was spawned with the spec's `fullAccessArgs` (see `acpLaunchArgs`). */
   launchedFullAccess?: boolean;
+  /** Optional disk skill scanner override (used by tests). */
+  scanDiskSkills?: typeof scanAcpDiskSkills;
 }
 
 /** An ACP stdio MCP server entry (`McpServerStdio`). */
@@ -100,9 +116,17 @@ export interface AcpMcpServer {
   env: { name: string; value: string }[];
 }
 
-/** ACP has no developer-instructions field, so session rules lead the first prompt of each process. */
+/**
+ * ACP has no developer-instructions field, so session rules lead the first prompt of each process, and
+ * the first one after a compaction, which may have summarized them away.
+ */
 export function acpPromptWithInstructions(instructions: string, prompt: string): string {
   return `${instructions}\n\n[End of AhaStudio session instructions. The message follows.]\n\n${prompt}`;
+}
+
+/** Whether the agent reads this prompt as a slash command or skill, which must come first to be recognized. */
+function leadsWithCommand(prompt: string, attachments: readonly AgentTurnAttachment[]): boolean {
+  return /^\s*\/[^\s/]+(?:\s|$)/u.test(prompt) || attachments.some((item) => item.type === 'skill');
 }
 
 function toolStatus(status: unknown, previous?: WorkerTimelineItemStatus): WorkerTimelineItemStatus {
@@ -123,26 +147,6 @@ function toolOutput(update: AcpToolUpdate): string | undefined {
     return [raw.stdout, raw.stderr].filter((part): part is string => typeof part === 'string').join('\n');
   }
   return JSON.stringify(update.rawOutput);
-}
-
-function unifiedDiff(path: string, oldText: string | null, newText: string): string {
-  const lines = (value: string) => (value ? value.replace(/\n$/u, '').split('\n') : []);
-  const before = oldText === null ? [] : lines(oldText);
-  const after = lines(newText);
-  return [`--- ${oldText === null ? '/dev/null' : `a/${path}`}`, `+++ b/${path}`, `@@ -1,${before.length} +1,${after.length} @@`,
-    ...before.map((line) => `-${line}`), ...after.map((line) => `+${line}`)].join('\n');
-}
-
-function fileChanges(update: AcpToolUpdate): WorkerTimelineFileChange[] {
-  return array(update.content).map(object).filter((block) => block.type === 'diff' && typeof block.path === 'string')
-    .map((block) => {
-      const oldText = typeof block.oldText === 'string' ? block.oldText : null;
-      const path = block.path as string;
-      return {
-        path, change: oldText === null ? 'add' as const : 'update' as const, movePath: null,
-        diff: unifiedDiff(path, oldText, text(block.newText) ?? ''), added: 0, removed: 0, truncated: false,
-      };
-    });
 }
 
 /** Keys ACP tools use for the file or directory they act on, same set the hook dialects read. */
@@ -185,7 +189,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private readonly mcpServers: readonly AcpMcpServer[];
   private readonly ahaMcp: AcpDriverOptions['ahaMcp'] | null;
   private readonly secrets: readonly string[];
+  /** Rules this agent can only take inside a prompt; null when it has them as a system prompt. */
+  private promptInstructions: string | null = null;
   private pendingInstructions: string | null = null;
+  private instructionsDelivered = false;
   private initialized: Obj | null = null;
   private acpSessionId: string | null = null;
   private scope: PermissionExecutionScope;
@@ -208,6 +215,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private prompts = 0;
   private currentModel: string | null = null;
   private modelOptions: { id: string; name: string; description: string }[] = [];
+  private skillOptions: CodexSkillOption[] = [];
+  private cachedDiskSkills: { cwd: string; dirSig: string; skills: CodexSkillOption[] } | null = null;
+  private readonly scanDiskSkills: typeof scanAcpDiskSkills;
+  private openCwd: string | null = null;
   private modelConfigId: string | null = null;
   private effortConfigId: string | null = null;
   private effortValues: { value: string; description: string }[] = [];
@@ -236,8 +247,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.mcpServers = options.mcpServers ?? [];
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
+    // Security invariant: defaults to `'sandboxed-worker'`; later calls may only narrow to
+    // `'sandboxed-worker'`, never widen from `'sandboxed-worker'` to `'direct'`.
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.launchedFullAccess = options.launchedFullAccess === true;
+    this.scanDiskSkills = options.scanDiskSkills ?? scanAcpDiskSkills;
     this.requestedPermission = permissionStateFrom({ permission: options.permission });
     this.effectivePermission = this.clamp(this.requestedPermission).state;
     this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
@@ -346,12 +360,63 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }));
   }
 
+  /** Skills and commands from ACP `available_commands_update` merged with local skill folders. */
+  skills(): CodexSkillOption[] {
+    return this.skillOptions;
+  }
+
+  private skillDriver(): AcpSkillDriver | null {
+    return this.provider === 'antigravity' || this.provider === 'opencode' ? this.provider : null;
+  }
+
+  /**
+   * Scans disk skills only for direct desktop sessions and caches them per `(cwd, dirSig)` so
+   * `available_commands_update` reuses the `open()` scan when top-level skill directories have not
+   * changed, while still detecting newly added/removed local skills during a long session.
+   * Headless workers (`sandboxed-worker`) have no skill picker and skip disk traversal completely.
+   */
+  private loadDiskSkills(skillDriver: AcpSkillDriver, cwd: string, refresh = false): CodexSkillOption[] {
+    if (this.scope === 'sandboxed-worker') return [];
+    const dirSig = acpSkillDirsSignature(skillDriver, cwd, { env: this.env });
+    if (
+      !refresh
+      && this.cachedDiskSkills
+      && this.cachedDiskSkills.cwd === cwd
+      && this.cachedDiskSkills.dirSig === dirSig
+    ) {
+      return this.cachedDiskSkills.skills;
+    }
+    const skills = this.scanDiskSkills(skillDriver, cwd, { env: this.env });
+    this.cachedDiskSkills = { cwd, dirSig, skills };
+    return skills;
+  }
+
+  /**
+   * Opens or resumes the ACP session.
+   *
+   * Security invariant for `executionScope`: this parameter may only narrow `this.scope`
+   * (`direct -> sandboxed-worker`) and MUST NEVER widen `'sandboxed-worker'` to `'direct'`.
+   * Direct desktop sessions must declare `executionScope: 'direct'` in the constructor options;
+   * otherwise both permissions and disk skill scanning stay restricted to `'sandboxed-worker'`.
+   */
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
+    // Narrow-only security invariant: must run before `loadDiskSkills` and any session setup so a
+    // narrowed worker never traverses disk skills or exercises direct-session privileges.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.opening = true;
+    this.openCwd = cwd;
+    const skillDriver = this.skillDriver();
+    if (skillDriver) {
+      if (this.scope === 'sandboxed-worker') {
+        this.cachedDiskSkills = null;
+        this.skillOptions = [];
+      } else {
+        this.skillOptions = this.loadDiskSkills(skillDriver, cwd, true);
+      }
+    }
     try {
       const initialized = await this.initialize();
       const instructions = developerInstructions?.trim() || null;
@@ -390,7 +455,9 @@ export class AcpSessionDriver implements AgentSessionDriver {
         this.requestedPermission = { ...picked };
         this.emitPermissionState();
       }
-      this.pendingInstructions = instructions && !sessionMeta ? instructions : null;
+      this.promptInstructions = instructions && !sessionMeta ? instructions : null;
+      this.pendingInstructions = this.promptInstructions;
+      this.instructionsDelivered = false;
       return id;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(this.describe(error)), (value) => this.redact(value)));
@@ -409,7 +476,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [], permission, executionScope }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  } & DriverPermissionInput, withInstructions: boolean): Promise<TurnDelivery> {
+  } & DriverPermissionInput, withInstructions: boolean, compacting = false): Promise<TurnDelivery> {
     if (!this.alive || !this.acpSessionId || this.active) {
       return { status: 'not_accepted', reason: `${this.spec.label} 会话已关闭或正忙` };
     }
@@ -426,7 +493,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     } catch (error) {
       return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(this.describe(error)) };
     }
-    const instructions = withInstructions ? this.pendingInstructions : null;
+    const deferred = this.instructionsDelivered && leadsWithCommand(prompt, attachments);
+    const instructions = withInstructions && !deferred ? this.pendingInstructions : null;
     let blocks: Obj[];
     try {
       blocks = this.promptBlocks(instructions ? acpPromptWithInstructions(instructions, prompt) : prompt, attachments);
@@ -438,7 +506,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const turn: AcpTurn = {
       turnKey, turnId: `prompt-${++this.prompts}`, messages: new Map(), lastMessage: null, textSeg: 0, thinkSeg: 0,
       activeMessageId: null, activeThoughtId: null, last: null,
-      tools: new Map(), retries: 0, evidence: false, onEvidence: null, cancelRequested: false,
+      tools: new Map(), retries: 0, evidence: false, onEvidence: null, promptSeq: 1, supersededResult: null, steering: false,
+      compacting, compactionNoticed: false, compacted: false, cancelRequested: false,
       abort: new AbortController(), idle, finish,
     };
     this.active = turn;
@@ -474,23 +543,177 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.finishTurn(turn);
       return { ...delivery, reason: this.redact(delivery.reason) };
     }
-    if (instructions && this.pendingInstructions === instructions) this.pendingInstructions = null;
+    if (instructions) {
+      this.instructionsDelivered = true;
+      // A compaction can finish before acceptance is seen, and may have swallowed this very prompt.
+      if (!turn.compacted) this.pendingInstructions = null;
+    }
     turn.evidence = true;
     this.timeline(turn, { type: 'turn_started', turnId: turn.turnId });
     this.events.onTurnStarted(turnKey);
+    const mySeq = turn.promptSeq;
     void reply.then(
-      (result) => this.completeTurn(turn, object(result), null),
+      (result) => this.handlePromptSettled(turn, mySeq, object(result), null),
       (error: unknown) => {
-        if (error instanceof JsonlRpcError) this.completeTurn(turn, {}, error);
+        if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, mySeq, {}, error);
       },
     );
     return delivery;
   }
 
+  private takeSupersededResult(turn: AcpTurn): AcpTurn['supersededResult'] {
+    const prev = turn.supersededResult;
+    turn.supersededResult = null;
+    return prev;
+  }
+
+  private handlePromptSettled(turn: AcpTurn, seq: number, result: Obj, error: JsonlRpcError | null): void {
+    if (this.active !== turn) return;
+    if (turn.promptSeq !== seq) {
+      // Remember the previous prompt's completion only while a concurrent steer is still in flight
+      // in case the steered prompt is rejected before taking over.
+      if (seq < turn.promptSeq) turn.supersededResult = { seq, result, error };
+      return;
+    }
+    this.completeTurn(turn, result, error);
+  }
+
+  /** Steers a running ACP turn via `_session/steering` (OpenCode) or concurrent `session/prompt` (Antigravity). */
+  async steer(expectedTurnId: string, promptText: string): Promise<{ turnId: string }> {
+    const trimmed = promptText.trim();
+    const turn = this.active;
+    if (!trimmed || !this.alive || !this.acpSessionId || !turn || turn.turnId !== expectedTurnId || turn.cancelRequested || turn.compacting || turn.steering) {
+      throw new DriverSteerError(`${this.spec.label} 当前无法接收新的引导，指令未发送`, 'not_sent');
+    }
+    const blocks = [{ type: 'text', text: trimmed }];
+
+    if (this.spec.dialect.sessionSteering?.(this.initialized ?? {})) {
+      turn.steering = true;
+      try {
+        const reply = object(await this.rpc.request(
+          '_session/steering',
+          { sessionId: this.acpSessionId, prompt: blocks },
+          { timeoutMs: 10_000 },
+        ));
+        const outcome = text(reply.outcome);
+        if (outcome === 'promptRequired' || outcome === 'rejected') {
+          throw new DriverSteerError(`${this.spec.label} 当前回合已结束，引导未发送`, 'not_sent');
+        }
+        this.closeStreamSegment(turn, 'both');
+        turn.textSeg++;
+        turn.thinkSeg++;
+        turn.last = null;
+        this.timeline(turn, {
+          type: 'item',
+          item: {
+            id: `steer-${randomUUID()}`,
+            kind: 'message',
+            role: 'user',
+            text: this.redact(trimmed),
+            status: 'completed',
+            completedAt: Date.now(),
+          },
+        });
+        return { turnId: turn.turnId };
+      } catch (error) {
+        if (error instanceof DriverSteerError) throw error;
+        if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
+          throw new DriverSteerError(this.redact(this.describe(error)), 'not_sent');
+        }
+        throw new DriverSteerError(`无法确认 ${this.spec.label} 是否收到引导，未自动重发`, 'unknown');
+      } finally {
+        turn.steering = false;
+      }
+    }
+
+    if (this.spec.dialect.promptSteers) {
+      turn.steering = true;
+      const prevSeq = turn.promptSeq;
+      const nextSeq = prevSeq + 1;
+      turn.promptSeq = nextSeq;
+      turn.supersededResult = null;
+      this.closeStreamSegment(turn, 'both');
+      turn.textSeg++;
+      turn.thinkSeg++;
+      turn.last = null;
+      try {
+        const reply = this.rpc.request(
+          'session/prompt',
+          { sessionId: this.acpSessionId, prompt: blocks },
+          { timeoutMs: null },
+        );
+        let settled = false;
+        const accepted = await new Promise<'accepted' | 'not_sent' | 'unknown'>((resolve) => {
+          const finishWait = (status: 'accepted' | 'not_sent' | 'unknown') => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            turn.abort.signal.removeEventListener('abort', onAbort);
+            this.disconnect.signal.removeEventListener('abort', onAbort);
+            if (turn.onEvidence === onSteerEvidence) turn.onEvidence = null;
+            resolve(status);
+          };
+          const onSteerEvidence = () => finishWait('accepted');
+          const onAbort = () => finishWait('unknown');
+          const timer = setTimeout(() => finishWait(this.alive ? 'accepted' : 'unknown'), this.acceptanceWindowMs);
+          turn.abort.signal.addEventListener('abort', onAbort, { once: true });
+          this.disconnect.signal.addEventListener('abort', onAbort, { once: true });
+          turn.onEvidence = onSteerEvidence;
+          reply.then(
+            () => finishWait('accepted'),
+            (error: unknown) => {
+              if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
+                finishWait('not_sent');
+              } else {
+                finishWait('unknown');
+              }
+            },
+          );
+        });
+        if (accepted !== 'accepted') {
+          if (accepted === 'not_sent' && this.active === turn && turn.promptSeq === nextSeq) {
+            turn.promptSeq = prevSeq;
+            const prev = this.takeSupersededResult(turn);
+            if (prev && prev.seq === prevSeq) this.completeTurn(turn, prev.result, prev.error);
+          }
+          throw new DriverSteerError(
+            accepted === 'not_sent'
+              ? `${this.spec.label} 拒绝了本轮引导，指令未发送`
+              : `无法确认 ${this.spec.label} 是否收到引导，未自动重发`,
+            accepted,
+          );
+        }
+        turn.supersededResult = null;
+        this.timeline(turn, {
+          type: 'item',
+          item: {
+            id: `steer-${randomUUID()}`,
+            kind: 'message',
+            role: 'user',
+            text: this.redact(trimmed),
+            status: 'completed',
+            completedAt: Date.now(),
+          },
+        });
+        void reply.then(
+          (result) => this.handlePromptSettled(turn, nextSeq, object(result), null),
+          (error: unknown) => {
+            if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, nextSeq, {}, error);
+          },
+        );
+        return { turnId: turn.turnId };
+      } finally {
+        turn.steering = false;
+      }
+    }
+
+    throw new DriverSteerError(`${this.spec.label} 当前不支持运行中实时引导`, 'not_sent');
+  }
+
   /** Runs the agent's own `/compact` command as a turn. */
   async compactThread(turnKey: string): Promise<TurnDelivery> {
     if (!this.spec.dialect.compactCommand) return { status: 'not_accepted', reason: `${this.spec.label} 不支持压缩上下文` };
-    return this.runPrompt({ turnKey, prompt: this.spec.dialect.compactCommand }, false);
+    return this.runPrompt({ turnKey, prompt: this.spec.dialect.compactCommand }, false, true);
   }
 
   async interrupt(): Promise<boolean> {
@@ -745,8 +968,22 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const images = object(object(this.initialized?.agentCapabilities).promptCapabilities).image === true;
     const blocks: Obj[] = [];
     const notes: string[] = [];
+    const missingSkills: string[] = [];
+    let rewrittenPrompt = prompt;
+    const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     for (const item of attachments) {
-      if (item.type === 'skill') continue;
+      if (item.type === 'skill') {
+        const name = item.name.trim().replace(/^\/+/u, '');
+        if (!name) continue;
+        const dollarToken = new RegExp(`(^|\\s)\\$${escapeRe(name)}(?=$|\\s|[,.;!?，。；！？])`, 'gu');
+        const slashToken = new RegExp(`(^|\\s)/${escapeRe(name)}(?=$|\\s|[,.;!?，。；！？])`, 'u');
+        if (dollarToken.test(rewrittenPrompt)) {
+          rewrittenPrompt = rewrittenPrompt.replace(dollarToken, `$1/${name}`);
+        } else if (!slashToken.test(rewrittenPrompt)) {
+          missingSkills.push(`/${name}`);
+        }
+        continue;
+      }
       const name = (item.name || basename(item.path)).replace(/"/gu, "'");
       const mime = IMAGE_MIME[extname(item.path).toLowerCase()];
       if (item.type === 'localImage' && images && mime) {
@@ -756,7 +993,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
       }
       notes.push(`[Attached ${item.type === 'localImage' ? 'image' : 'file'} "${name}" is saved at: ${item.path}]`);
     }
-    const body = [prompt, ...notes].filter(Boolean).join('\n\n');
+    const skillPrefix = missingSkills.length > 0 ? missingSkills.join(' ') : '';
+    const lead = skillPrefix && rewrittenPrompt.trim()
+      ? `${skillPrefix} ${rewrittenPrompt}`
+      : skillPrefix || rewrittenPrompt;
+    const body = [lead, ...notes].filter(Boolean).join('\n\n');
     return [...(body ? [{ type: 'text', text: body }] : []), ...blocks];
   }
 
@@ -769,12 +1010,24 @@ export class AcpSessionDriver implements AgentSessionDriver {
       void this.answer(id, method, record.params);
       return;
     }
-    if (method !== 'session/update') return;
     const params = object(record.params);
     const turn = this.active;
+    const update = method === 'session/update'
+      ? object(params.update)
+      : this.spec.dialect.extensionUpdate?.(method, object(params.update));
+    if (!update) return;
+    // OpenCode can emit `available_commands_update` in the same stdout chunk as `session/new`
+    // before the `open()` microtask records `this.acpSessionId`.
+    if (update.sessionUpdate === 'available_commands_update' && (!this.acpSessionId || params.sessionId === this.acpSessionId)) {
+      const skillDriver = this.skillDriver();
+      if (skillDriver) {
+        const disk = this.openCwd ? this.loadDiskSkills(skillDriver, this.openCwd) : [];
+        this.skillOptions = parseAcpAvailableCommands(skillDriver, update.availableCommands, disk);
+      }
+      return;
+    }
     // A reopened session replays its history; only the running prompt's updates are shown.
     if (params.sessionId !== this.acpSessionId) return;
-    const update = object(params.update);
     if (update.sessionUpdate === 'config_option_update') {
       this.readConfigOptions(update.configOptions);
       this.emitPermissionState();
@@ -782,6 +1035,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return;
     }
     if (update.sessionUpdate === 'usage_update') {
+      // Some ACP agents (Antigravity, Grok) emit the pre-compaction summarization total during `/compact`.
+      if (turn?.compacting && this.spec.dialect.compactionUsageIsStale) return;
       // `used` is the session's current context occupancy and `size` its window (ACP usage_update).
       const used = typeof update.used === 'number' && update.used > 0 ? update.used : 0;
       const size = typeof update.size === 'number' && update.size > 0 ? update.size : null;
@@ -794,19 +1049,52 @@ export class AcpSessionDriver implements AgentSessionDriver {
       }
       return;
     }
-    if (!turn) return;
+    if (!turn) {
+      if (update.sessionUpdate === 'compaction_update' && update.status === 'completed') this.contextCompacted();
+      return;
+    }
     this.sawEvidence(turn);
     this.applyUpdate(turn, update);
   }
 
+  private contextCompacted(): void {
+    this.pendingInstructions = this.promptInstructions;
+    if (this.active) this.active.compacted = true;
+    try { this.events.onContextCompacted?.(); } catch (error) {
+      console.warn('[agent-drivers] ACP compaction listener failed:', error);
+    }
+  }
+
   private sawEvidence(turn: AcpTurn): void {
+    const callback = turn.onEvidence;
+    if (callback) {
+      turn.onEvidence = null;
+      callback();
+    }
     if (turn.evidence) return;
     turn.evidence = true;
-    turn.onEvidence?.();
   }
 
   private applyUpdate(turn: AcpTurn, update: Obj): void {
     switch (update.sessionUpdate) {
+      case 'compaction_update': {
+        const status = text(update.status);
+        if (status === 'in_progress') {
+          this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '正在压缩上下文…' });
+        } else if (status === 'completed') {
+          turn.compactionNoticed = true;
+          this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+          this.contextCompacted();
+        } else if (status === 'failed' || status === 'cancelled') {
+          turn.compactionNoticed = true;
+          const cause = text(object(update.error).message) ?? text(update.error);
+          this.timeline(turn, {
+            type: 'notice', id: `compact:${turn.turnId}`, level: 'warning',
+            text: status === 'cancelled' ? '压缩上下文已取消' : cause ? `压缩上下文失败：${this.redact(cause)}` : '压缩上下文失败',
+          });
+        }
+        return;
+      }
       case 'agent_message_chunk':
       case 'agent_thought_chunk': {
         const content = object(update.content);
@@ -873,9 +1161,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const update = this.spec.dialect.normalizeToolUpdate?.(raw) ?? raw;
     const known = turn.tools.get(update.toolCallId);
     const input = update.rawInput === undefined ? known?.input : update.rawInput;
-    const files = fileChanges(update);
+    const files = acpFileChanges(update);
     const command = text(object(input).command);
-    const itemKind = known?.itemKind ?? (files.length ? 'file_change' : update.kind === 'execute' || command ? 'command' : 'tool_call');
+    // Grok and OpenCode open an edit before its input or diff, so a plain tool call may turn out to be one.
+    const itemKind = known && !(known.itemKind === 'tool_call' && files.length) ? known.itemKind : (files.length ? 'file_change' : update.kind === 'execute' || command ? 'command' : 'tool_call');
     const name = this.spec.dialect.toolName?.(update) ?? text(update.title) ?? known?.name ?? update.kind ?? 'tool';
     turn.tools.set(update.toolCallId, { itemKind, input, name: known?.name && !update.title ? known.name : name });
     turn.last = 'tool';
@@ -896,7 +1185,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         },
       });
     } else if (itemKind === 'file_change') {
-      this.timeline(turn, { type: 'item', item: { id, kind: 'file_change', status, ...done, ...(files.length ? { files } : {}) } });
+      this.timeline(turn, { type: 'item', item: { id, kind: 'file_change', status, ...done, ...(files.length ? { files } : {}), ...(status === 'failed' && output ? { error: output } : {}) } });
     } else {
       this.timeline(turn, {
         type: 'item',
@@ -1047,6 +1336,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
         ? reason === 'max_tokens' ? '已达到模型输出上限' : reason === 'refusal' ? '模型拒绝回答' : `本轮结束：${reason}`
         : null;
     const usage = numericFields(result.usage);
+    if (turn.compacting && stopReason === 'completed' && !turn.compactionNoticed) {
+      turn.compactionNoticed = true;
+      this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+      this.contextCompacted();
+    }
     this.closeStreamSegment(turn, 'both');
     this.finishTurn(turn);
     this.events.onTurnCompleted(turn.turnKey, {

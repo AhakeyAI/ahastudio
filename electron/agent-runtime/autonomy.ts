@@ -60,11 +60,11 @@ export function memberCeilingGuidance(session: CeilingSource): string {
     case 'autonomous':
       return 'Members inherit your autonomous tier: writers act on their own inside their worktree (installs, scripts, builds) with nobody approving. Pass policy="workspace-write" to `add` to keep a member stricter.';
     case 'accept-edits':
-      return 'Members inherit your accept-edits tier: file edits inside their own worktree are allowed and read-only inspection runs; other commands are refused until the person grants them once.';
+      return 'Members inherit your accept-edits tier: file edits inside their own worktree are allowed and read-only inspection runs; other commands pause the member until the person answers.';
     case 'read-only':
       return 'This conversation is read-only, so only read-only members (readOnly=true) can be added.';
     default:
-      return 'Members inherit your ask tier: only read-only inspection runs on its own; file edits and other commands are refused until the person grants them once (or switches this conversation to accept-edits / auto).';
+      return 'Members inherit your ask tier: only read-only inspection runs on its own; file edits and other commands pause the member until the person answers (or switches this conversation to accept-edits / auto).';
   }
 }
 
@@ -208,19 +208,19 @@ function gitInvocationProblem(args: readonly string[]): string | null {
   if (!sub) return null;
   const rest = args.slice(index + 1);
   if (HOST_OWNED_GIT_SUBCOMMANDS.has(sub)) {
-    return `"git ${sub}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+    return `"git ${sub}" is never run by agents (commit your own branch with the GitCommit tool when it is allowed, otherwise leave changes uncommitted for the person)`;
   }
   if (sub === 'branch') {
     const mutating = rest.find((arg) =>
       /^--(?:delete|move|copy)(?:=|$)/i.test(arg) || (/^-[A-Za-z]+$/.test(arg) && /[dDmMcC]/.test(arg)));
     if (mutating) {
-      return `"git branch ${mutating}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+      return `"git branch ${mutating}" is never run by agents (commit your own branch with the GitCommit tool when it is allowed, otherwise leave changes uncommitted for the person)`;
     }
   }
   if (sub === 'stash') {
     const stashSub = rest.find((arg) => !arg.startsWith('-'))?.toLowerCase();
     if (stashSub !== 'list' && stashSub !== 'show') {
-      return `"git ${stashSub ? `stash ${stashSub}` : 'stash'}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+      return `"git ${stashSub ? `stash ${stashSub}` : 'stash'}" is never run by agents (commit your own branch with the GitCommit tool when it is allowed, otherwise leave changes uncommitted for the person)`;
     }
   }
   return null;

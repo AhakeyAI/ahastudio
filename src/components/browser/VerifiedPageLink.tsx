@@ -24,7 +24,8 @@ export function offerVerifiedPage(link: Link) {
   };
 }
 export function VerifiedPageLink({ session }: { session: string }) {
-  const link = useSyncExternalStore(subscribe, () => (current?.session === session ? current : undefined));
+  const snapshot = () => (current?.session === session ? current : undefined);
+  const link = useSyncExternalStore(subscribe, snapshot, snapshot);
   if (!link) return null;
   return (
     <button

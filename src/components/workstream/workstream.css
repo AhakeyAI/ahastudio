@@ -53,6 +53,7 @@
 .ws-row-glyph.is-live::after { content: ''; position: absolute; right: -2px; bottom: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); box-shadow: 0 0 0 1.5px var(--workspace-sidebar, var(--bg-sidebar)); animation: ws-live-pulse 1.8s ease-in-out infinite; }
 @keyframes ws-live-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .ws-row-glyph.is-live::after { animation: none; } }
+.ws-delivery-pr a { color: var(--accent-text); }
 .ws-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-row-age { flex: none; color: var(--ink-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .ws-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-size: var(--fs-label); font-weight: 600; background: var(--bg-hover); color: var(--ink-muted); font-variant-numeric: tabular-nums; flex: none; }

@@ -23,6 +23,7 @@ import {
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { driverCapabilities } from '../driver-capabilities.js';
+import { editInputChanges, patchedFileChange } from '../file-edit-diff.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import {
   JsonlRpc, JsonlRpcClosedError, JsonlRpcError, JsonlRpcWriteError, TYPED_COMMAND_ENVELOPE, type JsonlRecord,
@@ -31,6 +32,7 @@ import type { PiBridgeGateRequest, PiBridgeGateResponse, PiBridgeReadyPayload } 
 
 export const PI_READ_TOOLS = ['read', 'grep', 'find', 'ls'] as const;
 const PI_READ_TOOL_SET = new Set<string>(PI_READ_TOOLS);
+const PI_EDIT_TOOLS = new Set(['edit', 'write']);
 export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 const DIRECT_READ_ONLY_POLICY: PermissionPolicySettings = {
@@ -157,6 +159,8 @@ interface PiTurn {
   streamed: Set<string>;
   messages: Map<string, string>;
   lastMessage: string | null;
+  /** Paths of the edits this turn opened, by call id. */
+  edits: Map<string, string>;
   usage: Record<string, number>;
   failure: string | null;
   stopped: boolean;
@@ -609,7 +613,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: PiTurn = {
-      turnKey, turnId: randomUUID(), ordinal: 0, streamed: new Set(), messages: new Map(), lastMessage: null,
+      turnKey, turnId: randomUUID(), ordinal: 0, streamed: new Set(), messages: new Map(), lastMessage: null, edits: new Map(),
       usage: {}, failure: null, stopped: false, command, abort: new AbortController(), idle, finish,
     };
     this.active = turn;
@@ -772,6 +776,22 @@ export class PiSessionDriver implements AgentSessionDriver {
       this.timeline(turn, {
         type: 'item',
         item: { id, kind: 'command', command: args.command, status, ...done, ...(output !== undefined ? { output } : {}) },
+      });
+      return;
+    }
+    const asked = PI_EDIT_TOOLS.has(name) ? editInputChanges(args).find((change) => change.diff) : undefined;
+    if (asked) turn.edits.set(callId, asked.path);
+    const edited = turn.edits.get(callId);
+    if (edited !== undefined) {
+      const patch = text(object(object(event.result).details).patch);
+      const change = patch ? patchedFileChange(edited, patch) : asked;
+      this.timeline(turn, {
+        type: 'item',
+        item: {
+          id, kind: 'file_change', status, ...done,
+          ...(change ? { files: [change] } : {}),
+          ...(status === 'failed' ? { error: output || '工具调用失败' } : {}),
+        },
       });
       return;
     }

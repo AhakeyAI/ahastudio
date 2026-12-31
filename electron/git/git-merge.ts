@@ -213,7 +213,7 @@ export type IntegrationStatus =
   | 'invalid_input' | 'not_repo' | 'not_owned' | 'head_mismatch' | 'source_mismatch' | 'merge_in_progress'
   | 'no_merge_in_progress' | 'merge_head_mismatch' | 'operation_mismatch' | 'unmerged_paths' | 'unresolved_markers'
   | 'dirty' | 'external_changes' | 'not_fast_forward' | 'target_moved' | 'target_dirty' | 'target_busy'
-  | 'hook_failed' | 'git_failed' | 'unknown';
+  | 'already_pushed' | 'hook_failed' | 'git_failed' | 'unknown';
 
 export interface IntegrationFailure {
   ok: false;
@@ -732,6 +732,24 @@ function pathsCollide(a: string, b: string): boolean {
   return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
 }
 
+/** A missing, throwing or non-false probe counts as busy: nobody can vouch that the checkout is idle. */
+async function checkoutBusy(probe: ((path: string) => boolean | Promise<boolean>) | undefined, path: string): Promise<boolean> {
+  try { return !probe || await probe(path) !== false; } catch { return true; }
+}
+
+/** Local work in `checkout` that moving it between the two commits would touch; null when it cannot be read. */
+async function localConflicts(checkout: string, from: string, to: string): Promise<{ dirty: string[]; edited: string[]; ignored: string[] } | null> {
+  // Collapsed directory entries (`node_modules/`) keep large ignored trees to one line each.
+  const status = await nulList(checkout, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignored=traditional']);
+  if (!status) return null;
+  const { dirty, ignored } = splitStatus(status);
+  if (!dirty.length && !ignored.length) return { dirty, edited: [], ignored: [] };
+  const incoming = await nulList(checkout, ['diff', '--name-only', '--no-renames', '-z', from, to]);
+  if (!incoming) return null;
+  const touched = (paths: string[]) => paths.filter((path) => incoming.some((file) => pathsCollide(path, file)));
+  return { dirty, edited: touched(dirty), ignored: touched(ignored) };
+}
+
 export async function finalizeIntegrationTarget(input: IntegrationHandle & {
   /** The integration HEAD the coordinator / agent verified. */
   verifiedHeadOid: string;
@@ -739,6 +757,8 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
   expectedTargetOid: string;
   /** Reports whether a worktree checking out the target is occupied (agent, terminal, setup). Missing, throwing, or non-false counts as busy. */
   isWorktreeBusy?: (path: string) => boolean | Promise<boolean>;
+  /** The person's own click: their local changes may stay as long as no incoming file touches them. */
+  allowUnrelatedChanges?: boolean;
 }): Promise<{ ok: true; status: 'finalized'; targetOid: string; updatedWorktree: string | null } | IntegrationFailure> {
   const target = validateGitRefName(input.targetBranch);
   if (!target || target.startsWith('refs/')) return fail('invalid_input', '无效的目标分支');
@@ -771,26 +791,14 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
     if (checkouts.length > 1) return fail('target_busy', '目标分支被多个工作树检出');
     const checkout = checkouts[0];
     if (checkout) {
-      // Without a busy probe nobody can vouch that the checkout is idle: fail closed.
-      let busy = true;
-      if (input.isWorktreeBusy) {
-        try { busy = await input.isWorktreeBusy(checkout.path); } catch { busy = true; }
-      }
+      const busy = await checkoutBusy(input.isWorktreeBusy, checkout.path);
       const wtOps = await inProgressGitOperations(checkout.path);
-      if (busy !== false || !wtOps || wtOps.length) return fail('target_busy', '目标工作树正在使用中', { worktreePath: checkout.path });
-      const status = await nulList(checkout.path, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignored=traditional']);
-      if (!status) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout.path });
-      // Collapsed directory entries (`node_modules/`) keep large ignored trees to one line each.
-      const { dirty, ignored } = splitStatus(status);
-      if (dirty.length) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: dirty });
-      if (ignored.length) {
-        const incoming = await nulList(loc.mainRoot, ['diff', '--name-only', '--no-renames', '-z', expectedTarget, verifiedHead]);
-        if (!incoming) return fail('unknown', '无法列出将要更新的文件', { worktreePath: checkout.path });
-        const collisions = ignored.filter((path) => incoming.some((file) => pathsCollide(path, file)));
-        if (collisions.length) {
-          return fail('target_dirty', '目标工作树的忽略文件会被更新覆盖，已拒绝', { worktreePath: checkout.path, paths: collisions });
-        }
-      }
+      if (busy || !wtOps || wtOps.length) return fail('target_busy', '目标工作树正在使用中', { worktreePath: checkout.path });
+      const local = await localConflicts(checkout.path, expectedTarget, verifiedHead);
+      if (!local) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout.path });
+      if (local.dirty.length && !input.allowUnrelatedChanges) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: local.dirty });
+      if (local.edited.length) return fail('target_dirty', '目标工作树里你未提交的修改和要合入的文件重叠', { worktreePath: checkout.path, paths: local.edited });
+      if (local.ignored.length) return fail('target_dirty', '目标工作树的忽略文件会被更新覆盖，已拒绝', { worktreePath: checkout.path, paths: local.ignored });
       const sym = await runGitCommand(['symbolic-ref', '--quiet', 'HEAD'], { cwd: checkout.path, readOnly: true });
       if (sym.stdout.trim() !== `refs/heads/${target}` || await headOid(checkout.path) !== expectedTarget) {
         return fail('target_moved', '目标工作树已切换或移动');
@@ -805,5 +813,60 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
     if (after?.toLowerCase() !== verifiedHead) return fail('unknown', '目标更新结果未知，请核对');
     if (checkout) gitChanged(checkout.path, loc.repo.commonDir);
     return { ok: true as const, status: 'finalized' as const, targetOid: verifiedHead, updatedWorktree: checkout?.path ?? null };
+  }));
+}
+
+/**
+ * Takes one finished delivery back: the target returns to where it was before. Refused once the target moved on
+ * or its remote branch already has the commits. Unstaged local changes in the checkout stay; `reset --keep` would
+ * drop what is staged, so staged changes refuse, as do changes to the same files.
+ */
+export async function undoIntegrationTarget(input: {
+  cwd: string; targetBranch: string; beforeOid: string; afterOid: string;
+  isWorktreeBusy?: (path: string) => boolean | Promise<boolean>;
+}): Promise<{ ok: true; targetOid: string; updatedWorktree: string | null } | IntegrationFailure> {
+  const target = validateGitRefName(input.targetBranch);
+  if (!target || target.startsWith('refs/')) return fail('invalid_input', '无效的目标分支');
+  if (!FULL_GIT_OID.test(input.beforeOid ?? '') || !FULL_GIT_OID.test(input.afterOid ?? '')) return fail('invalid_input', '必须提供完整 OID');
+  const before = input.beforeOid.toLowerCase();
+  const after = input.afterOid.toLowerCase();
+  const repo = await bindRepository(input.cwd);
+  if ('ok' in repo) return fail('not_repo', repo.error);
+  const ref = `refs/heads/${target}`;
+  const holdersOf = async () => {
+    const listed = await listGitWorktrees(repo.rootPath);
+    return listed.ok ? listed.worktrees.filter((wt) => wt.branchRef === ref).map((wt) => wt.path) : null;
+  };
+  const holders = await holdersOf();
+  if (!holders) return fail('unknown', '无法读取工作树列表');
+  return guard(withGitLocks(repo.commonDir, holders, async () => {
+    if ((await resolveBranchRefOid(repo.rootPath, target))?.toLowerCase() !== after) return fail('target_moved', `${target} 在合入之后又有变化，不能自动撤销`);
+    if (await isAncestor(repo.rootPath, before, after) !== true) return fail('unknown', '无法确认合入前的版本');
+    const remote = await runGitCommand(['for-each-ref', '--format=%(refname:short)', '--contains', after, `refs/remotes/*/${target}`], { cwd: repo.rootPath, readOnly: true });
+    if (remote.exitCode !== 0) return fail('unknown', '无法确认是否已经推送');
+    if (remote.stdout.trim()) return fail('already_pushed', `这次合入已经推送到 ${remote.stdout.trim().split('\n')[0]}，只撤销本地会让两边不一致。请用 git revert 撤销`);
+    const now = await holdersOf();
+    if (!now || now.length !== holders.length || now.some((path) => !holders.some((held) => samePath(held, path)))) return fail('target_busy', '目标分支的检出位置已变化，请重试');
+    if (now.length > 1) return fail('target_busy', '目标分支被多个工作树检出');
+    const checkout = now[0] ?? null;
+    if (checkout) {
+      if (await checkoutBusy(input.isWorktreeBusy, checkout)) return fail('target_busy', '目标工作树正在使用中', { worktreePath: checkout });
+      const ops = await inProgressGitOperations(checkout);
+      if (!ops || ops.length) return fail('target_busy', '目标工作树有未完成的 Git 操作', { worktreePath: checkout });
+      const local = await localConflicts(checkout, after, before);
+      const staged = await nulList(checkout, ['diff', '--cached', '--ita-visible-in-index', '--name-only', '-z']);
+      if (!local || !staged) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout });
+      if (local.edited.length) return fail('target_dirty', '目标工作树里你未提交的修改和要撤销的文件重叠', { worktreePath: checkout, paths: local.edited });
+      if (local.ignored.length) return fail('target_dirty', '目标工作树的忽略文件会被撤销覆盖', { worktreePath: checkout, paths: local.ignored });
+      if (staged.length) return fail('target_dirty', '目标工作树里有已暂存的修改，撤销会丢掉暂存状态，请先提交或取消暂存', { worktreePath: checkout, paths: staged });
+      const res = await runGitCommand(['reset', '--keep', before], { cwd: checkout, timeoutMs: 120_000 });
+      if (res.exitCode !== 0) return fail('git_failed', safeGitError(res.stderr || '撤销失败'), { worktreePath: checkout });
+    } else {
+      const res = await runGitCommand(['update-ref', '-m', 'aha: undo delivery', ref, before, after], { cwd: repo.rootPath });
+      if (res.exitCode !== 0) return fail('target_moved', safeGitError(res.stderr || '目标分支已移动'));
+    }
+    if ((await resolveBranchRefOid(repo.rootPath, target))?.toLowerCase() !== before) return fail('unknown', '撤销结果未知，请核对');
+    if (checkout) gitChanged(checkout, repo.commonDir);
+    return { ok: true as const, targetOid: before, updatedWorktree: checkout };
   }));
 }

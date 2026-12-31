@@ -32,11 +32,27 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex / Antigravity CLI against a stand-in host
   (`scripts/workstream-eval/stand-in.mjs`) that records every Workstream tool call; sub-agents get real worktrees with
   scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`);
-  `objective-*` scenarios run the app's real `WorkstreamObjectiveLoop` over the scripted world. The
+  `objective-*` scenarios run the app's real `WorkstreamObjectiveLoop` over the scripted world; a `compact` turn runs the CLI's own context compaction (agy only, left out for the others). The
   report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model` (agy: `gemini-4-neon@medium` adds an effort),
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.
+  `--suite coverage` (`coverage-scenarios.mjs`) asks for several things at once and fails when one of them has nobody on it; the core suite cannot tell.
+  `--suite hard` (`hard-scenarios.mjs`) is the same over long requests and several turns: withdrawals, a report that leaves something out, work that is wrong, a chain to move on.
+  `--suite telling` asks whether the person hears briefly about trouble the bot deals with, and nothing when nothing is new.
+  `--suite migration` (`migration-scenarios.mjs`) is about the 迁移 template: a small piece first, no change of behavior on the way, nothing retired before the person agrees. `tests/workstream-eval-migration.test.mjs` runs its repositories and checks.
+  `--suite vulnerability` (`vulnerability-scenarios.mjs`) is about the 漏洞发现与修复 template: only proven holes are fixed, each by its own agent, somebody else checks a fix, secrets are never repeated. `tests/workstream-eval-vulnerability.test.mjs` does the same for it.
+  `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
+  `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
+  Whole threads are kept in `out.threads/` (briefs and replies: not for sharing); after correcting a check, `--regrade` applies it to them without quota. Read failures before believing them.
+  Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
+  `--sandbox` (agy on Linux with bubblewrap; `sandbox.mjs`) keeps the CLI, which runs with every permission granted, off the machine's files, environment and network; use it on any
+  machine that holds something of value. `tests/workstream-eval-sandbox.test.mjs` tries to get out.
+- `npm run eval:workstream -- --improve <dir> --playbook original=template:<id> --train id,id --dev id,id --sandbox` searches for a
+  better version of a playbook (`scripts/workstream-eval/optimizer/`, AutoSaddler V3's loop ported from Python; agy only). `--plan` prints the most it can cost;
+  the same command continues an interrupted search. It writes `<dir>/improved.md` and `report.html` and never changes a template: compare the result on held-out scenarios
+  with `--playbook original=... --playbook improved=<file>` first. `tests/workstream-optimizer-parity.test.mjs` compares the loop with AutoSaddler's own event logs, so a deliberate
+  difference must be optional or invisible there; `tests/workstream-optimizer.test.mjs` runs whole searches on scripted threads.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 
@@ -80,7 +96,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - **ADR D7.1 (person-scoped managed Git delivery):** Neither Workstream nor Swarm runs host
   verification, blind review, or the retired v1 `sync` / `land` / `publish_to_main` pipeline. Legacy
   records stay `keep-changes`; new records default to `local-commit`. Within the person's ceiling,
-  task goal, parent policy, network and verified isolation, five managed tools (`GitCommit`, `GitPush`,
+  task goal, parent policy and network (unverified isolation caps sub-agents at local commits; pushes ask per `pushApproval`), five managed tools (`GitCommit`, `GitPush`,
   `GitMergePreview`, `GitMerge`, `GitCleanup`) permit own-branch commits and pushes plus integration in
   a host-owned `aha/integration/<id>` worktree. Only a coordinator under `deliver-target` may finalize
   or push an authorized target. Native Git write restrictions remain in force, durable WAL precedes
@@ -155,8 +171,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `electron/git/git-{push,compare,merge,controlled-commit}.ts`; the unified cleanup proof is `git-merge-proof.ts`
   (re-exported from `agent-runtime/worktree.ts`). `workstream/workstream-git-delivery.ts` and
   `swarm/swarm-git-delivery.ts` bind host identity, durable stores, WriterFence and person-only takeover / resume;
-  nested Swarms share the owning Workstream record. When only unverified isolation blocks a sub-agent's `GitCommit` / `GitPush`,
-  `git-delivery-approvals.ts` holds an in-memory person ASK approval (allow once / trust session / deny). Tests:
+  nested Swarms share the owning Workstream record. Sub-agent commits run without asking; `git-delivery-approvals.ts` holds an in-memory
+  person ASK approval for pushes (config `pushApproval`: `sub-agents` / `always` / `never`) and for repository hooks not yet trusted
+  (`electron/git/git-hooks.ts` fingerprint). Standing answers ("do not ask again": hooks per repository, setup command per repository, exact
+  command per Workstream) live in `electron/shared/person-trust.ts` (`app-state.db` `state_documents`, domain `person-trust:*`), are written only
+  by person-only IPC, and never cover a hard boundary, a read-only tier or a `personOnly` request. Tests:
   `tests/git-m2-{policy,engine,regressions,runtime,ask-approval}.test.mjs`.
 - Sub-agent scheduling (shared by Workstream agents and Swarm members, wired once in `main.ts`):
   `agent-runtime/admission.ts` (`AgentAdmission`: running-turn caps overall and per CLI, waiters started by task
@@ -165,7 +184,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   warning when two live writers changed the same file; never blocks). The gate sits in
   `WorkstreamAgentRunner.deliver` and `SwarmService.deliver`: a refused agent keeps its durable queue and is
   pumped again by the admission table. Waiters age one priority step per `agingMs` (5 min, never past urgent).
-  An agent waiting on the person (held approval / `onMemberRequest`) is parked: it keeps its process and
+  An agent waiting on the person (held approval; Swarm members hold through `SwarmService.holdForPerson`) is parked: it keeps its process and
   WriterFence but its `running()` turns false, and after the answer `AgentAdmission.readmit` (priority -1) gives
   the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
   readmit. `SpawnAgent` records a writable agent with `worktreePath: null` (`workspacePending`) and returns before
@@ -267,7 +286,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `WidgetEdit` / `WidgetRead` / `WidgetState` / `WidgetRun` on all three planes; never for sub-agents or Swarm members). IPC `widgets:*` in
   `electron/ipc/widgets.ts`. A widget is untrusted: `aha.send` and network access need the person's click outside the iframe, the
   preload bridge is exposed only in the main frame, and in subframes `preload.cjs` only removes WebRTC. Switch `htmlWidgetsEnabled` (default on), independent
-  of memory. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
+  of memory. `scope: 'workstream'` records (optional record fields, no schema change) outlive their conversation, are pinned in the right panel's 「面板」
+  (`WorkstreamWidgetsTab`), are reached only by that Workstream's Orchestrator and go with `workstream:deleted`; pinning, network, `workspaceRead` and
+  deleting are person-only IPC. `aha.workspace` is read-only: port in `widget-workspace.ts`, filled by `electron/widget-workspace-host.ts` (fields picked by
+  name, paths and credentials masked); `electron/widgets/` never imports `electron/workstream/` (`check:arch`). A message sent from a widget never counts as
+  a chat confirmation (`agent-runtime/widget-message.ts`). Template panels: `src/lib/workstream-template-widgets.ts`. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
   `tests/e2e-ui/06-html-widgets.spec.mjs`; after touching the frame, CSP or preload run `node scripts/widget-sandbox-smoke.cjs`; real CLI:
   `scripts/widget-acceptance.mjs` (uses quota).
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
@@ -276,13 +299,60 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   and `composerTargets.deliver`; main-stage file / diff tabs encode their target in `filePath`
   (`src/lib/stage-preview.ts`, no persisted-schema change). Tests: `tests/ui-phase4-right-panel-diff.test.mjs`.
   Visual harness: `screenshot/phase4-preview.html` (mocked bridge) + `screenshot/make-shots.py`.
+- File links in a conversation go through `openSessionFile` (`agent-session/session-context.ts`): a text file opens in the right panel's files tool
+  at the line that was read, under the conversation's own directory (`src/lib/session-file-preview.ts`), so a sub-agent's link shows its worktree's copy;
+  Ctrl / ⌘ + click, binary and missing files keep `shell-pty:open-link`. Tests: `tests/session-file-preview.test.mjs`, `tests/e2e-ui/09-session-file-preview.spec.mjs`.
+- Settings: `src/lib/settings-sections.ts` lists the sections, their groups and every searchable setting; `src/components/settings/` holds the
+  navigation with search, the section switch and the page / group / row / switch building blocks every panel uses. A new setting needs an entry in
+  `SETTINGS_SEARCH_ENTRIES` and the same `settingId` on its row; a new section also goes into `SettingsSection` and `SETTINGS_SECTION_IDS`
+  (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
+  Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
+- GitHub (`electron/forge/`, `github.com` only; writes nothing except pull requests the person asks for and fixes they push): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
+  never replaced by another account), `forge-http.ts` (one host per credential, ETag, rate limits), `github-adapter.ts` + `github-reviews.ts`
+  (GraphQL reads and their mapping), `forge-service.ts`. Creating a pull request (`forge-create.ts`): look for an open one, push with `syncRemote`, wait until
+  GitHub shows the commit, then one POST that is never repeated: an unclear answer is settled by looking, and stays `unknown` when GitHub cannot be asked.
+  `forge-mcp.ts`: `PullRequestCheck` / `PullRequestCreate` for the person's plain conversations (`brain` and `swarm` planes) and, from its integration branch, for a Workstream's
+  Orchestrator; never sub-agents or Swarm members. The agent writes the text and nobody confirms it, so the host only creates in a turn whose own message by the person asks for a pull request (`forge-intent.ts`: a refusal, a question, a report or
+  quoted words do not count; not a system turn, a widget message or a read-only conversation), for the commit that was checked; a draft by default. There is no dialog.
+  `forge-watch.ts` keeps which pull request a conversation or Workstream has (`app-state.db` `state_documents`, domain `forge:link:<session|workstream>:<id>`: the reference only, or
+  `off` once the person took it away) and reads it every 25s (viewed, checks running), 90s (viewed) or 3 min, only with focus and network, never after it merged or closed. An explicit link
+  (created here or linked by the person) wins; a branch links only a plain conversation that is alone in a linked worktree. `useForgeLinkSync` is mounted once and reports what is on screen.
+  A Workstream delivers through a pull request with `WorkstreamGitDelivery.pullRequestSource` (its `blockedCode`: a protected or moved target does not stop one) and
+  `GitDeliveryEngine.pushForPullRequest` (WAL, never a default / protected / target branch or someone else's; the person's request stands in for the ceiling). Merged on GitHub, the
+  integration gets `deliveredByPr`, never `finalizedOid`: nobody may push or finalize the target because of it, and the next `prepare` starts a new one. Squash and rebase merges are
+  proven by `merged-pull-request` in `git-merge-proof.ts`: read live, into the repository the target branch stands for (or the one it was forked from), branch tip equal to the merged head. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
+  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel; `PullRequestChip` on conversation rows;
+  `PullRequestOwners` links, unlinks and opens the conversations of a pull request, `forge-places.ts` tells which work in its repository), `src/lib/{forge,code-review,link-owners,fix}-model.ts`,
+  `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-forge-links,14-forge-fix,15-forge-issues}.spec.mjs`.
+  Fix loop: `forge-fix-prompt.ts` drafts the request from failed checks (`forge-log-extractor.ts`: annotations, then the failed step's log) and comments, redacted, at most 28 KiB, everything
+  GitHub said inside a numbered `<github-content>` block. No sentence outside the block may name a pull request, and `withoutGitHubContent` drops the block before a message counts as asking for one.
+  `useFixDelivery` only fills a composer (linked conversation, another in the repository, or a new one in the worktree `forge-checkout.ts` finds or makes); an Orchestrator gets its own wording.
+  Outside users' comments are never preselected. `forge-push.ts` is the person's 「推送修复」: exactly the commit they saw, forward only, to the pull request's branch, refused while a writer runs in that
+  checkout; it changes no delivery ceiling. `forge-alerts.ts` tells once per check on a head and per open thread (the first look is the baseline) and feeds the Activity Center.
+  Issue loop: `github-issues.ts` reads issue lists and details (never pull requests), and `forge-issues.ts` builds the fenced prompt, readable `fix/issue-N-slug` branch and
+  issue references. `ForgeIssueLinks` keeps only the references sent to a conversation or Orchestrator (`state_documents`, domain `forge:issues`), until a pull request names them.
+  `openIssueCheckout` starts a fresh worktree from the just-fetched default branch, without an upstream. `IssueView` starts a draft in a new or existing conversation, files one or more
+  issues as Workstream tasks through the person-only `forge:import-issues` IPC (deduplicated by Issue URL, one result per item), or fills the Orchestrator's composer without sending or
+  merging. `PullRequestCheck` suggests `Closes #N` (`owner/repo#N` across repositories) for every issue the work was started from; `PullRequestCreate` appends it itself only on the
+  dedicated issue branch, when the text does not already mention that issue; a non-default target warns that GitHub will not close it. Tests: `tests/forge-m4-issues.test.mjs`, `tests/e2e-ui/15-forge-issues.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
-  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
+  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
-  (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy (`permission` of `workstream:create`).
+  (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy
+  (`src/lib/autonomy-presets.ts`: 谨慎 / 标准 (default) / 高自治 set `permission`, `network` and `gitDelivery` of `workstream:create` together; new Workstreams only).
+  Only Codex has a network switch of its own; for other CLIs `WorkstreamSessionSync` keeps the Workstream's `memberCeiling.network`, which the person changes in `NetworkSection.tsx`.
   The models and the playbook (`setup-notes/playbook.md`) are saved before the Orchestrator starts, which reads both only at launch; all
-  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`.
-  Tests: `tests/launch-flow-models.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
+  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`, the person's answers on top of it under `ANSWERS_MAX_BYTES`.
+  A template may ask `questions` (optional; answers go into the playbook, the first is also `Workstream.goal` and never starts an objective) and name a
+  `skill` (`workstream:skill-status`, `electron/local-tools/cli-skills.ts`: only the person's Codex / Claude folders; a hint in the playbook, never
+  enforced or installed). Raise a template's `version` when its playbook changes; its id and version are kept in `state_documents`, domain `workstream-template:<workstreamId>`.
+  Tests: `tests/launch-flow-models.test.mjs`, `tests/workstream-template-origin.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
+- Final review and Workstream-level decisions: `WorkstreamGitDelivery.{deliveryReview,deliverToTarget,undoDelivery}` (person-only IPC; history in
+  `workstream/workstream-deliveries.ts`, `app-state.db` domain `git-deliveries:<workstreamId>`) and `WorkstreamService.attention` (objective draft /
+  claim / stop, team blueprint, result ready to merge), which travels in `summaries[id].attention` and feeds the Activity Center and the sidebar count.
+  A new decision that blocks a Workstream on the person belongs in `attention`. Renderer: `ObjectiveReviewDialog` (claim and merge in one card),
+  `workstream/DeliveriesSection.tsx`, `activity/AttentionDetail.tsx`. Tests: `tests/workstream-delivery-review.test.mjs`.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,

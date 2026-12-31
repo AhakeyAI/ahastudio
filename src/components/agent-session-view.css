@@ -200,7 +200,6 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 }
 .asv-start { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: clamp(32px, 14vh, 120px) 0 24px; text-align: center; }
 .asv-start-title { margin: 0; color: var(--asv-ink-strong); font-size: 20px; font-weight: 600; line-height: 1.35; }
-.asv-start-agent { margin-bottom: 4px; }
 .asv-start-folder { font-family: var(--asv-mono); font-size: 0.9em; }
 .asv-start-note { max-width: 520px; margin: 0; color: var(--asv-ink-2); font-size: 13px; }
 .asv-start-examples { display: flex; flex-direction: column; gap: 6px; width: min(100%, 460px); margin-top: 14px; }
@@ -543,9 +542,11 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-group-rest { font-weight: 400; }
 .agent-session-view .asv-group-head:hover { color: var(--asv-ink-2); }
 .agent-session-view .asv-group-head:hover .asv-group-prefix { color: var(--asv-ink-strong); }
-.agent-session-view .asv-group-head.asv-shimmer .asv-group-prefix { color: inherit; }
+.agent-session-view .asv-group-head .asv-shimmer .asv-group-prefix { color: inherit; }
 .agent-session-view .asv-group-head:focus-visible { border-radius: 4px; outline-offset: 2px; }
-.asv-group-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 4px 0 2px; padding-left: 14px; border-left: 1px solid var(--asv-line); }
+.asv-group-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 4px 0 2px; padding-left: 15px; position: relative; }
+.asv-group-body::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 1px; background: var(--asv-line); }
+.agent-session-view .asv-group-end { align-self: flex-start; }
 .asv-explore-line .asv-row-label { gap: 14px; }
 .asv-explore-target { color: var(--asv-row-muted); }
 .agent-session-view button.asv-explore-target {
@@ -583,7 +584,8 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-edit-add, .asv-edit-del { flex: none; font-variant-numeric: tabular-nums; }
 .asv-edit-add { color: var(--asv-add); }
 .asv-edit-del { color: var(--asv-del); margin-left: -2px; }
-.asv-row-label > .asv-edit-chevron { flex: none; margin-left: -2px; color: var(--asv-row-muted); opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+.asv-row-label > .asv-edit-chevron { flex: none; margin-left: -2px; color: var(--asv-row-muted); opacity: 0; transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard); }
+.asv-edit-row[data-open] .asv-edit-chevron { transform: rotate(90deg); }
 .asv-edit-row .asv-row-line:hover .asv-edit-chevron,
 .asv-edit-row .asv-row-line:focus-within .asv-edit-chevron,
 .asv-edit-row[data-open] .asv-edit-chevron { opacity: 1; }
@@ -744,7 +746,7 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
   .asv-shimmer { animation: none; background: none; color: var(--asv-ink); }
   .asv-stage-dot, .asv-spinner { animation: none !important; }
-  .asv-activity-chevron, .asv-row-chevron { transition: none; }
+  .asv-activity-chevron, .asv-row-chevron, .asv-edit-row .asv-row-label > .asv-edit-chevron { transition: none; }
 }
 
 /* ---- Diff ---- */
@@ -927,6 +929,143 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
   padding: 0 var(--asv-gutter) 6px;
   background: linear-gradient(to bottom, transparent, var(--workspace-bg) 28px);
   pointer-events: none;
+}
+/* Keep the full pane available to upward-opening composer menus. */
+.agent-session-view[data-new-chat] {
+  container: new-chat / size;
+  isolation: isolate;
+  overflow: auto;
+  --asv-width: 688px;
+}
+.asv-landscape {
+  --dusk: color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-bg));
+  --sunset: color-mix(in srgb, var(--status-warning) 42%, var(--workspace-accent));
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  mask-image: linear-gradient(transparent, black 12%);
+  background:
+    radial-gradient(ellipse 35% 13% at 62% 84%, var(--sunset), transparent),
+    radial-gradient(ellipse 85% 36% at 52% 95%, var(--dusk) 32%, transparent),
+    radial-gradient(ellipse 45% 52% at 87% 24%, color-mix(in srgb, var(--workspace-accent) 9%, transparent), transparent);
+}
+.asv-stars { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--asv-ink); opacity: .72; }
+.asv-meteor {
+  position: absolute;
+  top: 22%;
+  left: 14%;
+  width: min(9cqw, 116px);
+  height: 1px;
+  transform: rotate(-28deg);
+  background: linear-gradient(90deg, var(--asv-ink), transparent);
+  opacity: .5;
+}
+.asv-meteor::before {
+  content: '';
+  position: absolute;
+  inset: -1px auto auto 0;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--asv-ink-strong);
+  box-shadow: 0 0 6px var(--workspace-accent);
+}
+.asv-moon {
+  position: absolute;
+  right: 13%;
+  top: 16%;
+  width: clamp(18px, 3.2cqw, 42px);
+  fill: color-mix(in srgb, var(--workspace-accent) 36%, var(--asv-ink-strong));
+  filter: drop-shadow(0 0 14px var(--workspace-accent));
+}
+.asv-valley { position: absolute; inset: auto 0 0; width: 100%; height: 42%; }
+.asv-ridge-0 { fill: var(--dusk); opacity: .62; }
+.asv-ridge-1 { fill: color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-bg)); opacity: .84; }
+.asv-ridge-2 { fill: color-mix(in srgb, var(--workspace-accent) 18%, var(--workspace-bg)); }
+.asv-ridge-3 { fill: color-mix(in srgb, var(--workspace-accent) 9%, var(--workspace-bg)); }
+.asv-ridge-4 { fill: var(--workspace-bg); }
+.agent-session-view[data-new-chat] .asv-landscape::after {
+  content: '';
+  position: absolute;
+  inset: 60% 0 0;
+  background: radial-gradient(circle, var(--workspace-bg) .65px, transparent 1px) 0 0 / 3px 3px;
+  opacity: .26;
+  mask-image: linear-gradient(transparent, black 46%);
+}
+/* Daylight needs darker foreground silhouettes and a pale horizon. */
+:root[data-appearance="light"] .asv-landscape {
+  --dusk: color-mix(in srgb, var(--workspace-accent) 22%, var(--workspace-bg));
+  --sunset: color-mix(in srgb, var(--status-warning) 43%, var(--bg-surface));
+  --ridge: color-mix(in srgb, var(--workspace-accent) 29%, var(--asv-ink));
+  background:
+    radial-gradient(ellipse 38% 15% at 62% 84%, var(--sunset), transparent),
+    radial-gradient(ellipse 90% 34% at 52% 96%, var(--dusk) 38%, transparent),
+    radial-gradient(ellipse 43% 40% at 85% 19%, color-mix(in srgb, var(--sunset) 36%, transparent), transparent);
+}
+:root[data-appearance="light"] .asv-landscape::before {
+  content: '';
+  position: absolute;
+  right: 13%;
+  top: 16%;
+  width: clamp(24px, 4cqw, 54px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: linear-gradient(var(--sunset), color-mix(in srgb, var(--sunset) 48%, var(--bg-surface)));
+  box-shadow: 0 0 32px color-mix(in srgb, var(--sunset) 64%, transparent);
+}
+:root[data-appearance="light"] .asv-landscape :is(.asv-stars, .asv-moon, .asv-meteor) { display: none; }
+:root[data-appearance="light"] .asv-landscape::after { opacity: .1; }
+:root[data-appearance="light"] .asv-ridge-0 { fill: color-mix(in srgb, var(--ridge) 25%, var(--workspace-bg)); }
+:root[data-appearance="light"] .asv-ridge-1 { fill: color-mix(in srgb, var(--ridge) 32%, var(--workspace-bg)); }
+:root[data-appearance="light"] .asv-ridge-2 { fill: color-mix(in srgb, var(--ridge) 39%, var(--workspace-bg)); }
+:root[data-appearance="light"] .asv-ridge-3 { fill: color-mix(in srgb, var(--ridge) 52%, var(--workspace-bg)); }
+:root[data-appearance="light"] .asv-ridge-4 { fill: color-mix(in srgb, var(--ridge) 70%, var(--workspace-bg)); }
+:root[data-appearance="light"] .asv-valley g { fill: var(--bg-surface); }
+.agent-session-view[data-new-chat] .asv-scroll { flex: 0; }
+.agent-session-view[data-new-chat] .asv-dock {
+  position: relative;
+  flex: none;
+  margin: auto 0;
+  padding-block: 16px clamp(16px, 9cqh, 96px);
+  background: none;
+}
+.asv-new-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 15px;
+  margin: 0 0 26px;
+  font-size: clamp(21px, 3.6cqw, 26px);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--asv-ink-strong);
+}
+.asv-new-title > :first-child { color: var(--workspace-accent); }
+.agent-session-view[data-new-chat] .asv-composer {
+  border-radius: var(--radius-lg);
+  --asv-shadow: 0 8px 32px color-mix(in srgb, black 7%, transparent);
+}
+.agent-session-view[data-new-chat] .asv-pop { max-height: min(460px, 48cqh); }
+.agent-session-view[data-new-chat] .asv-composer-input {
+  min-height: 68px;
+  padding: 15px 16px 4px;
+  font-size: 14px;
+}
+.agent-session-view[data-new-chat] .asv-composer-bar { padding: 3px 10px 9px 12px; }
+@container new-chat (height < 580px) {
+  .asv-landscape { top: 14%; }
+  .asv-moon { top: 13%; }
+  .asv-meteor { top: 16%; }
+  .asv-new-title { gap: 8px; margin-bottom: 16px; }
+}
+@container new-chat (height < 420px) {
+  .asv-landscape, .asv-new-title > :first-child { display: none; }
+}
+@container new-chat (width < 540px) {
+  .agent-session-view[data-new-chat] .asv-dock { padding-inline: 12px; }
+  .agent-session-view[data-new-chat] .asv-composer-bar { padding-inline: 8px; }
 }
 .asv-dock-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto; pointer-events: auto; container-type: inline-size; }
 .asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--status-info) 30%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--status-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--status-info); }
@@ -1802,16 +1941,21 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 
 /* Opened details and freshly arrived rows fade in; their boxes are final from the first frame. */
 .asv-row-detail,
-.asv-group-body,
+.asv-group-now,
 .asv-reasoning-body,
 .asv-full-text,
 .asv-plan-dock-steps,
 .asv-findings,
 .asv-settle > .asv-diff { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+/* The guide line draws down from the head while the rows beside it fade in. */
+.asv-group-body::before { transform-origin: 50% 0; animation: asv-guide-in var(--dur-panel) var(--ease-out-expo); }
+@keyframes asv-guide-in { from { transform: scaleY(0); } }
+/* Closing content fades out in place, then leaves the layout in one step (`useDisclosureExit`). */
+:is(.asv-group-body, .asv-row-detail)[data-closing] { pointer-events: none; animation: aha-ui-fade-out var(--dur-fast) var(--ease-exit) forwards; }
 @media (prefers-reduced-motion: no-preference) {
-  .asv-turn-body > [data-asv-row] { transition: opacity var(--dur-base) var(--ease-standard); }
+  :is(.asv-turn-body > [data-asv-row], .asv-group-body > *) { transition: opacity var(--dur-base) var(--ease-standard); }
   @starting-style {
-    .asv-turn-body > [data-asv-row] { opacity: 0; }
+    :is(.asv-turn-body > [data-asv-row], .asv-group-body > *) { opacity: 0; }
   }
 }
 
@@ -1908,7 +2052,9 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
   .asv-suggest,
   .asv-history,
   .asv-row-detail,
-  .asv-group-body,
+  .asv-group-now,
+  .asv-group-body::before,
+  :is(.asv-group-body, .asv-row-detail)[data-closing],
   .asv-reasoning-body,
   .asv-full-text,
   .asv-plan-dock-steps,

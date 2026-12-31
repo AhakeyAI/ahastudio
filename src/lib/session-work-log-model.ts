@@ -103,6 +103,7 @@ const EDIT_TOOLS = new Set([
   'apply_patch',
   'str_replace',
   'str_replace_editor',
+  'search_replace',
   'patch',
   'diff',
   'multi_edit',
@@ -150,8 +151,53 @@ export function parseToolArgsObject(args: string): Record<string, unknown> | nul
   }
 }
 
+const TITLED_READ_ARG_KEYS = new Set(['Path', 'StartLine', 'EndLine']);
+
+/**
+ * Antigravity reports a file read under its display title (`File /C:/repo/a.ts`), never a tool name.
+ * Any argument beyond a path and line range keeps the call out, so a write can never pass as a read.
+ */
+function isTitledFileRead(tool: string, args: string): boolean {
+  if (!/^File\s+\S/.test(tool)) return false;
+  const obj = parseToolArgsObject(args);
+  return typeof obj?.Path === 'string' && Object.keys(obj).every((key) => TITLED_READ_ARG_KEYS.has(key));
+}
+
+/** What a saved Antigravity write starts with; its arguments may be cut before they parse. */
+const TITLED_WRITE_ARGS_RE = /^\{\s*"(?:Content"\s*:\s*"|Edits"\s*:\s*\[|Path"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"Replacement"\s*:\s*")/;
+
+/**
+ * Timelines saved before the driver read Antigravity's diffs hold its writes as `File <path>` calls:
+ * a whole file (`Content`), one replacement, or several (`Edits`).
+ */
+function titledFileWrite(tool: string, args: string): { path: string; whole: boolean } | null {
+  const title = /^File\s+(\S.*)$/.exec(tool.trim())?.[1];
+  if (!title) return null;
+  const obj = parseToolArgsObject(args);
+  const whole = obj ? typeof obj.Content === 'string' : /^\{\s*"Content"/.test(args);
+  const writes = obj
+    ? typeof obj.Path === 'string' && (whole || Array.isArray(obj.Edits) || (typeof obj.Target === 'string' && typeof obj.Replacement === 'string'))
+    : TITLED_WRITE_ARGS_RE.test(args);
+  if (!writes) return null;
+  return { path: obj ? (obj.Path as string) : title.replace(/^\/(?=[A-Za-z]:\/)/, ''), whole };
+}
+
+/** The file an edit's arguments name, also when they were cut before they parse. A quote inside a value is escaped, so only a key matches. */
+function editArgsPath(args: string): string | null {
+  const raw = /"(?:file_path|filePath|path)"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(args)?.[1];
+  return raw ? JSON.parse(raw) as string : null;
+}
+
+/** Whether an edit can only be shown once its full arguments are read from history. */
+export function fileEditNeedsFullArgs(item: WorkerTimelineItem): boolean {
+  return item.kind === 'tool_call' && Boolean(item.fullText?.args) && parseToolArgsObject(item.args) === null
+    && classifyWorkItem(item) === 'fileChange';
+}
+
 function classifyShellCommand(command: string): WorkCategory {
   const unwrapped = unwrapShellCommand(command);
+  // Antigravity reports MCP calls as `execute` steps that carry only this title.
+  if (/^MCP Tool \S+$/.test(unwrapped)) return 'mcpToolCall';
   if (!unwrapped || SHELL_CHAIN_RE.test(unwrapped)) return 'command';
   if (SIMPLE_SEARCH_CMD_RE.test(unwrapped)) return 'search';
   if (SIMPLE_LIST_CMD_RE.test(unwrapped)) {
@@ -277,6 +323,8 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
       if (AGENT_TOOLS.has(normalized)) return 'subAgentActivity';
       if (PLAN_TOOLS.has(normalized)) return 'todoList';
       if (COMMAND_TOOLS.has(normalized)) return 'command';
+      if (isTitledFileRead(item.tool.trim(), item.args)) return 'read';
+      if (titledFileWrite(item.tool, item.args)) return 'fileChange';
       return 'other';
     }
     default:
@@ -320,7 +368,7 @@ export function extractWorkItemFileTarget(
   if (item.kind === 'tool_call') {
     const category = classifyWorkItem(item);
     if (category !== 'read' && category !== 'fileChange') return null;
-    const obj = parseToolArgsObject(item.args);
+    const obj = parseToolArgsObject(item.args) ?? (category === 'fileChange' ? { path: titledFileWrite(item.tool, item.args)?.path ?? editArgsPath(item.args) } : null);
     if (!obj) return null;
     const candidate =
       obj.file_path ??
@@ -329,7 +377,8 @@ export function extractWorkItemFileTarget(
       obj.TargetFile ??
       obj.AbsolutePath ??
       obj.notebook_path ??
-      obj.path;
+      obj.path ??
+      obj.Path;
     if (typeof candidate !== 'string' || !candidate.trim()) return null;
     const clean = candidate.trim();
     return { path: clean, label: summarizeDisplayPath(clean), openable: true };
@@ -435,7 +484,7 @@ function isItemDeclined(item: WorkerTimelineItem): boolean {
   return 'status' in item && item.status === 'declined';
 }
 
-function latestCallPreview(items: readonly WorkerTimelineItem[]): string | null {
+export function latestCallPreview(items: readonly WorkerTimelineItem[]): string | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i]!;
     if (item.kind === 'command') {
@@ -689,42 +738,70 @@ const EXPLORATION_CATEGORIES = new Set<WorkCategory>(['reasoning', 'read', 'sear
  * Failed or declined steps stay standalone so a collapsed group never hides a failure.
  */
 export function isExplorationItem(item: WorkerTimelineItem): boolean {
-  if (item.kind !== 'reasoning' && item.kind !== 'command' && item.kind !== 'tool_call') return false;
-  if (isItemFailed(item) || isItemDeclined(item)) return false;
+  return foldRole(item) === 'explore';
+}
+
+/** Commands and tool calls that fold once several follow each other; failures never do. */
+const ACTION_CATEGORIES = new Set<WorkCategory>(['command', 'mcpToolCall', 'other']);
+const MIN_FOLDED_ACTIONS = 2;
+
+function foldRole(item: WorkerTimelineItem): 'explore' | 'action' | null {
+  if (item.kind !== 'reasoning' && item.kind !== 'command' && item.kind !== 'tool_call') return null;
+  if (isItemFailed(item) || isItemDeclined(item)) return null;
   const category = classifyWorkItem(item);
-  return category !== null && EXPLORATION_CATEGORIES.has(category);
+  if (category === null) return null;
+  return EXPLORATION_CATEGORIES.has(category) ? 'explore' : ACTION_CATEGORIES.has(category) ? 'action' : null;
 }
 
 /**
- * Collapses consecutive pure-exploration steps into one group, even a single read or search. A run
- * holding only reasoning stays a plain row. `standalone` items (Workstream cards) never fold.
+ * Collapses consecutive quiet steps into one group. Exploration folds even as a single read or search;
+ * a lone command or tool call keeps its own row, and two or more fold together with the exploration
+ * around them. A run holding only reasoning stays plain rows. `standalone` items (Workstream cards) never fold.
  */
 export function groupTimelineItems(
   items: readonly WorkerTimelineItem[],
   standalone?: (item: WorkerTimelineItem) => boolean,
 ): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
-  let run: WorkerTimelineItem[] = [];
+  let run: Array<{ item: WorkerTimelineItem; action: boolean }> = [];
+  const pushGroup = (members: WorkerTimelineItem[]) => {
+    if (members.length === 0) return;
+    if (members.every((item) => item.kind === 'reasoning')) {
+      for (const item of members) blocks.push({ type: 'item', item });
+      return;
+    }
+    const starts = members.map((item) => item.startedAt).filter((v): v is number => typeof v === 'number');
+    const ends = members.map((item) => item.completedAt).filter((v): v is number => typeof v === 'number');
+    const running = members.some(isItemRunning);
+    blocks.push({
+      type: 'group',
+      id: `group:${members[0]!.id}`,
+      items: members,
+      running,
+      durationMs: starts.length && ends.length && !running ? Math.max(0, Math.max(...ends) - Math.min(...starts)) : null,
+    });
+  };
   const flush = () => {
-    if (run.length === 0) return;
-    if (run.every((item) => item.kind === 'reasoning')) {
-      for (const item of run) blocks.push({ type: 'item', item });
+    if (run.filter((step) => step.action).length >= MIN_FOLDED_ACTIONS) {
+      pushGroup(run.map((step) => step.item));
     } else {
-      const starts = run.map((item) => item.startedAt).filter((v): v is number => typeof v === 'number');
-      const ends = run.map((item) => item.completedAt).filter((v): v is number => typeof v === 'number');
-      const running = run.some(isItemRunning);
-      blocks.push({
-        type: 'group',
-        id: `group:${run[0]!.id}`,
-        items: run,
-        running,
-        durationMs: starts.length && ends.length && !running ? Math.max(0, Math.max(...ends) - Math.min(...starts)) : null,
-      });
+      let explored: WorkerTimelineItem[] = [];
+      for (const step of run) {
+        if (!step.action) {
+          explored.push(step.item);
+          continue;
+        }
+        pushGroup(explored);
+        explored = [];
+        blocks.push({ type: 'item', item: step.item });
+      }
+      pushGroup(explored);
     }
     run = [];
   };
   for (const item of items) {
-    if (isExplorationItem(item) && !standalone?.(item)) run.push(item);
+    const role = standalone?.(item) ? null : foldRole(item);
+    if (role) run.push({ item, action: role === 'action' });
     else {
       flush();
       blocks.push({ type: 'item', item });
@@ -742,20 +819,35 @@ const EXPLORE_NOUNS: Partial<Record<WorkCategory, [string, string]>> = {
   webSearch: ['web search', 'web searches'],
 };
 
-/** Factory exploration summary: bold `Explored` prefix plus counts, e.g. `7 searches and thought 1 time`. */
+/**
+ * Group summary, a bold verb plus counts: `Explored 7 searches and thought 1 time`, or
+ * `Ran 5 commands and 2 tool calls, explored 3 files` once the group holds real actions.
+ */
 export function summarizeExploration(
   items: readonly WorkerTimelineItem[],
   options: { live?: boolean } = {},
 ): { prefix: string; rest: string } {
   const counts = new Map<WorkCategory, number>();
   let thoughts = 0;
+  let commands = 0;
+  let tools = 0;
   for (const item of items) {
     const category = classifyWorkItem(item);
     if (category === 'reasoning') thoughts += 1;
+    else if (category === 'command') commands += 1;
+    else if (category && ACTION_CATEGORIES.has(category)) tools += 1;
     else if (category && EXPLORE_NOUNS[category]) counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   const parts = [...counts].map(([category, n]) => plural(n, ...EXPLORE_NOUNS[category]!));
   const live = options.live === true;
+  if (commands + tools > 0) {
+    const ran = commands > 0
+      ? [plural(commands, 'command', 'commands'), ...(tools > 0 ? [plural(tools, 'tool call', 'tool calls')] : [])].join(' and ')
+      : plural(tools, 'tool', 'tools');
+    const explored = parts.length > 0 ? `, explored ${parts.join(', ')}` : '';
+    const thought = thoughts > 0 ? `${explored ? ' and' : ','} thought ${plural(thoughts, 'time', 'times')}` : '';
+    return { prefix: commands > 0 ? (live ? 'Running' : 'Ran') : live ? 'Calling' : 'Called', rest: ran + explored + thought };
+  }
   if (parts.length === 0) {
     return { prefix: live ? 'Thinking' : 'Thought', rest: thoughts > 1 ? plural(thoughts, 'time', 'times') : '' };
   }
@@ -773,6 +865,8 @@ export interface ExploreLineDescriptor {
   suffix: string;
   /** Workspace file the target opens, when it names one. */
   openPath: string | null;
+  /** First line that was read (1-based), when it names one. */
+  openLine?: number;
   title: string;
 }
 
@@ -818,9 +912,26 @@ function quotePattern(pattern: string, max = 32): string {
   return `"${one.length <= max ? one : `${one.slice(0, max)}…`}"`;
 }
 
+/**
+ * Path as a log line shows it: relative inside the working directory; a long outside path keeps its
+ * tail, the part that tells files apart. Without a working directory the path stays as reported.
+ */
+export function displayPathIn(filePath: string, cwd: string | null | undefined): string {
+  if (!cwd) return filePath;
+  const slashed = (value: string) => value.replace(/\\/g, '/').replace(/^\/(?=[a-z]:)/i, '');
+  const root = slashed(cwd).replace(/\/+$/, '');
+  const target = slashed(filePath);
+  if (!root) return filePath;
+  const fold = (value: string) => (/^[a-z]:/i.test(root) ? value.toLowerCase() : value);
+  if (fold(target).replace(/\/+$/, '') === fold(root)) return '.';
+  if (fold(target).startsWith(`${fold(root)}/`)) return target.slice(root.length + 1);
+  return /^(?:[a-z]:|\/)/i.test(target) ? summarizeDisplayPath(filePath, 72) : filePath;
+}
+
 /** Factory child line inside an `Explored` group: `Read <path>`, `Grepped for "x" in <path>`, `Listed <dir>`. */
 export function describeExploreLine(
   item: Extract<WorkerTimelineItem, { kind: 'command' | 'tool_call' }>,
+  cwd?: string | null,
 ): ExploreLineDescriptor | null {
   const category = classifyWorkItem(item);
   if (category !== 'read' && category !== 'search' && category !== 'listFiles' && category !== 'webSearch') return null;
@@ -836,9 +947,15 @@ export function describeExploreLine(
     const limit = numberArg(obj, 'limit');
     if (offset !== null) extras.push(`offset: ${offset}`);
     if (limit !== null) extras.push(`limit: ${limit}`);
+    const startLine = numberArg(obj, 'StartLine');
+    const endLine = numberArg(obj, 'EndLine');
+    if (startLine !== null && endLine !== null) extras.push(`lines ${startLine}-${endLine}`);
+    const sedLine = item.kind === 'command' ? /^sed\s.*?(?:^|\s)['"]?(\d+)(?:,(?:\d+|\$))?p['"]?(?:\s|$)/.exec(unwrapped)?.[1] : undefined;
+    const openLine = startLine ?? offset ?? (sedLine ? Number(sedLine) : null);
     return {
-      category, verb: live ? 'Reading' : 'Read', target: path, suffix: extras.length ? `, ${extras.join(', ')}` : '',
-      openPath: path || null, title: item.kind === 'command' ? unwrapped : path,
+      category, verb: live ? 'Reading' : 'Read', target: displayPathIn(path, cwd), suffix: extras.length ? `, ${extras.join(', ')}` : '',
+      openPath: path || null, ...(openLine !== null && openLine > 0 ? { openLine: Math.floor(openLine) } : {}),
+      title: item.kind === 'command' ? unwrapped : path,
     };
   }
   if (category === 'search') {
@@ -851,7 +968,7 @@ export function describeExploreLine(
     return {
       category, verb: live ? 'Grepping for' : 'Grepped for',
       target: parsed ? quotePattern(parsed.pattern) : collapsePreview(firstLine(raw), 80),
-      suffix: parsed?.path ? ` in ${parsed.path}` : '', openPath: null,
+      suffix: parsed?.path ? ` in ${displayPathIn(parsed.path, cwd)}` : '', openPath: null,
       title: item.kind === 'command' ? unwrapped : formatLazyToolArgs(item.args),
     };
   }
@@ -860,7 +977,7 @@ export function describeExploreLine(
     if (!dir && item.kind === 'command') {
       dir = tokenizeSimpleShell(unwrapped).slice(1).map(stripQuotes).find((token) => !token.startsWith('-')) ?? '.';
     }
-    return { category, verb: live ? 'Listing' : 'Listed', target: dir ?? raw, suffix: '', openPath: null, title: raw };
+    return { category, verb: live ? 'Listing' : 'Listed', target: dir ? displayPathIn(dir, cwd) : raw, suffix: '', openPath: null, title: raw };
   }
   const fetch = item.kind === 'tool_call' && item.tool.toLowerCase().includes('fetch');
   return {
@@ -949,25 +1066,28 @@ export function extractFileEdits(item: WorkerTimelineItem): FileEditInfo[] {
     const files = splitApplyPatch(patchText);
     if (files.length) return files;
   }
-  const path = stringArg(obj, 'file_path', 'filePath', 'path', 'target_file', 'TargetFile', 'notebook_path', 'AbsolutePath') ?? '';
+  const titled = titledFileWrite(item.tool, item.args);
+  const path = titled?.path ?? stringArg(obj, 'file_path', 'filePath', 'path', 'target_file', 'TargetFile', 'notebook_path', 'AbsolutePath') ?? (obj ? null : editArgsPath(item.args)) ?? '';
   const command = stringArg(obj, 'command');
-  let change: FileEditInfo['change'] = WRITE_TOOL_NAMES.has(tool) || command === 'create'
+  let change: FileEditInfo['change'] = WRITE_TOOL_NAMES.has(tool) || command === 'create' || titled?.whole
     ? 'add'
     : DELETE_TOOL_NAMES.has(tool) ? 'delete' : 'update';
   let diff: string | null = null;
   if (change === 'add') {
-    const content = ['content', 'file_text', 'contents', 'text', 'CodeContent']
+    const content = ['content', 'file_text', 'contents', 'text', 'CodeContent', 'Content']
       .map((key) => obj?.[key])
       .find((value): value is string => typeof value === 'string') ?? null;
     diff = content !== null ? synthesizeAddedFileDiff(content) : null;
   } else if (change === 'update') {
-    const edits = Array.isArray(obj?.edits) ? (obj!.edits as unknown[]) : null;
+    const edits = Array.isArray(obj?.edits) ? (obj!.edits as unknown[])
+      : titled && obj ? (Array.isArray(obj.Edits) ? (obj.Edits as unknown[]) : [obj])
+        : null;
     if (edits) {
       const hunks = edits
         .map((edit) => (edit && typeof edit === 'object' ? (edit as Record<string, unknown>) : null))
         .map((edit) => {
-          const oldVal = edit?.old_string ?? edit?.oldText ?? edit?.old_str;
-          const newVal = edit?.new_string ?? edit?.newText ?? edit?.new_str;
+          const oldVal = edit?.old_string ?? edit?.oldString ?? edit?.oldText ?? edit?.old_str ?? edit?.Target;
+          const newVal = edit?.new_string ?? edit?.newString ?? edit?.newText ?? edit?.new_str ?? edit?.Replacement;
           return typeof oldVal === 'string' && typeof newVal === 'string' ? synthesizeReplacementDiff(oldVal, newVal) : null;
         })
         .filter((hunk): hunk is string => Boolean(hunk));
@@ -1222,6 +1342,7 @@ export function extractInlineDiffFromText(text: string): string | null {
   }
   const pairs: Array<[unknown, unknown]> = [
     [obj.old_string, obj.new_string],
+    [obj.oldString, obj.newString],
     [obj.old_str, obj.new_str],
     [obj.oldText, obj.newText],
   ];

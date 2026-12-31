@@ -23,7 +23,7 @@ import {
   permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
   type AgentPermissionState, type ClaudePermissionPlan, type EffectivePermissionState, type PermissionExecutionScope,
 } from '../../orchestration/agent-permissions.js';
-import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import { DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, isShellPermissionTool } from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
@@ -37,6 +37,7 @@ import {
   JsonlRpcWriteError,
   type JsonlRecord,
 } from '../jsonl-rpc.js';
+import { parseClaudeCommands, scanClaudeDiskSkills } from './claude-skills.js';
 import {
   asArray,
   asNonEmptyText,
@@ -73,6 +74,8 @@ import {
 
 const OUTPUT_LIMIT = 512 * 1024;
 const MAX_TOOL_JSON_BUF = 256 * 1024;
+/** Upper bound on Turn 1 waiting for a deferred optional MCP warmup started in `open()`. */
+const OPTIONAL_MCP_TURN_WAIT_MS = 500;
 const STEER_HOOK = 'aha-turn-steer';
 const INTERRUPT_CANCEL_QUEUED_CAPABILITY = 'interrupt_cancel_queued_v1';
 const ABORTED_TERMINAL_REASONS = new Set(['aborted_streaming', 'aborted_tools']);
@@ -128,7 +131,13 @@ export interface ClaudeDriverOptions {
   policy?: AgentSessionPolicy;
   /** Initial 5-choice state passed at launch; wins over `policy`. */
   permission?: AgentPermissionState;
-  /** Absent means `sandboxed-worker`: never Claude's bypass mode, the host answers instead. */
+  /**
+   * Execution scope for this driver instance. Absent defaults to `'sandboxed-worker'`: never
+   * Claude's bypass mode (the host answers instead) and skips disk skill traversal.
+   * Security invariant: direct desktop sessions MUST pass `executionScope: 'direct'` here at
+   * construction; `open()` and `startTurn()` only narrow `direct -> sandboxed-worker` and never
+   * widen `'sandboxed-worker'` to `'direct'`.
+   */
   executionScope?: PermissionExecutionScope;
   /** How long a written user message waits for Claude's first sign of work before counting as accepted. */
   acceptanceWindowMs?: number;
@@ -146,6 +155,8 @@ export interface ClaudeDriverOptions {
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
+  /** Optional disk skill scanner override (used by tests). */
+  scanDiskSkills?: typeof scanClaudeDiskSkills;
 }
 
 const AHA_MCP_FINAL_STATES = new Set(['connected', 'failed', 'needs-auth', 'disabled']);
@@ -216,9 +227,14 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private serverCapabilities = new Set<string>();
   private rawModels: unknown[] = [];
   private modelOptions: CodexModelOption[] = [];
+  private skillOptions: CodexSkillOption[] = [];
+  private readonly scanDiskSkills: typeof scanClaudeDiskSkills;
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
+  private optionalMcpWarmup: Promise<boolean> | null = null;
+  private optionalMcpWarmupAbort: AbortController | null = null;
+  private optionalMcpTurnWaited = false;
   /** Context window Claude Code reported in a result's `modelUsage`, once seen. */
   private contextWindow: number | null = null;
   private lastCallUsage: Record<string, number> | null = null;
@@ -236,6 +252,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   ) {
     if (options.ahaMcp) validateAhaMcpTools(options.ahaMcp);
     this.claudeSessionId = options.sessionId ?? null;
+    // Security invariant: defaults to `'sandboxed-worker'`; later calls may only narrow to
+    // `'sandboxed-worker'`, never widen from `'sandboxed-worker'` to `'direct'`.
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.requestedPermission = permissionStateFrom({ permission: options.permission, policy: options.policy ?? 'workspace-write' });
     const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, this.requestedPermission, this.scope);
@@ -249,6 +267,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.setupTimeoutMs = options.setupTimeoutMs ?? 60_000;
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
+    this.scanDiskSkills = options.scanDiskSkills ?? scanClaudeDiskSkills;
     this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
     this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, CLAUDE_CONTROL_ENVELOPE, {
@@ -280,10 +299,24 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
-  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
+  skills(): CodexSkillOption[] {
+    return this.skillOptions;
+  }
+
+  /**
+   * Initializes the Claude Code stream-json session.
+   *
+   * Security invariant for `executionScope`: this parameter may only narrow `this.scope`
+   * (`direct -> sandboxed-worker`) and MUST NEVER widen `'sandboxed-worker'` to `'direct'`.
+   * Direct desktop sessions must declare `executionScope: 'direct'` in the constructor options;
+   * otherwise both permissions and disk skill scanning stay restricted to `'sandboxed-worker'`.
+   */
+  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope, deferOptionalMcp }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
-    network?: boolean; developerInstructions?: string;
+    network?: boolean; developerInstructions?: string; deferOptionalMcp?: boolean;
   } & DriverPermissionInput): Promise<string> {
+    // Narrow-only security invariant: must run before initialize hooks and disk skill scanning so a
+    // narrowed worker never widens privileges or traverses disk skills.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.openCwd = cwd;
     this.opening = true;
@@ -308,6 +341,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       this.readCapabilities(init.capabilities);
       const initPermMode = asNonEmptyText(init.current_permission_mode);
       if (initPermMode) this.currentPermissionMode = initPermMode as ClaudePermissionMode;
+      // Headless Workstream/Swarm workers have no UI skill picker; skip synchronous disk traversal.
+      const diskSkills = this.scope === 'sandboxed-worker' ? [] : this.scanDiskSkills(cwd);
+      this.skillOptions = parseClaudeCommands(init.commands, diskSkills);
 
       const initModels = asArray(init.models);
       if (initModels.length > 0) {
@@ -349,12 +385,16 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       if (this.ahaMcp?.requiredTool) {
         await this.waitForAhaTool(this.ahaMcp.requiredTool);
       } else if (this.ahaMcp?.warmTool) {
-        this._optionalMcpReady = await this.waitForAhaTool(this.ahaMcp.warmTool, 5_000)
-          .then(() => true)
-          .catch((error) => {
-            console.warn('[claude] optional Aha MCP did not become ready before turn 1:', error instanceof Error ? error.message : String(error));
-            return false;
-          });
+        if (deferOptionalMcp === true) {
+          this.startDeferredOptionalMcpWarmup(this.ahaMcp.warmTool);
+        } else {
+          this._optionalMcpReady = await this.waitForAhaTool(this.ahaMcp.warmTool, 5_000)
+            .then(() => true)
+            .catch((error) => {
+              console.warn('[claude] optional Aha MCP did not become ready before turn 1:', error instanceof Error ? error.message : String(error));
+              return false;
+            });
+        }
       }
       while (this.pickedWhileStarting) {
         const picked = this.pickedWhileStarting;
@@ -434,20 +474,87 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   /** Claude connects MCP servers in the background; poll until Aha lists the tool or settles without it. */
-  private async waitForAhaTool(tool: string, timeoutMs = this.setupTimeoutMs): Promise<void> {
+  private async waitForAhaTool(tool: string, timeoutMs = this.setupTimeoutMs, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let state = 'missing';
     for (;;) {
+      if (!this.alive || this.disconnect.signal.aborted || signal?.aborted) break;
       const remaining = Math.max(1_000, deadline - Date.now());
       const status = asObject(await this.rpc.request('mcp_status', {}, { timeoutMs: Math.min(15_000, remaining) }));
       const aha = asArray(status.mcpServers).map(asObject).find((server) => server.name === 'aha');
       state = asNonEmptyText(aha?.status) ?? 'missing';
       const names = asArray(aha?.tools).map((entry) => (typeof entry === 'string' ? entry : asText(asObject(entry).name)));
       if (names.some((name) => name === tool || name === `mcp__aha__${tool}`)) return;
-      if (AHA_MCP_FINAL_STATES.has(state) || Date.now() >= deadline) break;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(10, deadline - Date.now()))));
+      if (AHA_MCP_FINAL_STATES.has(state) || Date.now() >= deadline || !this.alive || signal?.aborted) break;
+      await this.sleepUntilDisconnect(Math.min(250, Math.max(10, deadline - Date.now())), signal);
     }
     throw new Error(`Aha MCP did not expose ${tool} to Claude Code (${state})`);
+  }
+
+  private abortOptionalMcpWarmup(): void {
+    this.optionalMcpWarmupAbort?.abort();
+    this.optionalMcpWarmupAbort = null;
+  }
+
+  private startDeferredOptionalMcpWarmup(tool: string): void {
+    this.abortOptionalMcpWarmup();
+    this.optionalMcpTurnWaited = false;
+    const abort = new AbortController();
+    this.optionalMcpWarmupAbort = abort;
+    const warmup = this.waitForAhaTool(tool, 5_000, abort.signal)
+      .then(() => {
+        if (this.optionalMcpWarmup === warmup) this._optionalMcpReady = true;
+        return true;
+      })
+      .catch((error) => {
+        if (this.alive && !abort.signal.aborted) {
+          console.warn('[claude] optional Aha MCP did not become ready in background:', error instanceof Error ? error.message : String(error));
+        }
+        if (this.optionalMcpWarmup === warmup) this._optionalMcpReady = false;
+        return false;
+      })
+      .finally(() => {
+        if (this.optionalMcpWarmup === warmup) this.optionalMcpWarmup = null;
+        if (this.optionalMcpWarmupAbort === abort) this.optionalMcpWarmupAbort = null;
+      });
+    this.optionalMcpWarmup = warmup;
+  }
+
+  private sleepUntilDisconnect(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.disconnect.signal.aborted || signal?.aborted || !this.alive || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.disconnect.signal.removeEventListener('abort', done);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      this.disconnect.signal.addEventListener('abort', done, { once: true });
+      signal?.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  private waitBoundedForOptionalMcp(warmup: Promise<boolean>, maxMs: number): Promise<void> {
+    if (this.disconnect.signal.aborted || !this.alive) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.disconnect.signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, maxMs);
+      timer.unref?.();
+      this.disconnect.signal.addEventListener('abort', finish, { once: true });
+      void warmup.then(finish, finish);
+    });
   }
 
   /** How this session's role answers an Aha tool call; null for every other tool. */
@@ -462,6 +569,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
+    // Narrow-only security invariant: a turn may narrow to `'sandboxed-worker'`, never widen.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     return this.dispatchTurn({ turnKey, prompt, effort, model, policy, ...(permission ? { permission } : {}), attachments, command: null });
   }
@@ -552,6 +660,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.abortOptionalMcpWarmup();
     this.active?.steer?.settle('会话已关闭，引导未发送');
     this.stopPromise = (async () => {
       if (interrupt && this.active && !this.disconnected) {
@@ -598,6 +707,15 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     attachments: readonly AgentTurnAttachment[];
     command: 'compact' | null;
   }): Promise<TurnDelivery> {
+    if (!this.alive || !this.claudeSessionId || this.active) {
+      return { status: 'not_accepted', reason: 'Claude Code 会话已关闭或正忙' };
+    }
+    if (input.command === null && this.optionalMcpWarmup && !this.optionalMcpTurnWaited) {
+      this.optionalMcpTurnWaited = true;
+      await this.waitBoundedForOptionalMcp(this.optionalMcpWarmup, OPTIONAL_MCP_TURN_WAIT_MS);
+    }
+    // Stop background MCP polling once Turn 1 is ready to dispatch so it never competes with turn traffic.
+    if (input.command === null) this.abortOptionalMcpWarmup();
     if (!this.alive || !this.claudeSessionId || this.active) {
       return { status: 'not_accepted', reason: 'Claude Code 会话已关闭或正忙' };
     }
@@ -1737,6 +1855,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private transportLost(reason: string, exitCode: number | null = null): void {
     if (this.disconnected) return;
     this.disconnected = true;
+    this.abortOptionalMcpWarmup();
     this.disconnect.abort();
     for (const controller of this.pendingControls.values()) controller.abort();
     this.pendingControls.clear();

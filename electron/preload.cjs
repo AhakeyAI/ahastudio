@@ -173,6 +173,8 @@ const api = {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),
     taskKindUsage: (kind) => ipcRenderer.invoke('settings:task-kind-usage', kind),
+    listSkills: (opts) => ipcRenderer.invoke('settings:list-skills', opts),
+    pickSkillDir: (opts) => ipcRenderer.invoke('settings:pick-skill-dir', opts),
     onChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('settings:orchestration-changed', listener);
@@ -300,6 +302,41 @@ const api = {
     maintain: (action) => ipcRenderer.invoke('profile-search:maintain', action),
   },
 
+  forge: {
+    hostStatus: (opts) => ipcRenderer.invoke('forge:host-status', opts),
+    saveToken: (opts) => ipcRenderer.invoke('forge:save-token', opts),
+    deleteToken: (opts) => ipcRenderer.invoke('forge:delete-token', opts),
+    branchStatus: (opts) => ipcRenderer.invoke('forge:branch-status', opts),
+    pullRequests: (query) => ipcRenderer.invoke('forge:pull-requests', query),
+    pullRequest: (ref) => ipcRenderer.invoke('forge:pull-request', ref),
+    pullRequestFiles: (ref) => ipcRenderer.invoke('forge:pull-request-files', ref),
+    links: (opts) => ipcRenderer.invoke('forge:links', opts),
+    link: (opts) => ipcRenderer.invoke('forge:link', opts),
+    unlink: (opts) => ipcRenderer.invoke('forge:unlink', opts),
+    places: (opts) => ipcRenderer.invoke('forge:places', opts),
+    fixPrompt: (request) => ipcRenderer.invoke('forge:fix-prompt', request),
+    pushState: (opts) => ipcRenderer.invoke('forge:push-state', opts),
+    pushFixes: (opts) => ipcRenderer.invoke('forge:push-fixes', opts),
+    openCheckout: (opts) => ipcRenderer.invoke('forge:open-checkout', opts),
+    repositories: (opts) => ipcRenderer.invoke('forge:repositories', opts),
+    issues: (query) => ipcRenderer.invoke('forge:issues', query),
+    issue: (ref) => ipcRenderer.invoke('forge:issue', ref),
+    issuePrompt: (request) => ipcRenderer.invoke('forge:issue-prompt', request),
+    openIssueCheckout: (opts) => ipcRenderer.invoke('forge:open-issue-checkout', opts),
+    takeIssue: (opts) => ipcRenderer.invoke('forge:take-issue', opts),
+    issueOwners: (ref) => ipcRenderer.invoke('forge:issue-owners', ref),
+    importIssues: (opts) => ipcRenderer.invoke('forge:import-issues', opts),
+    onLinksChanged: (cb) => {
+      const listener = (_event, links) => cb(links);
+      ipcRenderer.on('forge:links-changed', listener);
+      return () => ipcRenderer.removeListener('forge:links-changed', listener);
+    },
+    onCredentialsChanged: (cb) => {
+      const listener = () => cb();
+      ipcRenderer.on('forge:credentials-changed', listener);
+      return () => ipcRenderer.removeListener('forge:credentials-changed', listener);
+    },
+  },
   profileBackup: {
     create: () => ipcRenderer.invoke('profile-backup:create'),
     list: () => ipcRenderer.invoke('profile-backup:list'),
@@ -436,6 +473,11 @@ const api = {
     create: (opts) => ipcRenderer.invoke('widgets:create', opts),
     remove: (opts) => ipcRenderer.invoke('widgets:remove', opts),
     setNetwork: (opts) => ipcRenderer.invoke('widgets:set-network', opts),
+    promote: (opts) => ipcRenderer.invoke('widgets:promote', opts),
+    setPinned: (opts) => ipcRenderer.invoke('widgets:set-pinned', opts),
+    setWorkspaceRead: (opts) => ipcRenderer.invoke('widgets:set-workspace-read', opts),
+    workspace: (opts) => ipcRenderer.invoke('widgets:workspace', opts),
+    workspaceDoc: (opts) => ipcRenderer.invoke('widgets:workspace-doc', opts),
     open: (opts) => ipcRenderer.invoke('widgets:open', opts),
     update: (opts) => ipcRenderer.invoke('widgets:update', opts),
     close: (opts) => ipcRenderer.invoke('widgets:close', opts),
@@ -477,6 +519,7 @@ const api = {
     askPage: (opts) => ipcRenderer.invoke('workstream:ask-page', opts),
     agentTimeline: (opts) => ipcRenderer.invoke('workstream:agent-timeline', opts),
     createWorkstream: (opts) => ipcRenderer.invoke('workstream:create', opts),
+    skillStatus: (opts) => ipcRenderer.invoke('workstream:skill-status', opts),
     renameWorkstream: (opts) => ipcRenderer.invoke('workstream:rename', opts),
     archiveWorkstream: (opts) => ipcRenderer.invoke('workstream:archive', opts),
     restoreWorkstream: (opts) => ipcRenderer.invoke('workstream:restore', opts),
@@ -493,10 +536,19 @@ const api = {
     handoffAgent: (opts) => ipcRenderer.invoke('workstream:handoff-agent', opts),
     answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
     respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
+    deliveryReview: (opts) => ipcRenderer.invoke('workstream:delivery-review', opts),
+    deliver: (opts) => ipcRenderer.invoke('workstream:deliver', opts),
+    undoDelivery: (opts) => ipcRenderer.invoke('workstream:undo-delivery', opts),
+    requestTargetUpdate: (opts) => ipcRenderer.invoke('workstream:request-target-update', opts),
+    setNetwork: (opts) => ipcRenderer.invoke('workstream:set-network', opts),
+    trustedCommands: (opts) => ipcRenderer.invoke('workstream:trusted-commands', opts),
+    forgetTrustedCommand: (opts) => ipcRenderer.invoke('workstream:forget-trusted-command', opts),
     acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),
     rolloverOrchestrator: (opts) => ipcRenderer.invoke('workstream:rollover-orchestrator', opts),
     agentModels: (opts) => ipcRenderer.invoke('workstream:agent-models', opts),
     setAgentModel: (opts) => ipcRenderer.invoke('workstream:set-agent-model', opts),
+    setTaskSkill: (opts) => ipcRenderer.invoke('workstream:set-task-skill', opts),
+    listSkills: (opts) => ipcRenderer.invoke('workstream:list-skills', opts),
     objective: (opts) => ipcRenderer.invoke('workstream:objective', opts),
     setObjective: (opts) => ipcRenderer.invoke('workstream:set-objective', opts),
     objectiveAction: (opts) => ipcRenderer.invoke('workstream:objective-action', opts),
@@ -572,6 +624,7 @@ const api = {
     skills: (opts) => ipcRenderer.invoke('agent-sessions:skills', opts),
     setSkillEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-skill-enabled', opts),
     plugins: (opts) => ipcRenderer.invoke('agent-sessions:plugins', opts),
+    setPluginEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-plugin-enabled', opts),
     searchFiles: (opts) => ipcRenderer.invoke('agent-sessions:search-files', opts),
     attachImage: (opts) => ipcRenderer.invoke('agent-sessions:attach-image', opts),
     attachFile: (opts) => ipcRenderer.invoke('agent-sessions:attach-file', opts),

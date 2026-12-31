@@ -1,58 +1,39 @@
-import { X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { isSettingsSection } from '../lib/settings-sections';
 import type { SettingsSection } from '../types';
-import { SETTINGS_SECTIONS } from '../lib/settings-sections';
-import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
-import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
-import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
-import { SettingsAppInfo } from './SettingsAppInfo';
-import { TerminalSettingsPanel } from './TerminalSettingsPanel';
-import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
+import { SettingsContent, type SettingsTarget } from './settings/SettingsContent';
+import { SettingsNav } from './settings/SettingsNav';
 import './settings-window.css';
-
-export { SETTINGS_SECTIONS };
 
 function initialSection(): SettingsSection {
   const focus = new URLSearchParams(window.location.search).get('focus');
-  return SETTINGS_SECTIONS.some((section) => section.id === focus) ? focus as SettingsSection : 'appearance';
+  return isSettingsSection(focus) ? focus : 'appearance';
 }
 
+/** Settings in their own OS window; its native title bar carries the name and the close button. */
 export function SettingsWindow() {
-  const [activeSection, setActiveSection] = useState<SettingsSection>(initialSection);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [target, setTarget] = useState<SettingsTarget | null>(null);
 
-  useEffect(() => window.vibeMeet.settingsWindow.onFocusSection(setActiveSection), []);
+  const select = (next: SettingsSection) => {
+    setTarget(null);
+    setSection(next);
+  };
+  useEffect(() => window.vibeMeet.settingsWindow.onFocusSection(select), []);
 
   return (
     <div className="settings-window">
-      <header className="settings-window-header">
-        <h1>设置</h1>
-        <button type="button" className="settings-icon-button" onClick={() => void window.vibeMeet.settingsWindow.close()} aria-label="关闭设置">
-          <X size={17} />
-        </button>
-      </header>
-      <div className="settings-window-body">
-        <nav className="settings-nav" aria-label="设置分区">
-          {SETTINGS_SECTIONS.map((section) => (
-            <button
-              key={section.id}
-              type="button"
-              className={activeSection === section.id ? 'is-active' : undefined}
-              aria-current={activeSection === section.id ? 'page' : undefined}
-              onClick={() => setActiveSection(section.id)}
-            >
-              {section.label}
-            </button>
-          ))}
-          <SettingsAppInfo onOpenUpdates={() => setActiveSection('updates')} />
-        </nav>
-        <main className="settings-content">
-          {activeSection === 'appearance' && <AppearanceSettingsPanel />}
-          {activeSection === 'terminal' && <TerminalSettingsPanel />}
-          {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
-          {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
-          {activeSection === 'updates' && <AppUpdateSettingsPanel />}
-        </main>
-      </div>
+      <SettingsNav
+        section={section}
+        onSelect={select}
+        onOpenEntry={(entry) => {
+          setTarget({ section: entry.section, settingId: entry.settingId, nonce: Date.now() });
+          setSection(entry.section);
+        }}
+        searchRef={searchRef}
+      />
+      <SettingsContent section={section} onSectionChange={select} target={target} />
     </div>
   );
 }
