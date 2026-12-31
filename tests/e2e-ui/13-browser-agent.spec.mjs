@@ -123,8 +123,11 @@ spec(
     await address.press('Enter');
     await page.locator('.ab-tab').getByText('本地预览').waitFor();
     const original = async (code = "document.getElementById('title').value") =>
-      electronApp.evaluate(async ({ webContents }, { site, code }) => {
-        const guest = webContents.getAllWebContents().find((w) => w.getURL() === site + '/');
+      electronApp.evaluate(async ({ webContents, BrowserWindow }, { site, code }) => {
+        // The isolated copy on top has the same address.
+        const pages = webContents.getAllWebContents().filter((w) => w.getURL() === site + '/');
+        const shown = BrowserWindow.getAllWindows()[0].contentView.children.at(-1)?.webContents;
+        const guest = pages.length > 1 ? pages.find((w) => w !== shown) : pages[0];
         return guest && guest.executeJavaScript(code);
       }, { site, code });
     await electronApp.evaluate(
@@ -241,8 +244,8 @@ spec(
     // Saving a file reloads the person's own page too, before and during a check.
     await ask('原页面刷新期间读取，等我停止。');
     await page.getByText(/读取页面 · /).waitFor();
-    await original('location.reload()');
-    await waitFor('the original page reloaded', async () => (await original()) === '');
+    await original("document.title='刷新前';setTimeout(()=>location.reload(),50);void 0");
+    await waitFor('the original page reloaded', async () => (await original('document.title')) === '本地预览' && (await original()) === '');
     await page.waitForTimeout(900);
     assert.equal(await btn('停止验证').count(), 1);
     await shot('06-reloaded');
