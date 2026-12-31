@@ -112,13 +112,22 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `electron/widgets/` (sandboxed page and CSP, script bridge, state operations, versions, open windows, tool set and guide)
   - `src/lib/widget-bridge.ts` (frame message validation and state ordering)
 
+## 9. AutoSaddler (`https://github.com/microsoft/AutoSaddler`)
+
+- **License:** MIT License
+- **Copyright:** Copyright (c) 2026
+- **Ported / adapted files in this repository:**
+  - `scripts/workstream-eval/optimizer/{records,component-map,policies,run-store,evaluations,sessions,components,orchestrator}.mjs` (the V3 optimization loop: content-addressed candidates, epoch-shuffled training batches, strict-improvement gate, development ranking, resumable event log, retried agent sessions and deferred reflection, ported to JavaScript from AutoSaddler `cdaab12` `src/autosaddler/v3/{core,harness,storage,foundation,components,orchestrator,methods}/**`)
+  - `tests/helpers/fake-optimizer.mjs` (adapted from `src/autosaddler/v3/plugins/fake.py` and `providers/fake.py`)
+  - `tests/fixtures/autosaddler/*.json` (recorded event logs from `tests/v3/regression/golden/`, unchanged except for whitespace)
+
 ---
 
 ## License Texts
 
-### MIT License (Orca / Microsoft / T3 Code / Pi)
+### MIT License (Orca / Microsoft / T3 Code / Pi / AutoSaddler)
 
-Applies to the Orca, Visual Studio Code, ONNX Runtime Web, Silero VAD, T3 Code, and Pi components listed above (with the respective upstream Copyright notices).
+Applies to the Orca, Visual Studio Code, ONNX Runtime Web, Silero VAD, T3 Code, Pi, and AutoSaddler components listed above (with the respective upstream Copyright notices).
 
 ```text
 MIT License
