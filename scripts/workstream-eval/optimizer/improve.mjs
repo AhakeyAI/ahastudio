@@ -1,7 +1,7 @@
 // Looks for a better version of one playbook with AutoSaddler's loop: run training scenarios, let an agent explain the
 // failures and propose one change, keep it only if it scores higher, repeat. The result is a proposal: nothing here
 // touches the template, and the scenarios marked held out are left for judging the result afterwards.
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256 } from '../playbooks.mjs';
 import { diffBlock, esc, percent, STYLE } from '../html.mjs';
@@ -78,6 +78,7 @@ export async function improvePlaybook({ dir, playbook, train, development, setti
 
 /** Two runs writing one event log would corrupt it. A lock whose process is gone was left by a crash. */
 function lock(dir) {
+  mkdirSync(dir, { recursive: true });
   const file = join(dir, 'lock');
   if (existsSync(file)) {
     const pid = Number(readFileSync(file, 'utf8'));

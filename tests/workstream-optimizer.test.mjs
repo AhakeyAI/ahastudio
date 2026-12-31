@@ -76,7 +76,7 @@ function search(dir, { propose = () => HELPS, passes = (playbook) => playbook.in
 }
 
 test('finds the planted improvement, measures it twice, and reports it as a proposal', async (t) => {
-  const dir = scratch(t);
+  const dir = join(scratch(t), 'new', 'search');
   const { run, sessions, ran } = search(dir);
   const { summary, improvedFile } = await run();
   assert.equal(readFileSync(improvedFile, 'utf8'), HELPS);
