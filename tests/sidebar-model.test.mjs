@@ -237,3 +237,22 @@ test('sidebar regression F10: write* persistence helpers swallow storage quota e
   assert.doesNotThrow(() => layout.writeWorkstreamsCollapsed(throwingStorage, true));
   assert.doesNotThrow(() => layout.writeSidebarGrouping(throwingStorage, 'project'));
 });
+
+test('sidebar E2E DOM & ARIA contracts: no nested buttons in role=button and required selectors present', () => {
+  const folderHeader = readFileSync(new URL('../src/components/sidebar/SidebarProjectFolderHeader.tsx', import.meta.url), 'utf8');
+  const rowSource = readFileSync(new URL('../src/components/sidebar/SidebarRow.tsx', import.meta.url), 'utf8');
+
+  // Interactive child buttons must stay siblings of the main row button (never nested inside role="button")
+  // so Playwright getByRole('button', { name: '在 X 新建对话' }) matches exactly one element.
+  assert.doesNotMatch(folderHeader, /role="button"/);
+  assert.match(folderHeader, /className=\{`sb-folder-head terminal-directory-row/);
+  assert.match(folderHeader, /className="sb-folder-name terminal-directory-open"/);
+  assert.match(folderHeader, /<button[\s\S]*?className="sb-folder-main"/);
+
+  // Forge & keep-alive E2E specs locate conversation rows via .terminal-session-wrap and
+  // .terminal-directory-session (.is-two-line / .is-active).
+  assert.doesNotMatch(rowSource, /role="button"/);
+  assert.match(rowSource, /className=\{`sb-row-surface terminal-session-wrap/);
+  assert.match(rowSource, /sb-row-main terminal-directory-session/);
+  assert.match(rowSource, /is-card is-two-line/);
+});
