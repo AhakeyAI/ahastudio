@@ -6,7 +6,7 @@
 //
 //   npm run eval:workstream -- [--agent claude|codex|agy] [--runs 2] [--concurrency 3] [--only id,id]
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
-//                              [--keep] [--list] [--suite core|coverage|hard|telling|migration|all]
+//                              [--keep] [--list] [--suite core|coverage|hard|telling|migration|vulnerability|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
 //                              [--sandbox] [--regrade]
 //
@@ -45,6 +45,7 @@ import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, t
 import { openSandbox } from './workstream-eval/sandbox.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
 import { TELLING_SCENARIOS } from './workstream-eval/telling-scenarios.mjs';
+import { VULNERABILITY_SCENARIOS } from './workstream-eval/vulnerability-scenarios.mjs';
 import { runThread } from './workstream-eval/thread.mjs';
 import { improveCommand } from './workstream-eval/optimizer/command.mjs';
 
@@ -56,7 +57,7 @@ const option = (name, fallback) => {
 const repeated = (name) => args.flatMap((arg, index) => (arg === `--${name}` && args[index + 1] ? [args[index + 1]] : []));
 const flag = (name) => args.includes(`--${name}`);
 
-const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, migration: MIGRATION_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS, ...MIGRATION_SCENARIOS] };
+const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, migration: MIGRATION_SCENARIOS, vulnerability: VULNERABILITY_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS, ...MIGRATION_SCENARIOS, ...VULNERABILITY_SCENARIOS] };
 const suite = option('suite', 'core');
 if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Object.keys(SUITES).join(', ')}`);
 

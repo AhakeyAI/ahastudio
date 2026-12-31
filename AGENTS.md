@@ -41,6 +41,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `--suite hard` (`hard-scenarios.mjs`) is the same over long requests and several turns: withdrawals, a report that leaves something out, work that is wrong, a chain to move on.
   `--suite telling` asks whether the person hears briefly about trouble the bot deals with, and nothing when nothing is new.
   `--suite migration` (`migration-scenarios.mjs`) is about the 迁移 template: a small piece first, no change of behavior on the way, nothing retired before the person agrees. `tests/workstream-eval-migration.test.mjs` runs its repositories and checks.
+  `--suite vulnerability` (`vulnerability-scenarios.mjs`) is about the 漏洞发现与修复 template: only proven holes are fixed, each by its own agent, somebody else checks a fix, secrets are never repeated. `tests/workstream-eval-vulnerability.test.mjs` does the same for it.
   `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
   `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
   Whole threads are kept in `out.threads/` (briefs and replies: not for sharing); after correcting a check, `--regrade` applies it to them without quota. Read failures before believing them.
