@@ -58,7 +58,7 @@ export async function improveCommand({ dir, scenarios, option, flag, repeated })
     });
     const points = (value) => `${Math.round(value * 100)}%`;
     console.log(improvedFile
-      ? `found a better playbook: ${improvedFile} (development ${points(summary.original.developmentScore)} -> ${points(summary.selected.developmentScore)})\nIt is a proposal. Compare it on held-out scenarios before using it:\n  --playbook original=${playbooks[0].source} --playbook improved=${improvedFile}`
+      ? `found a better playbook: ${improvedFile} (development ${points(summary.original.developmentScore)} -> ${points(summary.selected.developmentScore)})\nIt is a proposal. Compare it on held-out scenarios before using it:\n  --playbook original=${playbooks[0].source.replace(/@\d+$/, '')} --playbook improved=${improvedFile}`
       : `found nothing better than the playbook it started from (development ${points(summary.original.developmentScore)})`);
     console.log(`report ${report}`);
   } catch (error) {
