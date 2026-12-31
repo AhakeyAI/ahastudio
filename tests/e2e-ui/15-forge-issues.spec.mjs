@@ -119,6 +119,7 @@ spawn('git', [service + '-pack', ${JSON.stringify(hub)}], { stdio: 'inherit' }).
   await native.nextOpenDialog({ filePaths: [repo] });
   await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await addFolderViaUi(page);
+  await page.locator('.terminal-directory-row.is-selected', { hasText: 'repo' }).waitFor();
   const composer = () => page.getByRole('textbox', { name: '消息', exact: true }).filter({ visible: true });
   await page.keyboard.press('ControlOrMeta+n');
   await composer().waitFor({ timeout: 30_000 });
