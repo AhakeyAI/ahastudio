@@ -47,6 +47,22 @@ export function anchoredTurnMinHeight(input: {
 }
 
 /**
+ * Decides the scrollTop to apply when a retained container becomes visible again (`display: none`
+ * cleared). A container following the live end must pin to the new maximum scrollTop instead of
+ * restoring a stale or zeroed bookmark; a free-scrolling reader keeps their saved offset.
+ */
+export function resolveRetainedRevealScrollTop(input: {
+  followEnd: boolean;
+  savedTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}): number {
+  const maxTop = Math.max(0, input.scrollHeight - input.clientHeight);
+  if (input.followEnd) return maxTop;
+  return Math.max(0, Math.min(maxTop, input.savedTop));
+}
+
+/**
  * How far to scroll after a row expands: enough to show what the composer hides, but never so
  * far that the row's own header leaves the top of the viewport.
  */

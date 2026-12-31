@@ -192,7 +192,12 @@ export function AgentSessionView({
     return () => observer.disconnect();
   }, []);
   const composerInset = dockHeight + DOCK_GAP;
-  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset });
+  const scroll = useTimelineScroll({
+    lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null,
+    composerInset,
+    hidden,
+    sessionKey: win.workerId ?? win.id,
+  });
   const { scrollToEnd } = scroll;
   useLayoutEffect(() => (!hidden || !scroll.following) && win.workerId
     ? timelineSnapshotStore.holdAnchor(win.workerId) : undefined, [hidden, scroll.following, win.workerId]);
@@ -867,7 +872,13 @@ export function AgentSessionView({
           )}
         </header>
 
-        <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
+        <div
+          className="asv-scroll"
+          ref={scroll.scrollerRef}
+          data-scroll-follow-end={scroll.following ? 'true' : undefined}
+          onScroll={scroll.onScroll}
+          onClickCapture={scroll.onClickCapture}
+        >
           <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: composerInset }}>
             {loading && !timeline && <div className="asv-empty">正在加载会话…</div>}
             {error && (

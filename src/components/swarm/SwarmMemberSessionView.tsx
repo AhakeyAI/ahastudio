@@ -229,7 +229,12 @@ export function SwarmMemberSessionView({
 
   const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
-  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null, composerInset: 12 });
+  const scroll = useTimelineScroll({
+    lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null,
+    composerInset: 12,
+    hidden: view === 'diff',
+    sessionKey: member?.id ?? workstreamAgent?.agent.id ?? null,
+  });
   const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
   const { timeline } = history;
 
@@ -584,7 +589,13 @@ export function SwarmMemberSessionView({
 
             {view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
               <>
-                <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
+                <div
+                  className="asv-scroll"
+                  ref={scroll.scrollerRef}
+                  data-scroll-follow-end={scroll.following ? 'true' : undefined}
+                  onScroll={scroll.onScroll}
+                  onClickCapture={scroll.onClickCapture}
+                >
                   <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: 24 }}>
                     {member && <div className="swarm-ms-brief"><b>任务简报</b><p>{postHeadline(member.brief, 600)}</p></div>}
                     {loading && !timeline && <div className="asv-empty">正在加载过程记录…</div>}

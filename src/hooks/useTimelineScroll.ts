@@ -34,7 +34,13 @@ export function useTimelineScroll(opts: {
   lastTurnKey: string | null;
   /** Height of the composer floating over the bottom of the scroller. */
   composerInset: number;
+  /** True while the tab is retained offscreen (`display: none`) so scroll resets are ignored. */
+  hidden?: boolean;
+  /** Stable identifier of the conversation shown; changing it resets scroll state to the end. */
+  sessionKey?: string | null;
 }): TimelineScroll {
+  const hidden = Boolean(opts.hidden);
+  const sessionKey = opts.sessionKey ?? null;
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const modeRef = useRef<TimelineScrollMode>('following-end');
@@ -42,6 +48,11 @@ export function useTimelineScroll(opts: {
   const disclosureRef = useRef<{ row: Element; at: number } | null>(null);
   const insetRef = useRef(opts.composerInset);
   insetRef.current = opts.composerInset;
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  // Suppresses synthetic scroll events (e.g. Chromium resetting scrollTop to 0 when display:none clears).
+  const restoringRevealRef = useRef(false);
+  const revealFrameRef = useRef<number | null>(null);
   const [following, setFollowing] = useState(true);
   const [anchoredTurnKey, setAnchoredTurnKey] = useState<string | null>(null);
   const [anchoredMinHeight, setAnchoredMinHeight] = useState(0);
@@ -51,14 +62,45 @@ export function useTimelineScroll(opts: {
     setFollowing(mode === 'following-end');
   }, []);
 
-  const pinToEnd = useCallback(() => {
+  const pinToEnd = useCallback((): boolean => {
     const scroller = scrollerRef.current;
-    if (!scroller) return;
+    if (!scroller || hiddenRef.current || scroller.clientHeight === 0) return false;
     const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     if (scroller.scrollTop !== maxTop) {
       scroller.scrollTop = maxTop;
     }
     lastScrollTopRef.current = maxTop;
+    return true;
+  }, []);
+
+  const scheduleRevealPin = useCallback(() => {
+    if (revealFrameRef.current !== null) {
+      cancelAnimationFrame(revealFrameRef.current);
+      revealFrameRef.current = null;
+    }
+    restoringRevealRef.current = true;
+    pinToEnd();
+    if (typeof requestAnimationFrame !== 'function') {
+      restoringRevealRef.current = false;
+      return;
+    }
+    revealFrameRef.current = requestAnimationFrame(() => {
+      revealFrameRef.current = null;
+      if (!hiddenRef.current && modeRef.current === 'following-end') {
+        pinToEnd();
+      } else if (scrollerRef.current && scrollerRef.current.clientHeight > 0) {
+        lastScrollTopRef.current = scrollerRef.current.scrollTop;
+      }
+      restoringRevealRef.current = false;
+    });
+  }, [pinToEnd]);
+
+  useEffect(() => () => {
+    if (revealFrameRef.current !== null) {
+      cancelAnimationFrame(revealFrameRef.current);
+      revealFrameRef.current = null;
+    }
+    restoringRevealRef.current = false;
   }, []);
 
   const scrollToEnd = useCallback(() => {
@@ -75,6 +117,7 @@ export function useTimelineScroll(opts: {
       }
       // Cancel any pending disclosure adjustment and release stick-to-bottom before scrolling up.
       disclosureRef.current = null;
+      restoringRevealRef.current = false;
       const targetTop = Math.max(
         0,
         scroller.scrollTop + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - TIMELINE_ANCHOR_OFFSET,
@@ -101,7 +144,7 @@ export function useTimelineScroll(opts: {
 
   const onScroll = useCallback(() => {
     const scroller = scrollerRef.current;
-    if (!scroller || !scroller.clientHeight) return;
+    if (!scroller || hiddenRef.current || restoringRevealRef.current || !scroller.clientHeight) return;
     const next = modeAfterScroll(modeRef.current, lastScrollTopRef.current, scroller);
     lastScrollTopRef.current = scroller.scrollTop;
     if (next !== modeRef.current) setMode(next);
@@ -134,7 +177,7 @@ export function useTimelineScroll(opts: {
     const handleResize = (entries: ResizeObserverEntry[]) => {
       // Hiding a retained tab reports 0 sizes; pinning or measuring then would lose the mode,
       // anchor height and last scrollTop that the reveal relies on.
-      if (scroller.clientHeight === 0) return;
+      if (hiddenRef.current || scroller.clientHeight === 0) return;
       let scrollerResized = false;
       for (const entry of entries) {
         if (entry.target === scroller) {
@@ -171,22 +214,62 @@ export function useTimelineScroll(opts: {
     // Border box, so a change of the composer inset (bottom padding) is reported as well.
     observer.observe(content, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [measureAnchor, pinToEnd, setMode]);
+  }, [hidden, measureAnchor, pinToEnd, setMode]);
 
   useEffect(measureAnchor, [measureAnchor, opts.composerInset]);
 
   const seenTurnKeyRef = useRef<string | null>(null);
+  const seenSessionKeyRef = useRef<string | null>(sessionKey);
+  const wasHiddenRef = useRef(hidden);
+
+  // Reset scroll state when the view switches to a different conversation in place.
   useLayoutEffect(() => {
+    if (seenSessionKeyRef.current === sessionKey) return;
+    seenSessionKeyRef.current = sessionKey;
+    seenTurnKeyRef.current = null;
+    disclosureRef.current = null;
+    lastScrollTopRef.current = 0;
+    setAnchoredTurnKey(null);
+    setMode('following-end');
+    if (!hidden && opts.lastTurnKey !== null) {
+      seenTurnKeyRef.current = opts.lastTurnKey;
+      scheduleRevealPin();
+    }
+  }, [sessionKey, hidden, opts.lastTurnKey, setMode, scheduleRevealPin]);
+
+  // When a retained tab is revealed from display:none, Chromium resets scrollTop to 0 and
+  // following tabs rebuild their transcript; re-pin to the end without letting a synthetic
+  // scroll event flip mode to free-scrolling.
+  useLayoutEffect(() => {
+    const wasHidden = wasHiddenRef.current;
+    wasHiddenRef.current = hidden;
+    if (hidden) return;
+    if (!wasHidden) return;
+    measureAnchor();
+    if (modeRef.current === 'following-end') {
+      scheduleRevealPin();
+    } else if (scrollerRef.current && scrollerRef.current.clientHeight > 0) {
+      lastScrollTopRef.current = scrollerRef.current.scrollTop;
+    }
+  }, [hidden, measureAnchor, scheduleRevealPin]);
+
+  useLayoutEffect(() => {
+    if (opts.lastTurnKey === null) {
+      seenTurnKeyRef.current = null;
+      return;
+    }
+    // Defer initial pinning until the tab is actually visible so clientHeight > 0.
+    if (hidden) return;
     const previous = seenTurnKeyRef.current;
     seenTurnKeyRef.current = opts.lastTurnKey;
-    if (opts.lastTurnKey === null || previous === opts.lastTurnKey) return;
+    if (previous === opts.lastTurnKey) return;
     if (previous === null) {
-      // First load opens at the end of the existing history.
-      pinToEnd();
+      // First visible load opens at the end of the existing history.
+      scheduleRevealPin();
       return;
     }
     setAnchoredTurnKey(modeRef.current === 'following-end' ? opts.lastTurnKey : null);
-  }, [opts.lastTurnKey, pinToEnd]);
+  }, [opts.lastTurnKey, hidden, scheduleRevealPin]);
 
   return { scrollerRef, contentRef, following, anchoredTurnKey, anchoredMinHeight, scrollToEnd, scrollElementToTop, onScroll, onClickCapture };
 }

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import { nextRetainedOrder, RETAINED_STAGE_LIMIT, type StageVisibility } from '../../lib/keep-alive-pool';
 import { stageSplitVisibility, type StageSplitSlot } from '../../lib/stage-split-model';
+import { resolveRetainedRevealScrollTop } from '../../lib/timeline-scroll-anchoring';
 
 /** What a retained tab is told about itself: shown or not, input allowed, and which split pane holds it. */
 export interface RetainedStageVisibility extends StageVisibility {
@@ -105,6 +106,7 @@ function RetainedStageSlot({
     const onScroll = (event: Event) => {
       if (hiddenRef.current || !(event.target instanceof Element)) return;
       const target = event.target;
+      if (target.clientHeight === 0) return;
       scrolls.current.set(target, { top: target.scrollTop, left: target.scrollLeft });
     };
     el.addEventListener('scroll', onScroll, { capture: true, passive: true });
@@ -127,8 +129,15 @@ function RetainedStageSlot({
         scrolls.current.delete(target);
         continue;
       }
-      if (Math.abs(target.scrollTop - memo.top) > 1) target.scrollTop = memo.top;
+      const nextTop = resolveRetainedRevealScrollTop({
+        followEnd: target.hasAttribute('data-scroll-follow-end'),
+        savedTop: memo.top,
+        scrollHeight: target.scrollHeight,
+        clientHeight: target.clientHeight,
+      });
+      if (Math.abs(target.scrollTop - nextTop) > 1) target.scrollTop = nextTop;
       if (Math.abs(target.scrollLeft - memo.left) > 1) target.scrollLeft = memo.left;
+      if (nextTop !== memo.top) scrolls.current.set(target, { top: nextTop, left: memo.left });
     }
   }, [hidden]);
 
