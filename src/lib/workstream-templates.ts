@@ -155,6 +155,7 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
     templates: [
       {
         id: 'engineering-core',
+        version: 2,
         title: '日常开发',
         summary: '新功能、修 Bug、重构都可以从这里开始。',
         art: 'branch',
@@ -163,6 +164,7 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
           '互不冲突的改动各派一个可写子 Agent，在各自的工作树里完成',
           '改动较大或影响公共接口时，完成后另派只读子 Agent 审查',
           '审查意见交回原来的子 Agent 修改',
+          '子 Agent 做错、漏做或中断时，先处理好，再用一两句话告诉我哪里有问题、你怎么处理的；没有新情况就不用发消息',
         ],
         rules: ['遵守仓库里的 AGENTS.md 和现有代码风格', '修 Bug 先复现再修改', '不改与任务无关的文件'],
         done: ['相关测试和类型检查通过，并写出运行的命令和结果', '新行为有测试覆盖'],

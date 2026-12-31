@@ -10,6 +10,7 @@ export const { buildWorkstreamOrchestratorInstructions } = await import(dist('wo
 export const { WorkstreamAgentModels } = await import(dist('workstream/workstream-agent-models.js'));
 export const { DEFAULT_OBJECTIVE_LIMITS, WorkstreamObjectiveLoop, WorkstreamObjectives } = await import(dist('workstream/workstream-objective.js'));
 export const { WorkstreamError } = await import(dist('workstream/workstream-types.js'));
+export const { SETUP_NOTES_MAX_BYTES, SETUP_NOTES_PREFIX } = await import(dist('workstream/shared-space-provider.js'));
 export const { WORKSTREAM_TOOL_DEFS } = await import(dist('workstream/workstream-tool-defs.js'));
 export const { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller } = await import(dist('workstream/workstream-permissions.js'));
 export const { buildWorkstreamSwarmInstructions } = await import(dist('workstream/workstream-swarm-instructions.js'));

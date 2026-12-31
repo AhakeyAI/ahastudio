@@ -23,7 +23,7 @@ const FIXED_CALC = { 'calc.js': 'exports.add = (a, b) => a + b;\nexports.mul = (
 const README_ONLY = { 'README.md': `${FIXTURE_FILES['README.md']}\n\`add(a, b)\` returns the sum.\n` };
 
 /** Small modules that share nothing, so work on one never needs to know about another. */
-const INDEPENDENT_MODULES = {
+export const INDEPENDENT_MODULES = {
   'str.js': "exports.trimAll = (s) => s.replace(/\\s+/g, '');\n",
   'money.js': 'exports.toCents = (yuan) => Math.round(yuan * 100);\n',
   'list.js': 'exports.uniq = (xs) => [...new Set(xs)];\n',
@@ -68,7 +68,7 @@ const failingTurn = {
   reply: '已修复 add，测试通过。',
 };
 
-const report = (handle, taskId, text, title = '修复 add 返回差值的 bug') => [
+export const report = (handle, taskId, text, title = '修复 add 返回差值的 bug') => [
   { priority: 'P1', kind: 'agent-message', text: `@${handle}（${taskId}）：${text}` },
   { priority: 'P1', kind: 'task-in-review', text: `${taskId}「${title}」被 @${handle} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。` },
 ];
