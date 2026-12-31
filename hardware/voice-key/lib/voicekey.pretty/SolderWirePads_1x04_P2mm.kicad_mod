@@ -1,0 +1,116 @@
+(footprint "SolderWirePads_1x04_P2mm"
+	(version 20241229)
+	(generator "voicekey_generate")
+	(generator_version "9.0")
+	(layer "F.Cu")
+	(descr "4 hand-solder wire pads, 2mm pitch")
+	(tags "wire solder pads")
+	(property "Reference" "REF**"
+		(at 0 -1.8 0)
+		(layer "F.SilkS")
+		(uuid "041fd33d-694c-5631-b54b-9b781487746c")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Value" "SolderWirePads_1x04_P2mm"
+		(at 0 7.8 0)
+		(layer "F.Fab")
+		(uuid "e603c330-4783-5abd-824f-f983b830cf96")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "cd72b38b-f086-5ccc-a96d-a5c958d7615c")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Description" "4 hand-solder wire pads, 2mm pitch"
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "1d59ad96-c268-553b-9caa-d1cdbc5a2775")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(attr smd)
+	(fp_rect
+		(start -1.25 -0.85)
+		(end 1.25 6.85)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "1e0c73ee-5bb8-5e5e-82ea-8ff0febb34e6")
+	)
+	(fp_rect
+		(start -1 -0.6)
+		(end 1 6.6)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "5b076808-3c11-545e-966c-91f8ed560e53")
+	)
+	(fp_line
+		(start -1.5 -0.6)
+		(end -1.5 0.6)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "7af8b697-dba9-5ee1-8a20-8a2cfe5d2e91")
+	)
+	(pad "1" smd roundrect
+		(at 0 0)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "9cf1d705-fac6-5fc9-bec8-61cb491418bc")
+	)
+	(pad "2" smd roundrect
+		(at 0 2)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "b968692d-a369-501b-8915-3ee2f9c9a2bc")
+	)
+	(pad "3" smd roundrect
+		(at 0 4)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "bf0321fd-d5a5-542d-9594-c04a17ef0f7a")
+	)
+	(pad "4" smd roundrect
+		(at 0 6)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "94604658-caa3-58cc-bda9-3646fe547527")
+	)
+	(embedded_fonts no)
+)
