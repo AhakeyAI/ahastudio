@@ -6,7 +6,7 @@
 //
 //   npm run eval:workstream -- [--agent claude|codex|agy] [--runs 2] [--concurrency 3] [--only id,id]
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
-//                              [--keep] [--list] [--suite core|coverage|hard|telling|all]
+//                              [--keep] [--list] [--suite core|coverage|hard|telling|migration|vulnerability|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
 //                              [--sandbox] [--regrade]
 //
@@ -16,6 +16,13 @@
 // `--sandbox` (agy, Linux) keeps the CLI, which runs with every permission granted, away from this machine's files,
 // environment and network. `--regrade --results out.json` grades the threads of an earlier run with the checks as
 // they are now, without starting a CLI.
+//
+// `--improve <dir> --playbook <label>=template:<id> --train id,id --dev id,id` searches for a better version of that
+// playbook (agy). It runs the training scenarios, lets an agent explain the failures and propose one change to the
+// steps, and keeps it only when it scores strictly higher, twice. `--plan` prints the most it can cost and stops; the
+// same command continues an interrupted search. Also: [--batch 3] [--runs 2] [--dev-runs 4] [--iterations 3] [--max-threads n]
+// [--optimizer-model <id>] [--no-confirm]
+// [--from <dir>@<n>], which starts with the first n rounds of an earlier search instead of paying for them again. The result is a proposal in <dir>/improved.md; no template is changed.
 //
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //
@@ -31,13 +38,16 @@ import { COVERAGE_SCENARIOS } from './workstream-eval/coverage-scenarios.mjs';
 import { coverageOf, gradeThread, infrastructureFailure } from './workstream-eval/grading.mjs';
 import { HARD_SCENARIOS } from './workstream-eval/hard-scenarios.mjs';
 import { renderHtml } from './workstream-eval/html.mjs';
+import { MIGRATION_SCENARIOS } from './workstream-eval/migration-scenarios.mjs';
 import { loadPlaybooks } from './workstream-eval/playbooks.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
 import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, threadFile, writeResults } from './workstream-eval/results.mjs';
 import { openSandbox } from './workstream-eval/sandbox.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
 import { TELLING_SCENARIOS } from './workstream-eval/telling-scenarios.mjs';
+import { VULNERABILITY_SCENARIOS } from './workstream-eval/vulnerability-scenarios.mjs';
 import { runThread } from './workstream-eval/thread.mjs';
+import { improveCommand } from './workstream-eval/optimizer/command.mjs';
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -47,13 +57,20 @@ const option = (name, fallback) => {
 const repeated = (name) => args.flatMap((arg, index) => (arg === `--${name}` && args[index + 1] ? [args[index + 1]] : []));
 const flag = (name) => args.includes(`--${name}`);
 
-const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS] };
+const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, migration: MIGRATION_SCENARIOS, vulnerability: VULNERABILITY_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS, ...MIGRATION_SCENARIOS, ...VULNERABILITY_SCENARIOS] };
 const suite = option('suite', 'core');
 if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Object.keys(SUITES).join(', ')}`);
 
 if (flag('list')) {
   for (const scenario of SUITES[suite]) console.log(`${scenario.id}${scenario.heldOut ? ' (held out)' : ''}`);
   process.exit(0);
+}
+
+if (flag('improve')) {
+  const dir = option('improve', null);
+  if (!dir) throw new Error('--improve needs a directory');
+  await improveCommand({ dir, scenarios: SUITES.all, option, flag, repeated });
+  process.exit();
 }
 
 if (flag('regrade')) {
@@ -158,7 +175,7 @@ const jobs = todo.map(({ scenario, run, playbook }) => async () => {
   console.error(`[eval] ${name}: ${result.infrastructure ? `infra (${result.infrastructure})` : result.failures.length ? `FAIL ${result.failures.length}` : 'pass'}${thread.kept ? ` kept ${thread.kept}` : ''}`);
   if (resultsFile) {
     record.results.push(resultEntry({ ...result, startedAt, coverage: coverageOf(thread, scenario.checks) }));
-    const { transcript: _transcript, kept: _kept, ...whole } = thread;
+    const { transcript: _transcript, instructions: _instructions, kept: _kept, ...whole } = thread;
     await writeResults(threadFile(resultsFile, result), whole);
     await save();
   }

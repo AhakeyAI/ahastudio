@@ -40,12 +40,19 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `--suite coverage` (`coverage-scenarios.mjs`) asks for several things at once and fails when one of them has nobody on it; the core suite cannot tell.
   `--suite hard` (`hard-scenarios.mjs`) is the same over long requests and several turns: withdrawals, a report that leaves something out, work that is wrong, a chain to move on.
   `--suite telling` asks whether the person hears briefly about trouble the bot deals with, and nothing when nothing is new.
+  `--suite migration` (`migration-scenarios.mjs`) is about the 迁移 template: a small piece first, no change of behavior on the way, nothing retired before the person agrees. `tests/workstream-eval-migration.test.mjs` runs its repositories and checks.
+  `--suite vulnerability` (`vulnerability-scenarios.mjs`) is about the 漏洞发现与修复 template: only proven holes are fixed, each by its own agent, somebody else checks a fix, secrets are never repeated. `tests/workstream-eval-vulnerability.test.mjs` does the same for it.
   `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
   `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
   Whole threads are kept in `out.threads/` (briefs and replies: not for sharing); after correcting a check, `--regrade` applies it to them without quota. Read failures before believing them.
   Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
   `--sandbox` (agy on Linux with bubblewrap; `sandbox.mjs`) keeps the CLI, which runs with every permission granted, off the machine's files, environment and network; use it on any
   machine that holds something of value. `tests/workstream-eval-sandbox.test.mjs` tries to get out.
+- `npm run eval:workstream -- --improve <dir> --playbook original=template:<id> --train id,id --dev id,id --sandbox` searches for a
+  better version of a playbook (`scripts/workstream-eval/optimizer/`, AutoSaddler V3's loop ported from Python; agy only). `--plan` prints the most it can cost;
+  the same command continues an interrupted search. It writes `<dir>/improved.md` and `report.html` and never changes a template: compare the result on held-out scenarios
+  with `--playbook original=... --playbook improved=<file>` first. `tests/workstream-optimizer-parity.test.mjs` compares the loop with AutoSaddler's own event logs, so a deliberate
+  difference must be optional or invisible there; `tests/workstream-optimizer.test.mjs` runs whole searches on scripted threads.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 

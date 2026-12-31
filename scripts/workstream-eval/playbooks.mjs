@@ -5,6 +5,9 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repoRoot, SETUP_NOTES_MAX_BYTES, SETUP_NOTES_PREFIX } from './dist.mjs';
 
+/** The app's limit for a template's playbook (`PLAYBOOK_MAX_BYTES` in workstream-templates.ts). */
+export const PLAYBOOK_MAX_BYTES = 2_400;
+
 export const PLAYBOOK_DOC = `${SETUP_NOTES_PREFIX}playbook.md`;
 
 /** The run without a playbook, as the eval has always worked. */

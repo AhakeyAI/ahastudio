@@ -11,7 +11,7 @@ import { repoRoot } from './dist.mjs';
 export const RESULTS_SCHEMA = 'aha-workstream-eval/v1';
 
 /** What decides how a run goes and is graded; report code may change between two halves of an eval. */
-const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'hard-scenarios', 'playbooks', 'sandbox', 'sandbox-exec', 'scenarios', 'stand-in', 'telling-scenarios', 'thread', 'thread-script'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
+const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'hard-scenarios', 'migration-scenarios', 'playbooks', 'sandbox', 'sandbox-exec', 'scenarios', 'stand-in', 'telling-scenarios', 'thread', 'thread-script', 'vulnerability-scenarios'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
 
 async function digest(files) {
   const hash = createHash('sha256');
@@ -27,6 +27,12 @@ export async function sourceVersion() {
     evalSha256: await digest(BEHAVIOR.map((file) => join(repoRoot, file))),
     appSha256: await digest(built.map((name) => join(repoRoot, 'dist-electron', name))),
   };
+}
+
+/** What decides how `--improve` searches, on top of how its threads run. */
+export async function optimizerVersion() {
+  const root = join(repoRoot, 'scripts', 'workstream-eval', 'optimizer');
+  return digest((await readdir(root, { recursive: true })).filter((name) => /\.(mjs|md)$/.test(name)).sort().map((name) => join(root, name)));
 }
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
