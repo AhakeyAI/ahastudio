@@ -4,6 +4,9 @@
  * Ported from AutoSaddler V3 (`cdaab12`) `src/autosaddler/v3/prompting/history.py`. MIT License, Copyright (c) 2026.
  * File names and fields are the ones AutoSaddler's prompts refer to. A candidate's file holds its whole text instead
  * of a diff, and the per-edge and per-case files are left out: a playbook is short enough to read whole.
+ *
+ * Unlike AutoSaddler's, a round also names the checks its runs failed before and after the change. With scores alone, a
+ * change that fixed the failure and broke another check looks like one that did nothing, and gets the wrong lesson.
  */
 import { aggregateScore, canonicalJson, hexOf, sha256Digest } from './records.mjs';
 import { developmentEvaluations } from './run-store.mjs';
@@ -94,11 +97,23 @@ const REFLECTED_KEYS = [
   'acceptance_reason',
 ];
 
+const STAGES = { train_before: 'failed_checks_before', train_after: 'failed_checks_after' };
+
 export function iterationRecords(events) {
   const records = new Map();
   for (const { event_type: type, payload } of events) {
     const number = payload.owning_iteration ?? payload.iteration;
     let fields;
+    if (type === 'EvaluationCompleted' && STAGES[payload.evaluation.purpose]) {
+      const { iteration, purpose, observations } = payload.evaluation;
+      const failed = { ...records.get(iteration)?.[STAGES[purpose]] };
+      // A repeated measurement adds its runs to the first one's.
+      for (const { case_id, metadata } of observations) {
+        failed[case_id] = [...(failed[case_id] ?? []), metadata.failures];
+      }
+      records.set(iteration, { iteration, ...records.get(iteration), [STAGES[purpose]]: failed });
+      continue;
+    }
     if (type === 'BatchSampled') fields = { train_case_ids: payload.case_ids };
     else if (type === 'MutationRejected') {
       fields = { mutation_rejected: true, verification_failure: payload.verification_failure };

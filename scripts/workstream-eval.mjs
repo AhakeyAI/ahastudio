@@ -21,7 +21,8 @@
 // playbook (agy). It runs the training scenarios, lets an agent explain the failures and propose one change to the
 // steps, and keeps it only when it scores strictly higher, twice. `--plan` prints the most it can cost and stops; the
 // same command continues an interrupted search. Also: [--batch 3] [--runs 2] [--dev-runs 4] [--iterations 3] [--max-threads n]
-// [--optimizer-model <id>] [--no-confirm]. The result is a proposal in <dir>/improved.md; no template is changed.
+// [--optimizer-model <id>] [--no-confirm]
+// [--from <dir>@<n>], which starts with the first n rounds of an earlier search instead of paying for them again. The result is a proposal in <dir>/improved.md; no template is changed.
 //
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //

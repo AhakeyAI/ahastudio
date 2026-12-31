@@ -1,4 +1,5 @@
 // `scripts/workstream-eval.mjs --improve <dir>`: the command around improve.mjs. See that file for what it does.
+import { resolve } from 'node:path';
 import { openSandbox } from '../sandbox.mjs';
 import { agentVersion } from '../agent.mjs';
 import { buildWorkstreamOrchestratorInstructions } from '../dist.mjs';
@@ -25,6 +26,9 @@ export async function improveCommand({ dir, scenarios, option, flag, repeated })
     if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} needs a whole number above 0`);
     return value;
   };
+  const from = option('from', null);
+  const [, fromDir, kept] = /^(.+)@(\d+)$/.exec(from ?? '') ?? [];
+  if (flag('from') && !fromDir) throw new Error('--from needs <dir>@<rounds to keep>');
   const [train, development] = [pick('train'), pick('dev')];
   checkScenarios(train, development);
   const playbooks = await loadPlaybooks(repeated('playbook'));
@@ -47,7 +51,7 @@ export async function improveCommand({ dir, scenarios, option, flag, repeated })
   const log = (line) => console.error(`[improve] ${line}`);
   try {
     const { summary, improvedFile, report } = await improvePlaybook({
-      dir, playbook: playbooks[0], train, development, settings, log, concurrency: count('concurrency', 3),
+      dir, playbook: playbooks[0], train, development, settings, log, concurrency: count('concurrency', 3), fork: fromDir ? { from: resolve(fromDir), rounds: Number(kept) } : null,
       forbiddenNames: taskNames(scenarios, buildWorkstreamOrchestratorInstructions(PLAIN_WORKSTREAM, { availableClis: ['codex', 'claude'], tasks: [], memoryEnabled: false })),
       runThread: ({ scenario, playbook }) => runThread({ agent, scenario, model, playbook, sandbox, timeoutMs: settings.agent.timeoutMs }),
       provider: agySessions({ model: settings.optimizerModel, log }),

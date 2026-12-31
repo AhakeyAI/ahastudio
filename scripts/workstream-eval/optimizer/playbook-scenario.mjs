@@ -160,19 +160,40 @@ const threadCost = (thread) =>
     wall_seconds: thread.turns.reduce((sum, turn) => sum + (turn.seconds ?? 0), 0),
   });
 
-/** Everything the diagnosing agent may see about a training batch. Development threads never pass through here. */
-function trainingEvidence(store, evaluation) {
+/** The training threads of a round before and after its change, for the session that draws the lesson. */
+function roundEvidence(store, number) {
+  const measured = store
+    .ofType('EvaluationCompleted')
+    .map((event) => event.payload.evaluation)
+    .filter((evaluation) => evaluation.split === 'train' && evaluation.iteration === number);
+  const files = {};
+  const runs = measured.flatMap((evaluation) => {
+    const stage = evaluation.purpose === 'train_before' ? 'before' : 'after';
+    const part = threadFiles(store, evaluation, `${hexOf(evaluation.evaluation_id).slice(0, 6)}-`);
+    Object.assign(files, part.files);
+    return part.runs.map((run) => ({ stage, ...run }));
+  });
+  return { ...files, '.autosaddler/training_evidence.json': `${canonicalJson({ runs })}\n` };
+}
+
+function threadFiles(store, evaluation, prefix = '') {
   if (evaluation.split !== 'train') throw new Error('Evidence may be built from training evaluations only');
   const files = {};
   let instructions = '';
   const runs = evaluation.observations.map(({ case_id, repetition, score, metadata }) => {
     const name = `${case_id}-${repetition + 1}`;
     const thread = store.readJson(`${evaluation.artifact_dir.uri}/threads/${name}.json`);
-    const transcript = `.autosaddler/transcripts/${name}.txt`;
+    const transcript = `.autosaddler/transcripts/${prefix}${name}.txt`;
     files[transcript] = thread.transcript;
     instructions ||= thread.instructions;
     return { case_id, run: repetition + 1, score, failed_checks: metadata.failures, transcript };
   });
+  return { files, runs, instructions };
+}
+
+/** Everything the diagnosing agent may see about a training batch. Development threads never pass through here. */
+function trainingEvidence(store, evaluation) {
+  const { files, runs, instructions } = threadFiles(store, evaluation);
   return store.writeJson(
     `evidence/${hexOf(evaluation.evaluation_id)}/evidence.json`,
     {
@@ -226,6 +247,7 @@ class PlaybookPromptPack {
               '.autosaddler/playbook.md': playbookText(this.harness, context.candidate_ids[0]),
             }
           : {}),
+        ...(kind === 'reflect' ? roundEvidence(this.store, context.iteration) : {}),
       },
     };
   }

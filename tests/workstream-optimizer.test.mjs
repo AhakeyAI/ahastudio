@@ -43,13 +43,13 @@ const SETTINGS = {
 };
 
 /** One search with scripted work. `propose(n)` is the n-th proposed playbook, or null for none. */
-function search(dir, { propose = () => HELPS, passes = (playbook) => playbook.includes('告诉我\n\n任务'), threads = () => null, settings = SETTINGS, answers = {}, hook = null, sessions = [], ran = [] } = {}) {
+function search(dir, { propose = () => HELPS, passes = (playbook) => playbook.includes('告诉我\n\n任务'), threads = () => null, settings = SETTINGS, answers = {}, hook = null, fork = null, sessions = [], ran = [] } = {}) {
   let proposals = 0;
   return {
     sessions, ran,
     run: () => improvePlaybook({
       dir, playbook: { label: 'original', text: SEED, source: 'template:engineering-core@1' }, train: TRAIN, development: DEV,
-      settings, forbiddenNames: taskNames([...TRAIN, ...DEV], ''), transitionHook: hook,
+      settings, forbiddenNames: taskNames([...TRAIN, ...DEV], ''), transitionHook: hook, fork,
       runThread: async ({ scenario: { id }, playbook }) => {
         ran.push(id);
         const broken = threads(ran.length);
@@ -138,13 +138,47 @@ test('the optimizing agent sees training threads and aggregate development score
   for (const { kind, spec } of sessions) {
     const shown = JSON.stringify(spec);
     assert.doesNotMatch(shown, /dev-a|dev-b|delta\.js|epsilon\.js/, kind);
-    assert.equal(/transcript of train/.test(shown), kind === 'diagnose_patch', kind);
+    assert.equal(/transcript of train/.test(shown), kind !== 'evolve', kind);
   }
   const files = sessions.at(-1).spec.workspace_files;
   const summary = JSON.parse(files['.autosaddler/history/summary.json']);
   assert.deepEqual(summary.candidates.map((item) => item.development_aggregate), [0, 1]);
   assert.match(files['.autosaddler/history/lessons.json'], /\\u8bf4/);
   for (const path of [summary.lessons_path, summary.current_batch_path, ...summary.iteration_paths, ...summary.candidates.map((item) => item.detail_path)]) assert.ok(files[path], path);
+});
+
+test('a change that fixes one check and breaks another teaches both', async (t) => {
+  const { run, sessions } = search(scratch(t), { propose: () => USELESS });
+  await run();
+  const reflect = sessions.find((session) => session.kind === 'reflect').spec.workspace_files;
+  const { runs } = JSON.parse(reflect['.autosaddler/training_evidence.json']);
+  assert.deepEqual([...new Set(runs.map((item) => item.stage))], ['before', 'after']);
+  for (const item of runs) {
+    assert.match(item.failed_checks.join(), /said nothing/);
+    assert.ok(reflect[item.transcript], item.transcript);
+  }
+  const later = sessions.filter((session) => session.kind === 'diagnose_patch')[1].spec.workspace_files;
+  const [first] = Object.values(JSON.parse(later['.autosaddler/history/iterations/0000.json']).failed_checks_after);
+  assert.equal(first.length, 2);
+  assert.match(first[0].join(), /said nothing/);
+});
+
+test('a search can go on from the first rounds of an earlier one without paying for them', async (t) => {
+  const from = scratch(t);
+  await search(from, { propose: () => USELESS, settings: { ...SETTINGS, iterations: 1 } }).run();
+  const dir = scratch(t);
+  const longer = search(dir, { fork: { from, rounds: 1 } });
+  const { summary } = await longer.run();
+  assert.deepEqual(summary.iterations.map((item) => item.outcome), ['declined', 'accepted']);
+  assert.deepEqual(longer.sessions.map((session) => session.kind), ['reflect', 'evolve', 'diagnose_patch', 'reflect']);
+  assert.equal(longer.ran.length, 22);
+  // Continued like any other, and left alone by the same command afterwards.
+  assert.equal((await search(dir, { fork: { from, rounds: 1 } }).run()).summary.improved, true);
+
+  const fresh = search(scratch(t), { fork: { from, rounds: 0 } });
+  assert.equal((await fresh.run()).summary.iterations[0].outcome, 'accepted');
+  await assert.rejects(search(scratch(t), { fork: { from, rounds: 2 } }).run(), /has not finished 2/);
+  await assert.rejects(search(scratch(t), { fork: { from, rounds: 1 }, settings: { ...SETTINGS, runs: 3 } }).run(), /cannot go on/);
 });
 
 test('stopped at any point, it goes on to the same result and pays again only for what was running', async (t) => {

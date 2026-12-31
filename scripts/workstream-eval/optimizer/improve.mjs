@@ -1,7 +1,7 @@
 // Looks for a better version of one playbook with AutoSaddler's loop: run training scenarios, let an agent explain the
 // failures and propose one change, keep it only if it scores higher, repeat. The result is a proposal: nothing here
 // touches the template, and the scenarios marked held out are left for judging the result afterwards.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256 } from '../playbooks.mjs';
 import { diffBlock, esc, percent, STYLE } from '../html.mjs';
@@ -9,7 +9,7 @@ import { iterationRecords } from './history.mjs';
 import { autosaddlerRecipe, Orchestrator } from './orchestrator.mjs';
 import { playbookScenario, playbookText } from './playbook-scenario.mjs';
 import { BudgetPolicy, EpochShuffledTaskSelection, FullOnAcceptDevelopment, MatchedValidStrictImprovement, MeanDevelopmentRanking } from './policies.mjs';
-import { aggregateScore } from './records.mjs';
+import { aggregateScore, canonicalJson, operationId } from './records.mjs';
 import { developmentEvaluations, RunStore } from './run-store.mjs';
 
 export const IMPROVEMENT_SCHEMA = 'aha-playbook-improvement/v1';
@@ -37,19 +37,21 @@ export function plannedWork({ train, development, batch, runs, devRuns, iteratio
  * Runs or continues the search in `dir`. `settings` is everything that decides how it goes; continuing with other
  * settings is refused. `forbiddenNames` are words of the scenarios that a playbook may not use. `runThread({ scenario, playbook })` and `provider` do the paid work.
  */
-export async function improvePlaybook({ dir, playbook, train, development, settings, forbiddenNames, runThread, provider, concurrency = 3, transitionHook = null, log = () => {} }) {
+export async function improvePlaybook({ dir, playbook, train, development, settings, forbiddenNames, runThread, provider, concurrency = 3, transitionHook = null, fork = null, log = () => {} }) {
   checkScenarios(train, development);
   const release = lock(dir);
   try {
+    const run = {
+      ...settings, playbook: { label: playbook.label, source: playbook.source, sha256: sha256(playbook.text) },
+      train: train.map((item) => item.id), development: development.map((item) => item.id), ...(fork ? { fork } : {}),
+    };
+    if (fork && !existsSync(join(dir, 'events.jsonl'))) forkSearch(fork, dir, run);
     const store = new RunStore({ runDir: dir, runId: 'playbook', transitionHook });
     const scenario = playbookScenario({
       store, seed: playbook.text, train, development, repetitions: { train: settings.runs, development: settings.devRuns }, concurrency, runThread, log, forbiddenNames,
       fingerprint: `${settings.source.evalSha256}:${settings.agent.model}`,
     });
-    store.writeOnceOrVerify('run.json', {
-      ...settings, playbook: { label: playbook.label, source: playbook.source, sha256: sha256(playbook.text) },
-      train: train.map((item) => item.id), development: development.map((item) => item.id),
-    });
+    store.writeOnceOrVerify('run.json', run);
     const orchestrator = new Orchestrator({
       store, scenario, provider,
       recipe: autosaddlerRecipe({
@@ -74,6 +76,31 @@ export async function improvePlaybook({ dir, playbook, train, development, setti
   } finally {
     release();
   }
+}
+
+/** What may differ between a search and the one it goes on from. Anything else would mix two experiments. */
+const FORK_MAY_CHANGE = ['iterations', 'maxThreads', 'optimizerModel', 'confirm', 'fork'];
+
+/**
+ * Starts a search with the first `rounds` rounds of an earlier one, so that a longer search, or one with a better
+ * optimizer, does not pay for them again. As AutoSaddler's `fork_from`, it copies the event log's beginning.
+ */
+function forkSearch({ from, rounds }, dir, run) {
+  const earlier = JSON.parse(readFileSync(join(from, 'run.json'), 'utf8'));
+  const comparable = ({ source, ...rest }) => canonicalJson({
+    ...Object.fromEntries(Object.entries(rest).filter(([key]) => !FORK_MAY_CHANGE.includes(key))), evalSha256: source.evalSha256, appSha256: source.appSha256 ?? null,
+  });
+  if (comparable(earlier) !== comparable(run)) throw new Error(`cannot go on from ${from}: its model, playbook, scenarios, repetitions or eval code are different`);
+  const { events } = new RunStore({ runDir: from, runId: 'playbook' });
+  const end = rounds === 0
+    ? events.findIndex((event) => event.event_type === 'IterationStarted')
+    : events.findIndex((event) => event.event_type === 'IterationCompleted' && event.payload.iteration === rounds - 1) + 1;
+  if (end < 1) throw new Error(`${from} has not finished ${rounds} round(s)`);
+  for (const part of ['candidates', 'evaluations', 'quarantine', 'evidence']) {
+    if (existsSync(join(from, part))) cpSync(join(from, part), join(dir, part), { recursive: true });
+  }
+  writeFileSync(join(dir, 'events.jsonl'), events.slice(0, end).map((event) => `${canonicalJson(event)}\n`).join(''));
+  new RunStore({ runDir: dir, runId: 'playbook' }).append('RunForked', operationId('playbook', 'fork', end), { source_sequence: end, rounds });
 }
 
 /** Two runs writing one event log would corrupt it. A lock whose process is gone was left by a crash. */

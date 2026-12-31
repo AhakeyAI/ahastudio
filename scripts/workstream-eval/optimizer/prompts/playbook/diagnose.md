@@ -2,7 +2,9 @@
 
 Read these files, in this order:
 
-1. `.autosaddler/history/manifest.json` and the files it points to;
+1. `.autosaddler/history/manifest.json` and the files it points to. A round's
+   `failed_checks_before` and `failed_checks_after` show what an earlier change
+   fixed and what it broke, run by run; trust them over a lesson that guesses;
 2. `.autosaddler/training_evidence.json`: every run of the training batch, the
    checks it failed, and the path of its transcript;
 3. the transcripts, of failed runs and of runs of the same case that passed;
