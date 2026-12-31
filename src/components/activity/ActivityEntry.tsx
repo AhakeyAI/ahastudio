@@ -13,7 +13,7 @@ export interface ActivityEntryProps {
 
 export const ACTIVITY_SHORTCUT = ['Ctrl', 'Shift', 'A'] as const;
 
-function describe(badge: ActivityBadge): string {
+export function describeActivityBadge(badge: ActivityBadge): string {
   const parts: string[] = [];
   if (badge.count > 0) parts.push(`${badge.count} 项待处理`);
   if (badge.errors > 0) parts.push(`${badge.errors} 项异常`);
@@ -23,7 +23,7 @@ function describe(badge: ActivityBadge): string {
 
 /** Sidebar row: the global activity & to-do center. The number counts only what waits on the person. */
 export function ActivityEntry({ open, badge, onToggle }: ActivityEntryProps) {
-  const label = describe(badge);
+  const label = describeActivityBadge(badge);
   const runningSpinnerRef = useOffscreenAnimationRef<HTMLSpanElement>(badge.count === 0 && badge.errors === 0 && badge.tone === 'running');
   return (
     <button
@@ -76,7 +76,7 @@ export function ReturnPill({ page, count = 0, shortcut, onReturn, onDismiss }: {
 
 /** Title-bar button for when the sidebar is collapsed. */
 export function ActivityToolbarButton({ open, badge, onToggle }: ActivityEntryProps) {
-  const label = describe(badge);
+  const label = describeActivityBadge(badge);
   const tone = badge.count > 0 ? 'needs' : badge.errors > 0 ? 'error' : null;
   return (
     <TipButton

@@ -92,6 +92,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `src/lib/offscreen-animation-pause.ts` (document visibility pause integration adapted from `apps/web/src/lib/visibleAnimation.ts`)
   - `src/lib/document-activity.ts` (shared document visibility/focus activity and return hooks, ported and adapted from `apps/web/src/lib/documentActivity.ts`)
   - `src/lib/code-syntax-highlight-client.ts` (idle syntax-highlight worker termination to reclaim WASM memory, adapted from `apps/web/src/components/DiffWorkerPoolProvider.tsx`)
+  - `src/lib/sidebar-{layout,status,list-model,visits,undo}.ts`, `src/components/sidebar/{sidebar.css,SidebarHeader.tsx,SidebarProjectScopeMenu.tsx,SidebarRow.tsx,SidebarProjectFolderHeader.tsx,SidebarArchivedShelf.tsx,SidebarFooterBar.tsx,SidebarFolderDrop.tsx,SidebarResizeHandle.tsx}`, and `src/components/workspace/WorkspaceSidebar.tsx` (sidebar composite header, project scope picker, unified status hierarchy and visual recession, card/folder row anatomy, in-place undo footer, OS folder drop filtering, viewport-clamped resize bounds, and keyboard/jump-hint navigation adapted into React 18 + plain CSS + Radix UI from `apps/web/src/components/Sidebar.tsx`, `AppSidebarLayout.tsx`, `threadSidebarWidth.ts`, `sidebar/*`, `ui/sidebar.tsx`, and `packages/client-runtime/src/state/thread{List,Status}.ts`)
 
 ## 6. Catppuccin (`https://github.com/catppuccin/catppuccin`)
 

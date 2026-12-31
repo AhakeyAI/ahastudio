@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes } from 'react';
-import { Mic, MicOff, RotateCw, Search, Settings, Volume2, VolumeX } from 'lucide-react';
+import { Database, Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react';
 import { LocalTerminalWorkspace, type QuickStartControl } from './components/LocalTerminalWorkspace';
 import type { QuickStartSettingsFocus } from './components/onboarding/QuickStartView';
 import type { SettingsTarget } from './components/settings/SettingsContent';
@@ -239,8 +239,8 @@ export function App() {
   const settingsShortcut = formatShortcut(['Mod', ',']);
 
   const searchButton = window.vibeMeet?.profileSearch && (
-    <VoiceIconButton className="terminal-sidebar-icon-btn" label="全局搜索与存储" tooltipSide="top" onClick={() => setSearchOpen(true)}>
-      <Search size={15} />
+    <VoiceIconButton className="terminal-sidebar-icon-btn" label="历史存储搜索" tooltipSide="top" onClick={() => setSearchOpen(true)}>
+      <Database size={15} />
     </VoiceIconButton>
   );
   const sidebarFooter = (

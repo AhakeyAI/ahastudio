@@ -173,7 +173,7 @@ spec(
       .getByText(/模拟输出 1/)
       .first()
       .waitFor();
-    await page.getByRole('button', { name: '在 frontend-B 新建对话' }).click();
+    await page.getByRole('button', { name: '在 frontend-B 新建对话' }).first().click();
     await waitFor('new conversation', async () => (await openConversations(page)) === 3);
     await waitFor('new composer ready', async () => (await composer.inputValue()) === '');
     await composer.fill('第二个目标');
