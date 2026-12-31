@@ -46,6 +46,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
   `--sandbox` (agy on Linux with bubblewrap; `sandbox.mjs`) keeps the CLI, which runs with every permission granted, off the machine's files, environment and network; use it on any
   machine that holds something of value. `tests/workstream-eval-sandbox.test.mjs` tries to get out.
+- `npm run eval:workstream -- --improve <dir> --playbook original=template:<id> --train id,id --dev id,id --sandbox` searches for a
+  better version of a playbook (`scripts/workstream-eval/optimizer/`, AutoSaddler V3's loop ported from Python; agy only). `--plan` prints the most it can cost;
+  the same command continues an interrupted search. It writes `<dir>/improved.md` and `report.html` and never changes a template: compare the result on held-out scenarios
+  with `--playbook original=... --playbook improved=<file>` first. `tests/workstream-optimizer-parity.test.mjs` compares the loop with AutoSaddler's own event logs, so a deliberate
+  difference must be optional or invisible there; `tests/workstream-optimizer.test.mjs` runs whole searches on scripted threads.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 

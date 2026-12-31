@@ -118,6 +118,8 @@ Certain ported, adapted, or bundled components retain their original upstream co
 - **Copyright:** Copyright (c) 2026
 - **Ported / adapted files in this repository:**
   - `scripts/workstream-eval/optimizer/{records,component-map,policies,run-store,evaluations,sessions,components,orchestrator}.mjs` (the V3 optimization loop: content-addressed candidates, epoch-shuffled training batches, strict-improvement gate, development ranking, resumable event log, retried agent sessions and deferred reflection, ported to JavaScript from AutoSaddler `cdaab12` `src/autosaddler/v3/{core,harness,storage,foundation,components,orchestrator,methods}/**`)
+  - `scripts/workstream-eval/optimizer/history.mjs`, `playbook-scenario.mjs` (the history bundle, training evidence and session prompts, adapted from `src/autosaddler/v3/prompting/history.py` and `plugins/clawmark/{prompt_pack,evidence}.py`)
+  - `scripts/workstream-eval/optimizer/prompts/methodology/*.md` (copied unchanged from `src/autosaddler/v3/prompting/methodology/**`)
   - `tests/helpers/fake-optimizer.mjs` (adapted from `src/autosaddler/v3/plugins/fake.py` and `providers/fake.py`)
   - `tests/fixtures/autosaddler/*.json` (recorded event logs from `tests/v3/regression/golden/`, unchanged except for whitespace)
 

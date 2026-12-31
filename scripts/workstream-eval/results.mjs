@@ -29,6 +29,12 @@ export async function sourceVersion() {
   };
 }
 
+/** What decides how `--improve` searches, on top of how its threads run. */
+export async function optimizerVersion() {
+  const root = join(repoRoot, 'scripts', 'workstream-eval', 'optimizer');
+  return digest((await readdir(root, { recursive: true })).filter((name) => /\.(mjs|md)$/.test(name)).sort().map((name) => join(root, name)));
+}
+
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // macOS reports its temporary folder both as /var/... and as /private/var/...
 const PLACES = [[realpathSync(tmpdir()), '<tmp>'], [tmpdir(), '<tmp>'], [repoRoot.replace(/[\\/]$/, ''), '<repo>'], [homedir(), '~']].filter(([path]) => path.length > 1)

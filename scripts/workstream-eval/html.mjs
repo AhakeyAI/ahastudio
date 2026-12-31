@@ -2,8 +2,8 @@
 import { comparePlaybooks, MIN_SCENARIOS } from './compare.mjs';
 import { graded, passedCount, wilson } from './report.mjs';
 
-const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
-const percent = (value) => `${Math.round(value * 100)}%`;
+export const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+export const percent = (value) => `${Math.round(value * 100)}%`;
 const points = (value) => {
   const rounded = Math.round(value * 100);
   return rounded === 0 ? '0' : `${rounded > 0 ? '+' : '−'}${Math.abs(rounded)}`;
@@ -27,6 +27,10 @@ export function diffLines(before, after) {
   }
   return out.map(([kind, line]) => [kind, line]);
 }
+
+/** What changed between two texts, as a page shows it. */
+export const diffBlock = (before, after) => `<pre>${diffLines(before.trimEnd(), after.trimEnd())
+  .map(([kind, line]) => `<span class="${{ '+': 'add', '-': 'del', ' ': '' }[kind]}">${kind} ${esc(line)}</span>`).join('')}</pre>`;
 
 const VERDICTS = {
   better: ['good', '更好', '差距超出了题目之间的波动。发布前仍要看失败案例和留出题。'],
@@ -66,7 +70,7 @@ function spendRow(playbook, results) {
   return `<tr><th scope="row">${esc(nameOf(playbook.label))}</th><td>${results.length}</td><td>${(handouts / Math.max(results.length, 1)).toFixed(1)}</td><td>${sum((turn) => turn.usage?.input).toLocaleString('en-US')}</td><td>${sum((turn) => turn.usage?.output).toLocaleString('en-US')}</td><td>${priced ? `$${sum((turn) => turn.costUsd).toFixed(2)}` : 'CLI 未报告'}</td><td>${Math.round(sum((turn) => turn.seconds) / 60)} 分钟</td></tr>`;
 }
 
-const STYLE = `:root{color-scheme:light dark;--bg:#fafafa;--fg:#1c1c1e;--muted:#6b6b70;--line:#dcdce0;--card:#fff;--good:#17713a;--bad:#b3261e;--mixed:#8a5a00;--goodbg:#e4f4e9;--badbg:#fbe7e5}
+export const STYLE = `:root{color-scheme:light dark;--bg:#fafafa;--fg:#1c1c1e;--muted:#6b6b70;--line:#dcdce0;--card:#fff;--good:#17713a;--bad:#b3261e;--mixed:#8a5a00;--goodbg:#e4f4e9;--badbg:#fbe7e5}
 @media(prefers-color-scheme:dark){:root{--bg:#161618;--fg:#ececee;--muted:#a0a0a6;--line:#3a3a3e;--card:#202023;--good:#6fd394;--bad:#ff9a90;--mixed:#e8b95c;--goodbg:#17321f;--badbg:#3a1d1a}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}main{max-width:1080px;margin:auto;padding:32px 20px 64px}
 h1{font-size:26px;margin:0 0 4px}h2{font-size:19px;margin:36px 0 12px}h3{font-size:16px;margin:0}small{display:block;color:var(--muted);font-weight:400}.muted{color:var(--muted)}
@@ -93,8 +97,7 @@ export function renderHtml(data) {
   const effective = [...new Set(results.flatMap((result) => result.thread.turns).flatMap((turn) => (turn.effective?.model ? [[turn.effective.model, turn.effective.effort].filter(Boolean).join(' / ')] : [])))];
   const texts = playbooks.filter((playbook) => playbook.text !== null);
   const reference = texts.find((playbook) => playbook.label === base.label) ?? texts[0];
-  const diffs = texts.filter((playbook) => playbook !== reference).map((playbook) => `<h3>${esc(playbook.label)}<small>对比 ${esc(reference.label)}</small></h3><pre>${diffLines(reference.text.trimEnd(), playbook.text.trimEnd())
-    .map(([kind, line]) => `<span class="${{ '+': 'add', '-': 'del', ' ': '' }[kind]}">${kind} ${esc(line)}</span>`).join('')}</pre>`).join('');
+  const diffs = texts.filter((playbook) => playbook !== reference).map((playbook) => `<h3>${esc(playbook.label)}<small>对比 ${esc(reference.label)}</small></h3>${diffBlock(reference.text, playbook.text)}`).join('');
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Workstream 手册评测</title><style>${STYLE}</style></head><body><main>
 <h1>Workstream 手册评测</h1><p class="muted">${esc(agent.cli)} ${esc(agent.version)} · 模型 ${esc(agent.model ?? 'CLI 默认')} · ${scenarios.length} 道题 · ${results.length} 次运行${unfinished > 0 ? ` · 还有 ${unfinished} 次没有完成` : ''}</p>
 ${others.length ? `<h2>结论</h2><div class="cards">${others.map((playbook) => verdictCard(base, playbook, resultsOf)).join('')}</div>` : ''}

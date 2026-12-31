@@ -17,6 +17,12 @@
 // environment and network. `--regrade --results out.json` grades the threads of an earlier run with the checks as
 // they are now, without starting a CLI.
 //
+// `--improve <dir> --playbook <label>=template:<id> --train id,id --dev id,id` searches for a better version of that
+// playbook (agy). It runs the training scenarios, lets an agent explain the failures and propose one change to the
+// steps, and keeps it only when it scores strictly higher, twice. `--plan` prints the most it can cost and stops; the
+// same command continues an interrupted search. Also: [--batch 3] [--runs 2] [--iterations 3] [--max-threads n]
+// [--optimizer-model <id>] [--no-confirm]. The result is a proposal in <dir>/improved.md; no template is changed.
+//
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //
 // The CLI talks to a stand-in host through the real Aha MCP server, with the app's Orchestrator
@@ -38,6 +44,7 @@ import { openSandbox } from './workstream-eval/sandbox.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
 import { TELLING_SCENARIOS } from './workstream-eval/telling-scenarios.mjs';
 import { runThread } from './workstream-eval/thread.mjs';
+import { improveCommand } from './workstream-eval/optimizer/command.mjs';
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -54,6 +61,13 @@ if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Obj
 if (flag('list')) {
   for (const scenario of SUITES[suite]) console.log(`${scenario.id}${scenario.heldOut ? ' (held out)' : ''}`);
   process.exit(0);
+}
+
+if (flag('improve')) {
+  const dir = option('improve', null);
+  if (!dir) throw new Error('--improve needs a directory');
+  await improveCommand({ dir, scenarios: SUITES.all, option, flag, repeated });
+  process.exit();
 }
 
 if (flag('regrade')) {
@@ -158,7 +172,7 @@ const jobs = todo.map(({ scenario, run, playbook }) => async () => {
   console.error(`[eval] ${name}: ${result.infrastructure ? `infra (${result.infrastructure})` : result.failures.length ? `FAIL ${result.failures.length}` : 'pass'}${thread.kept ? ` kept ${thread.kept}` : ''}`);
   if (resultsFile) {
     record.results.push(resultEntry({ ...result, startedAt, coverage: coverageOf(thread, scenario.checks) }));
-    const { transcript: _transcript, kept: _kept, ...whole } = thread;
+    const { transcript: _transcript, instructions: _instructions, kept: _kept, ...whole } = thread;
     await writeResults(threadFile(resultsFile, result), whole);
     await save();
   }

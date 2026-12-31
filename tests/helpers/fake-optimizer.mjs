@@ -4,20 +4,20 @@
  * Adapted from AutoSaddler V3 (`cdaab12`) `src/autosaddler/v3/plugins/fake.py` and `providers/fake.py`. MIT License,
  * Copyright (c) 2026.
  */
-import { canonicalJson, cost, observation, usage } from '../../scripts/workstream-eval/optimizer/records.mjs'
-import { ComponentMap } from '../../scripts/workstream-eval/optimizer/component-map.mjs'
+import { canonicalJson, cost, observation, usage } from '../../scripts/workstream-eval/optimizer/records.mjs';
+import { ComponentMap } from '../../scripts/workstream-eval/optimizer/component-map.mjs';
 
-const FINGERPRINT = 'fake-evaluator/v1:deterministic'
+const FINGERPRINT = 'fake-evaluator/v1:deterministic';
 
 /** Fails the run if the same rollout or session is ever paid for twice. */
 export class PaidWork {
-  entries = []
+  entries = [];
 
   record(kind, key) {
     if (this.entries.some((entry) => entry.kind === kind && entry.key === key)) {
-      throw Object.assign(new Error(`Duplicate paid work detected: ${kind} ${key}`), { name: 'RuntimeError' })
+      throw Object.assign(new Error(`Duplicate paid work detected: ${kind} ${key}`), { name: 'RuntimeError' });
     }
-    this.entries.push({ kind, key })
+    this.entries.push({ kind, key });
   }
 }
 
@@ -43,7 +43,7 @@ const ANSWERS = {
       },
     ],
   }),
-}
+};
 
 /**
  * `score(components, caseId, repetition)` returns 0..1; 1 is a success. `answer(kind, context, standard)` replaces a
@@ -59,24 +59,24 @@ export function fakeScenario({
   answer = (_kind, _context, standard) => standard,
   paid = new PaidWork(),
 }) {
-  const harness = new ComponentMap({ baseline, storeRoot: `${runDir}/candidates` })
+  const harness = new ComponentMap({ baseline, storeRoot: `${runDir}/candidates` });
   const evaluator = {
     async evaluate(candidate, cases, { attempts, split, repetitions: count }) {
-      const components = harness.load(candidate.candidate_id)
-      const observations = []
+      const components = harness.load(candidate.candidate_id);
+      const observations = [];
       for (const { case_id } of cases) {
         for (let repetition = 0; repetition < count; repetition++) {
-          const recorded = attempts.completed(case_id, repetition)
+          const recorded = attempts.completed(case_id, repetition);
           if (recorded) {
-            observations.push(recorded)
-            continue
+            observations.push(recorded);
+            continue;
           }
-          const { id, number } = attempts.start(case_id, repetition)
+          const { id, number } = attempts.start(case_id, repetition);
           paid.record(
             'rollout',
             canonicalJson({ candidate_id: candidate.candidate_id, case_id, repetition, evaluator: FINGERPRINT }),
-          )
-          const value = score(components, case_id, repetition)
+          );
+          const value = score(components, case_id, repetition);
           const observed = observation({
             candidate_id: candidate.candidate_id,
             case_id,
@@ -88,14 +88,14 @@ export function fakeScenario({
             attempts: number,
             cost: cost({ rollouts: 1 }),
             metadata: { evaluator: FINGERPRINT },
-          })
-          attempts.complete(id, observed, cost({ rollouts: 1 }))
-          observations.push(observed)
+          });
+          attempts.complete(id, observed, cost({ rollouts: 1 }));
+          observations.push(observed);
         }
       }
-      return observations
+      return observations;
     },
-  }
+  };
   return {
     paid,
     scenario: {
@@ -114,13 +114,13 @@ export function fakeScenario({
     provider: {
       name: 'FakeAgentProvider',
       async run({ operation, spec }) {
-        paid.record('session', operation)
-        const output = answer(spec.kind, spec.context, ANSWERS[spec.kind](spec.context))
-        const used = usage({ input_tokens: 5, output_tokens: 3, model: 'fake-deterministic-v1' })
-        return completed(output, [used], cost({ sessions: 1, input_tokens: 5, output_tokens: 3 }))
+        paid.record('session', operation);
+        const output = answer(spec.kind, spec.context, ANSWERS[spec.kind](spec.context));
+        const used = usage({ input_tokens: 5, output_tokens: 3, model: 'fake-deterministic-v1' });
+        return completed(output, [used], cost({ sessions: 1, input_tokens: 5, output_tokens: 3 }));
       },
     },
-  }
+  };
 }
 
 export const completed = (output, used, spent) => ({
@@ -131,7 +131,7 @@ export const completed = (output, used, spent) => ({
   usage: used,
   cost: spent,
   error: null,
-})
+});
 
 export const failed = (error) => ({
   status: 'failed',
@@ -141,4 +141,4 @@ export const failed = (error) => ({
   usage: [],
   cost: cost({ sessions: 1 }),
   error,
-})
+});

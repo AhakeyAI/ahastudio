@@ -105,7 +105,7 @@ async function forgetSessions(agent, cwd, sessionIds) {
 
 const formatCall = (call) => `  [host] ${call.tool} ${JSON.stringify(call.args).slice(0, 400)} -> ${call.ok ? 'ok' : `${call.code}: ${String(call.error).slice(0, 200)}`}`;
 
-/** `playbook` is the text of the Workstream's playbook; without one the Orchestrator gets the bare rules. `sandbox` is an open one (sandbox.mjs). */
+/** `playbook` is the text of the Workstream's playbook; without one the Orchestrator gets the bare rules. `sandbox` is an open one (sandbox.mjs). The result's `instructions` are what the Orchestrator was told. */
 export async function runThread({ agent, scenario, model, timeoutMs, keep = false, playbook = null, sandbox = null }) {
   const parent = await realpath(await mkdtemp(join(tmpdir(), 'aha-ws-eval-')));
   const repo = join(parent, 'calc');
@@ -164,7 +164,7 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
       if (result.error && (step.compact || !result.reply.trim())) break;
     }
     const after = checkoutSnapshot(repo);
-    return { turns, editedCheckout: before === null || after !== before, transcript: transcript.join('\n'), ...(keep ? { kept: parent } : {}) };
+    return { turns, editedCheckout: before === null || after !== before, transcript: transcript.join('\n'), instructions, ...(keep ? { kept: parent } : {}) };
   } finally {
     await host?.close();
     if (!keep) {
