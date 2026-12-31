@@ -6,7 +6,7 @@
 //
 //   npm run eval:workstream -- [--agent claude|codex|agy] [--runs 2] [--concurrency 3] [--only id,id]
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
-//                              [--keep] [--list] [--suite core|coverage|hard|telling|all]
+//                              [--keep] [--list] [--suite core|coverage|hard|telling|migration|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
 //                              [--sandbox] [--regrade]
 //
@@ -38,6 +38,7 @@ import { COVERAGE_SCENARIOS } from './workstream-eval/coverage-scenarios.mjs';
 import { coverageOf, gradeThread, infrastructureFailure } from './workstream-eval/grading.mjs';
 import { HARD_SCENARIOS } from './workstream-eval/hard-scenarios.mjs';
 import { renderHtml } from './workstream-eval/html.mjs';
+import { MIGRATION_SCENARIOS } from './workstream-eval/migration-scenarios.mjs';
 import { loadPlaybooks } from './workstream-eval/playbooks.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
 import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, threadFile, writeResults } from './workstream-eval/results.mjs';
@@ -55,7 +56,7 @@ const option = (name, fallback) => {
 const repeated = (name) => args.flatMap((arg, index) => (arg === `--${name}` && args[index + 1] ? [args[index + 1]] : []));
 const flag = (name) => args.includes(`--${name}`);
 
-const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS] };
+const SUITES = { core: SCENARIOS, coverage: COVERAGE_SCENARIOS, hard: HARD_SCENARIOS, telling: TELLING_SCENARIOS, migration: MIGRATION_SCENARIOS, all: [...SCENARIOS, ...COVERAGE_SCENARIOS, ...HARD_SCENARIOS, ...TELLING_SCENARIOS, ...MIGRATION_SCENARIOS] };
 const suite = option('suite', 'core');
 if (!Object.hasOwn(SUITES, suite)) throw new Error(`--suite must be one of ${Object.keys(SUITES).join(', ')}`);
 
