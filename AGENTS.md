@@ -37,6 +37,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.
+  `--suite coverage` (`coverage-scenarios.mjs`) asks for several things at once and fails when one of them has nobody on it; the core suite cannot tell.
+  `--suite hard` (`hard-scenarios.mjs`) is the same over long requests and several turns: withdrawals, a report that leaves something out, work that is wrong, a chain to move on.
+  `--suite telling` asks whether the person hears briefly about trouble the bot deals with, and nothing when nothing is new.
+  `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
+  `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
+  Whole threads are kept in `out.threads/` (briefs and replies: not for sharing); after correcting a check, `--regrade` applies it to them without quota. Read failures before believing them.
+  Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
+  `--sandbox` (agy on Linux with bubblewrap; `sandbox.mjs`) keeps the CLI, which runs with every permission granted, off the machine's files, environment and network; use it on any
+  machine that holds something of value. `tests/workstream-eval-sandbox.test.mjs` tries to get out.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 

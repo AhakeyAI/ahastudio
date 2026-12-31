@@ -231,7 +231,8 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - **真实 Git 与权限跨层 E2E**：`npm run test:e2e` 运行 `tests/workstream-swarm-git-e2e.test.mjs` 与 `tests/permission-cross-layer-e2e.test.mjs`（`.github/workflows/e2e-adversarial-review.yml`）。
 - **真实 Electron UI E2E**：`npm run test:e2e:ui` 通过 Playwright 驱动构建产物执行黄金路径界面回归（`.github/workflows/e2e-ui.yml`）。
 - **可选真实 CLI 评测（消耗额度，不进入默认测试/CI）**：
-  - Orchestrator 行为评测：`npm run eval:workstream -- --agent claude|codex`
+  - Orchestrator 行为评测：`npm run eval:workstream -- --agent claude|codex|agy`
+  - 对比 Workstream 手册：加 `--suite coverage --playbook none --playbook current=template:engineering-core --playbook next=<文件> --results <文件>.json`，结果旁会生成 HTML 报告；中断后加 `--resume` 继续
   - Auto Memory 实测：`node --import ./tests/register-electron-stub.mjs scripts/memory-acceptance.mjs --cli codex`、`node scripts/project-brain-acceptance.mjs`
   - Swarm 实测：`node scripts/swarm-acceptance.mjs`
   - 驱动隔离探针：`node scripts/verify-git-driver-isolation.mjs`
