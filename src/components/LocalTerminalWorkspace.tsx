@@ -89,10 +89,7 @@ import { gitDeliveryClient } from '../lib/git-delivery-client';
 import { subscribeDocumentReturn } from '../lib/document-activity';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
-import {
-  workstreamFolders,
-  workstreamLifecycleActions,
-} from '../lib/workstream-ui-model';
+import { workstreamLifecycleActions } from '../lib/workstream-ui-model';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
 import type { QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
@@ -102,6 +99,7 @@ import { ConversationFolders, TerminalStart } from './launcher/EmptySessionAgent
 import { reviewMemory } from '../lib/code-review-memory';
 import { composerFocusRequests, launchReadyTerminal, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
+  clampSidebarWidthForViewport,
   projectBindAction,
   readCollapsedProjects,
   readSidebarCollapsed,
@@ -111,6 +109,8 @@ import {
   writeSidebarCollapsed,
   writeSidebarWidth,
 } from '../lib/sidebar-layout';
+import { sidebarUndoStore } from '../lib/sidebar-undo';
+import { sidebarVisitsStore } from '../lib/sidebar-visits';
 import type { ProjectMenuModel } from './sidebar/ProjectRowMenu';
 import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { abandonedEmptyTabs, isUnsentTab, reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
@@ -252,6 +252,7 @@ export function LocalTerminalWorkspace({
   );
   const [sidebar, setSidebar] = useState(() => !readSidebarCollapsed(localStorage));
   const [sidebarWidth, setSidebarWidth] = useState(() => readSidebarWidth(localStorage));
+  const [viewportWidth, setViewportWidth] = useState(() => (typeof window === 'undefined' ? 1280 : window.innerWidth));
   const [collapsedProjects, setCollapsedProjects] = useState(() => readCollapsedProjects(localStorage));
   const rootRef = useRef<HTMLDivElement>(null);
   const chromeKind = windowChromeKind();
@@ -460,9 +461,7 @@ export function LocalTerminalWorkspace({
     [],
   );
 
-  // D1: the sidebar groups folders by the active Workstream's repos; the built-in default keeps the rest.
-  const visibleFolders = workstreamFolders(folders, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
-  // Launchers offer every known project, whichever Workstream the sidebar is showing.
+  // Sidebar and launchers show every known project; project scope filter lets the user narrow on demand.
   const projectFolders = uniqueFolders(
     folders,
     (workstreamSnapshot?.workstreams ?? []).filter((ws) => ws.status !== 'archived').flatMap((ws) => ws.repos.map((repo) => repo.rootPath)),
@@ -928,6 +927,11 @@ export function LocalTerminalWorkspace({
       setCwd(undefined);
       localStorage.removeItem('aha.terminal.cwd');
     }
+    sidebarUndoStore.push({
+      label: '已移除项目',
+      detail: `已从列表移除「${folderName(path)}」`,
+      undo: () => selectFolder(path, true),
+    });
   };
 
   const openTerminalAt = (path: string) => {
@@ -1832,6 +1836,26 @@ export function LocalTerminalWorkspace({
     </Suspense>
   ) : undefined;
   // The Workstream row stays marked while one of its sub-agent or preview tabs is on screen.
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const effectiveSidebarWidth = clampSidebarWidthForViewport(sidebarWidth, viewportWidth);
+  const sidebarWindowLineage = useMemo(
+    () => windowLineage.filter(({ win }) => !isUnsentTab(win, agentSessions)),
+    [windowLineage, agentSessions],
+  );
+
+  // Track session running -> idle completions and active visits for sidebar unread indicators.
+  useEffect(() => {
+    sidebarVisitsStore.syncSessions(agentSessions, activeSessionId);
+  }, [agentSessions, activeSessionId]);
+  useEffect(() => {
+    if (activeSessionId) sidebarVisitsStore.markVisited(activeSessionId);
+  }, [activeSessionId]);
+
   const switcherSessionId = stageContext?.kind === 'workstream' && stagePrimaryWindow?.workerId ? stagePrimaryWindow.workerId : activeSessionId;
   return (
     <div
@@ -1843,7 +1867,7 @@ export function LocalTerminalWorkspace({
       data-overlay={stageCovered ? 'true' : undefined}
       style={{
         '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px',
-        ...(sidebar ? { '--sidebar-width': `${sidebarWidth}px` } : {}),
+        ...(sidebar ? { '--sidebar-width': `${effectiveSidebarWidth}px` } : {}),
       } as CSSProperties}
     >
       <header className="terminal-workspace-toolbar" onDoubleClick={onTitlebarDoubleClick}>
@@ -1873,8 +1897,8 @@ export function LocalTerminalWorkspace({
       {sidebar && (
         <RecoverableErrorBoundary boundaryId="workspace-sidebar" title="侧边栏出现了问题" className="is-workspace-sidebar">
         <WorkspaceSidebar
-          windowLineage={windowLineage.filter(({ win }) => !isUnsentTab(win, agentSessions))}
-          visibleFolders={visibleFolders}
+          windowLineage={sidebarWindowLineage}
+          visibleFolders={projectFolders}
           selectedCwd={selectedCwd}
           activeWindowId={active?.id ?? null}
           collapsedProjects={collapsedProjects}
@@ -1893,9 +1917,12 @@ export function LocalTerminalWorkspace({
           onNewConversationIn={(path) => void startConversation(path)}
           onAddFolder={() => void addFolder()}
           onFolderAdded={(path) => selectFolder(path, true)}
-          sidebarWidth={sidebarWidth}
+          sidebarWidth={effectiveSidebarWidth}
+          viewportWidth={viewportWidth}
           resizeTarget={() => rootRef.current}
           onCommitWidth={commitSidebarWidth}
+          onCollapseSidebar={toggleSidebar}
+          shortcutsBlocked={overlayOpen}
           switcher={{
             onOpenOrchestrator: openWorkstreamFromSidebar,
             onCreateWorkstream: () => openNewWorkstream({ cwd: selectedCwd }),

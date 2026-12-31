@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from 'react';
-import { Copy, FolderMinus, Link2, MessageSquare, SquareTerminal, Unlink2, Users } from 'lucide-react';
+import { Copy, FolderMinus, Link2, MessageSquare, Pin, PinOff, SquareTerminal, Unlink2, Users } from 'lucide-react';
 import type { LauncherAgent } from '../../lib/launcher-catalog';
 import type { ProjectBindAction } from '../../lib/sidebar-layout';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
@@ -21,6 +21,8 @@ export interface ProjectMenuModel {
   /** Agents that can launch here, for the 「选择 Agent」 submenu. */
   agents: readonly LauncherAgent[];
   bind: ProjectBindAction;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   onQuickChat: (agent: LauncherAgent) => void;
   onOpenTerminal: () => void;
   onBind: () => void;
@@ -95,6 +97,12 @@ function ProjectMenuItems({ kit, model }: { kit: MenuKit; model: ProjectMenuMode
         </Item>
       )}
       <Separator />
+      {model.onTogglePin && (
+        <Item onSelect={model.onTogglePin}>
+          {model.pinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}
+          {model.pinned ? '取消置顶项目' : '置顶项目'}
+        </Item>
+      )}
       <Item onSelect={model.onCopyPath}>
         <Copy size={14} aria-hidden="true" />
         复制路径
