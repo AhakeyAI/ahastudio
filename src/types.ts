@@ -1095,6 +1095,8 @@ export interface VibeMeetApi {
       target: string;
       cwd?: string;
       source?: BrowserLinkSource;
+      /** Web pages only: the system browser, without asking. */
+      system?: boolean;
     }) => Promise<
       | { ok: true; action: 'external' | 'opened' | 'revealed'; path?: string }
       | { ok: false; error?: string }

@@ -16,18 +16,20 @@ input,button{border-radius:8px;padding:10px 12px;font:inherit}input{width:100%;b
 button{cursor:pointer;background:#0b7366;color:white;border:none;margin-right:8px}button+button{color:#185f5b;background:#e6f5f2}
 b{color:#0b7366}section{padding:15px;background:#ecf6f5;margin-top:20px;border-radius:10px;overflow-wrap:anywhere}
 </style><main><b>WORKSPACE / 项目设置</b><h1>创建工作区</h1><p>设置名称后，在下方查看预览。</p>
-<label>名称<input id="title" placeholder="输入工作区名称"></label><button id="apply">更新预览</button><button id="route">切换页面</button>
+<label>名称<input id="title" placeholder="输入工作区名称"></label><button id="apply">更新预览</button><button id="route">切换页面</button><button id="reload">重新加载</button><button id="away">离开站点</button>
 <section id="preview">尚未填写名称</section><p id="scope"></p><input type="password" value="private-form-field" hidden>
 <!-- fields -->
 </main><script>
 document.getElementById('scope').textContent=document.cookie||localStorage.saved?'已有登录状态':'全新环境';
 document.cookie='test=1';localStorage.saved='1';
 document.getElementById('apply').onclick=()=>{document.getElementById('preview').textContent='欢迎使用 '+document.getElementById('title').value;fetch('SECOND_ORIGIN',{mode:'no-cors'}).catch(()=>{});console.error('example validation warning');console.error('token=private-console-field')};
-document.getElementById('route').onclick=()=>history.pushState({},'', '/changed');
+document.getElementById('route').onclick=()=>{history.pushState({},'', '/changed?tab=2');document.getElementById('preview').textContent='新的路由'};
+document.getElementById('reload').onclick=()=>location.reload();
+document.getElementById('away').onclick=()=>{location.href='SECOND_ORIGIN'};
 </script>`;
 spec(
   '13-browser-agent',
-  'local browser tools automatically use an isolated page and stop on navigation or cancellation',
+  'local browser tools use an isolated page, survive reloads and routes, and stop on cancellation',
   async (t, ctx) => {
     const trace = installMockCodex(ctx, { browser: true });
     await initProfile(ctx.userData);
@@ -56,7 +58,7 @@ spec(
       res.end(
         demo
           .replace('<!-- fields -->', extraFields)
-          .replace('SECOND_ORIGIN', 'http://127.0.0.1:' + other.address().port + '/check'),
+          .replaceAll('SECOND_ORIGIN', 'http://127.0.0.1:' + other.address().port + '/check'),
       );
     });
     server.listen(0, '127.0.0.1');
@@ -120,11 +122,11 @@ spec(
     await address.fill(site + '/');
     await address.press('Enter');
     await page.locator('.ab-tab').getByText('本地预览').waitFor();
-    const original = async () =>
-      electronApp.evaluate(async ({ webContents }, site) => {
+    const original = async (code = "document.getElementById('title').value") =>
+      electronApp.evaluate(async ({ webContents }, { site, code }) => {
         const guest = webContents.getAllWebContents().find((w) => w.getURL() === site + '/');
-        return guest && guest.executeJavaScript("document.getElementById('title').value");
-      }, site);
+        return guest && guest.executeJavaScript(code);
+      }, { site, code });
     await electronApp.evaluate(
       ({ webContents }, site) =>
         webContents
@@ -153,7 +155,10 @@ spec(
     assert.equal(result.stale.status, 'refused');
     assert.equal(result.scrolled.status, 'ok');
     assert.equal(result.after.width, 390);
-    assert.equal(crossOriginRequests, 0);
+    assert.equal(crossOriginRequests, 1, 'the page reaches the API on another local port');
+    const internal = (origin) => original(`fetch('http://${origin}:${result.internalPort}/',{mode:'no-cors'}).then(()=>'reached',()=>'blocked')`);
+    assert.deepEqual([await internal('127.0.0.1'), await internal('localhost')], ['blocked', 'blocked']);
+    assert.equal(await original(`fetch('http://localhost:${other.address().port}/',{mode:'no-cors'}).then(()=>'reached',()=>'blocked')`), 'reached');
     assert.match(result.after.text, /欢迎使用 AhaStudio/);
     assert.ok(result.image.image > 500);
     assert.ok(result.errors.errors.includes('example validation warning'));
@@ -221,9 +226,43 @@ spec(
     assert.equal(revoked.reopen.status, 'refused');
     await ask('检查切换页面');
     const route = await report();
-    assert.equal(route.late.status, 'refused');
-    assert.equal(route.reopen.status, 'refused');
+    assert.deepEqual([route.route.status, route.route.navigated], ['ok', true]);
+    assert.match(route.stale.error, /Read the controls again/);
+    assert.match(route.routed.text, /新的路由/);
+    assert.deepEqual([route.reloaded.status, route.reloaded.navigated], ['ok', true]);
+    assert.match(route.fresh.text, /尚未填写名称/, 'a reload starts the page over');
+    assert.ok(route.shot.image > 500);
+    assert.equal(route.again.page, route.opened.page, 'the same preview all along');
+    assert.equal(route.away.status, 'refused');
+    assert.equal(route.gone.status, 'refused');
+    assert.equal(route.back.status, 'ok', 'only the person can end it for the turn');
+    assert.match(route.home.text, /尚未填写名称/);
     await btn('停止验证').waitFor({ state: 'hidden' });
+    // Saving a file reloads the person's own page too, before and during a check.
+    await ask('原页面刷新期间读取，等我停止。');
+    await page.getByText(/读取页面 · /).waitFor();
+    await original('location.reload()');
+    await waitFor('the original page reloaded', async () => (await original()) === '');
+    await page.waitForTimeout(900);
+    assert.equal(await btn('停止验证').count(), 1);
+    await shot('06-reloaded');
+    await btn('停止验证').click();
+    const kept = await report();
+    assert.equal(kept.late.status, 'refused');
+    assert.equal(kept.reopen.status, 'refused', 'the person ended it');
+    await original("document.getElementById('title').value='个人草稿';void 0");
+    await ask('服务重启后继续读取');
+    await page.getByText(/读取页面 · /).waitFor();
+    const { port } = server.address();
+    server.close();
+    server.closeAllConnections();
+    await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].contentView.children.at(-1).webContents.reload());
+    await page.waitForTimeout(1500);
+    server.listen(port, '127.0.0.1');
+    const restarted = await report();
+    assert.match(restarted.down.error, /not loading now/);
+    assert.equal(restarted.up.status, 'ok');
+    assert.match(restarted.up.text, /创建工作区/);
     await ask('检查页面并正常结束');
     assert.equal((await report()).first.status, 'ok');
     await btn('停止验证').waitFor({ state: 'hidden' });

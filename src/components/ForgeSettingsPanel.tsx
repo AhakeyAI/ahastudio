@@ -12,7 +12,7 @@ const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
 async function openPage(url: string) {
   // `openLink` also opens local paths.
   if (!/^https?:\/\//i.test(url)) return;
-  const opened = await window.vibeMeet.shellPty.openLink?.({ target: url }).catch(() => null);
+  const opened = await window.vibeMeet.shellPty.openLink?.({ target: url, system: true }).catch(() => null);
   if (!opened?.ok) window.open(url);
 }
 

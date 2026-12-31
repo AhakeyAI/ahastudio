@@ -39,7 +39,7 @@ export async function checkBrowser(args, prompt, trace) {
   try {
     const tools = await rpc();
     const opened = await rpc('BrowserOpen', {});
-    const report = { tools, opened };
+    const report = { tools, opened, internalPort: Number(new URL(target.url).port) };
     if (opened.status !== 'ok') return report;
     const page = opened.page;
     const read = () => rpc('BrowserRead', { page });
@@ -78,7 +78,27 @@ export async function checkBrowser(args, prompt, trace) {
         ref: report.first.controls.find((c) => c.label === '切换页面').ref,
       });
       await delay(200);
-      report.late = await read();
+      const press = (from, label) =>
+        interact({ action: 'click', scan: from.scan, ref: report.first.controls.find((c) => c.label === label).ref });
+      report.stale = await press(report.first, '更新预览');
+      report.routed = await read();
+      report.reloaded = await press(report.routed, '重新加载');
+      report.fresh = await read();
+      report.shot = await rpc('BrowserScreenshot', { page });
+      report.again = await rpc('BrowserOpen', {});
+      report.away = await press(report.fresh, '离开站点');
+      await delay(200);
+      report.gone = await read();
+      report.back = await rpc('BrowserOpen', {});
+      report.home = await rpc('BrowserRead', { page: report.back.page });
+    }
+    if (prompt.includes('服务重启')) {
+      for (let i = 0; i < 80 && report.up?.status !== 'ok'; i++) {
+        await delay(250);
+        const next = await read();
+        if (next.status !== 'ok') report.down = next;
+        else if (report.down) report.up = next;
+      }
     }
     if (prompt.includes('等我停止')) {
       for (let i = 0; i < 45; i++) {

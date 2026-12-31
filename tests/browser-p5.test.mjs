@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { AgentPreview, localPage, sameDevOrigin } from '../dist-electron/browser/agent-preview.js';
+import { AgentPreview, localPage } from '../dist-electron/browser/agent-preview.js';
+import { devResource } from '../dist-electron/browser/navigation.js';
 import { browserTools, BROWSER_TOOLS } from '../dist-electron/browser/agent-tools.js';
 import { createWidgetMcp } from '../dist-electron/widgets/widget-mcp.js';
 
 const site = 'http://127.0.0.1:5510';
-test('P5 accepts only exact development endpoints and same-origin subresources', () => {
+test('P5 opens only exact development endpoints, whose pages may use other local servers but no internal port', () => {
   for (const origin of [site, 'http://localhost:5173', 'https://[::1]:6001'])
     assert.equal(localPage(origin + '/demo').origin, origin);
   for (const url of [
@@ -20,15 +21,21 @@ test('P5 accepts only exact development endpoints and same-origin subresources',
     'http://192.168.1.1:5510',
   ])
     assert.equal(localPage(url), null);
-  assert.equal(sameDevOrigin('ws://127.0.0.1:5510/live', site), true);
+  const internal = (url) => url.port === '4100';
+  const load = (url, mainFrame = false) => devResource(url, site, mainFrame, internal);
+  for (const url of [site + '/a.js', 'ws://127.0.0.1:5510/live', 'http://127.0.0.1:8000/api', 'http://localhost:8000/api', 'wss://[::1]:8443/x'])
+    assert.equal(load(url), true, url);
   for (const url of [
-    'http://localhost:5510',
-    'https://127.0.0.1:5510',
-    'http://127.0.0.1:5511',
+    'http://127.0.0.1:4100/internal',
+    'ws://localhost:4100/internal',
+    'http://192.168.1.4:8000/',
     'https://example.org',
     'file:///test',
   ])
-    assert.equal(sameDevOrigin(url, site), false);
+    assert.equal(load(url), false, url);
+  assert.equal(load(site + '/other', true), true);
+  for (const url of ['http://127.0.0.1:8000/', 'http://localhost:5510/', 'https://127.0.0.1:5510/'])
+    assert.equal(load(url, true), false, 'the page itself stays on its site');
 });
 
 function tools() {
@@ -119,6 +126,8 @@ function previewFixture(t) {
     owner: { cwd: process.cwd(), turn: { key: 'turn-A', submittedAt: Date.now() }, readOnly: false },
     restricted: false,
     valid: true,
+    ready: true,
+    loading: false,
   };
   const win = Object.assign(new EventEmitter(), {
     isVisible: () => true,
@@ -134,6 +143,8 @@ function previewFixture(t) {
     boundAt: state.owner.turn.submittedAt,
     surface: { attached: true, view: { getBounds: () => ({}) } },
     valid: () => state.valid,
+    ready: () => state.ready,
+    loading: () => state.loading,
     update: () => {},
   };
   const preview = new AgentPreview({
@@ -214,6 +225,32 @@ test('P5 preview never follows a different tab, session, turn or document', asyn
   state.valid = false;
   assert.match((await open()).error, /expired/);
   assert.equal(preview.state('tab'), undefined);
+});
+test('P5 waits for a reloading page, and a page that failed to load cannot be opened', async (t) => {
+  const { state, open } = previewFixture(t);
+  Object.assign(state, { ready: false, loading: true });
+  setTimeout(() => Object.assign(state, { ready: true, loading: false }), 120);
+  assert.equal((await open()).status, 'ok');
+  const failed = previewFixture(t);
+  failed.state.ready = false;
+  assert.equal((await failed.open()).status, 'refused');
+});
+test('P5 a preview its page ended may open again in that turn, without new time or operations', async (t) => {
+  const { preview, open } = previewFixture(t);
+  assert.equal((await open()).status, 'ok');
+  assert.equal((await open()).status, 'ok');
+  const { expires } = preview.state('tab');
+  preview.stop(preview.current, true);
+  const native = preview.open;
+  preview.open = async () => {
+    throw Error('load');
+  };
+  assert.match((await open()).error, /BrowserOpen starts again/);
+  preview.open = native;
+  assert.equal((await open()).status, 'ok');
+  assert.deepEqual([preview.state('tab').count, preview.state('tab').expires], [4, expires]);
+  preview.revoke('tab');
+  assert.equal((await open()).status, 'refused', 'the person stopped it');
 });
 test('P5 stop prevents same-turn reopening and releases listeners and timers', async (t) => {
   const { state, win, preview, open } = previewFixture(t);

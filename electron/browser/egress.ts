@@ -4,23 +4,24 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { Session, WebContents } from 'electron';
-import { permitted, publicAddresses } from './navigation.js';
+import { permitted, proxiedHost, publicAddresses, upstreams } from './navigation.js';
 
-async function dial(ip: string, port: number, proxy: string | undefined): Promise<Duplex> {
-  if (!proxy) {
-    const socket = net.connect({ host: ip, port, timeout: 10000 });
-    socket.once('timeout', () => socket.destroy(Error('timeout')));
-    await once(socket, 'connect');
-    socket.setTimeout(0);
-    if (socket.remoteAddress !== ip) {
-      socket.destroy();
-      throw Error('peer');
-    }
-    return socket;
+async function direct(ip: string, port: number): Promise<Duplex> {
+  const socket = net.connect({ host: ip, port, timeout: 10000 });
+  socket.once('timeout', () => socket.destroy(Error('timeout')));
+  await once(socket, 'connect');
+  socket.setTimeout(0);
+  if (socket.remoteAddress !== ip) {
+    socket.destroy();
+    throw Error('peer');
   }
+  return socket;
+}
+
+async function tunnel(host: string, port: number, proxy: string): Promise<Duplex> {
   const route = new URL(proxy);
   if (route.protocol !== 'http:' || route.username || route.password) throw Error('unsupported proxy');
-  const authority = (net.isIPv6(ip) ? '[' + ip + ']' : ip) + ':' + port;
+  const authority = (net.isIPv6(host) ? '[' + host + ']' : host) + ':' + port;
   const request = http.request({
     host: route.hostname,
     port: route.port || 80,
@@ -57,7 +58,7 @@ function clean(headers: http.IncomingHttpHeaders) {
   return copy;
 }
 
-// A private authenticated loopback endpoint per external partition. No direct fallback.
+// A private authenticated loopback endpoint per external partition. It goes direct only when the person's own route says so.
 export async function startEgress(ses: Session, systemRoute: (url: string) => Promise<string>) {
   const password = randomBytes(32).toString('hex');
   const credential = 'Basic ' + Buffer.from('aha:' + password).toString('base64');
@@ -71,29 +72,25 @@ export async function startEgress(ses: Session, systemRoute: (url: string) => Pr
     return socket;
   }
   async function connect(url: URL, client: Duplex) {
-    const addresses = await publicAddresses(url);
     const tls = url.protocol === 'https:';
     const targetPort = Number(url.port || (tls ? 443 : 80));
     if (!targetPort) throw Error('port');
-    let upstream = (tls ? process.env.HTTPS_PROXY : process.env.HTTP_PROXY) || process.env.ALL_PROXY;
-    if (!upstream) {
-      const route = await systemRoute(url.origin);
-      if (route !== 'DIRECT') {
-        if (!/^PROXY [^; ]+$/.test(route)) throw Error('unsupported route');
-        upstream = 'http://' + route.slice(6);
-      }
-    }
+    const upstream = (tls ? process.env.HTTPS_PROXY : process.env.HTTP_PROXY) || process.env.ALL_PROXY;
+    const routes = upstream ? [upstream] : upstreams(await systemRoute(url.origin));
     // Retry only connection establishment, never a request or a submitted form.
-    for (const address of addresses.slice(0, 3)) {
-      if (stopped || client.destroyed) throw Error('closed');
-      const remote = await dial(address, targetPort, upstream).catch(() => null);
-      if (!remote) continue;
-      if (stopped || client.destroyed) {
-        remote.destroy();
-        throw Error('closed');
+    for (const route of routes.slice(0, 3)) {
+      const targets = route ? [await proxiedHost(url)] : (await publicAddresses(url)).slice(0, 3);
+      for (const target of targets) {
+        if (stopped || client.destroyed) throw Error('closed');
+        const remote = await (route ? tunnel(target, targetPort, route) : direct(target, targetPort)).catch(() => null);
+        if (!remote) continue;
+        if (stopped || client.destroyed) {
+          remote.destroy();
+          throw Error('closed');
+        }
+        client.once('close', () => remote.destroy());
+        return track(remote);
       }
-      client.once('close', () => remote.destroy());
-      return track(remote);
     }
     throw Error('connection failed');
   }

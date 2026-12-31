@@ -15,16 +15,18 @@ spec('08-browser', 'browser navigation, isolation, moving and restoring a tab', 
   const repo = join(ctx.root, 'northstar');
   mkdirSync(repo);
   let hits = 0;
-  const blocked = createServer((_, res) => {
+  // The page's own API on another local port.
+  const service = createServer((_, res) => {
     hits++;
-    res.end('unexpected');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end('api');
   });
   const server = createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html;charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.end(req.url.startsWith('/detail') ? '<title>详情</title>详情' : demo);
   });
-  for (const srv of [blocked, server]) {
+  for (const srv of [service, server]) {
     srv.listen(0, '127.0.0.1');
     await once(srv, 'listening');
     t.after(() => {
@@ -68,7 +70,12 @@ spec('08-browser', 'browser navigation, isolation, moving and restoring a tab', 
   await address.press('Enter');
   await waitFor('local page', async () => (await guest('document.title')) === '工作周报', { timeoutMs: 10000 });
   assert.equal(await guest('typeof window.vibeMeet + "/" +typeof require'), 'undefined/undefined');
-  await guest(`fetch('http://127.0.0.1:${blocked.address().port}/',{mode:'no-cors'}).catch(()=>{});void 0`);
+  const api = 'http://localhost:' + service.address().port + '/';
+  assert.equal(await guest(`fetch('${api}').then((r) => r.text())`), 'api');
+  await guest(`location.href='${api}';void 0`);
+  await btn('内置浏览器打开').waitFor();
+  await btn('取消').click();
+  await waitFor('still on its own site', async () => (await guest('document.title')) === '工作周报');
   await shot('local');
   await guest('document.querySelector("input").checked=false;void 0');
   await btn('在主舞台展开').click();
@@ -96,6 +103,17 @@ spec('08-browser', 'browser navigation, isolation, moving and restoring a tab', 
   await page.locator('.ab-local').getByText(new URL(site).host, { exact: true }).waitFor();
   await shot('new-tab');
   if (live) {
+    // The default search, through whatever proxy this machine uses.
+    await address.fill('electron webcontentsview');
+    await address.press('Enter');
+    await waitFor(
+      'default search',
+      async () => /google\./.test(await guest('location.hostname')) && (await guest('document.body.innerText.length')) > 20,
+      { timeoutMs: 22000 },
+    );
+    console.log('Live search', await guest('location.hostname + " | " + document.title'));
+    await page.waitForTimeout(800);
+    await shot('search');
     await address.fill('https://www.electronjs.org/docs/latest/api/web-contents-view');
     await address.press('Enter');
     await waitFor(
@@ -169,7 +187,31 @@ spec('08-browser', 'browser navigation, isolation, moving and restoring a tab', 
   await page.evaluate((url) => window.vibeMeet.shellPty.openLink({ target: url }), site + '/detail');
   await waitFor('internal development link', async () => (await guest('document.title')) === '详情');
   await btn('关闭网页').last().click();
-  assert.equal(hits, 0);
+  assert.equal(hits, 1);
+
+  // The fifth page puts the oldest one to sleep. Its address, title and history are back when it is selected.
+  await guest('document.querySelector("a").click();void 0');
+  await waitFor('second entry', async () => (await guest('document.title')) === '详情');
+  const slept = await guest('location.href');
+  for (let n = 1; n <= 4; n++) {
+    await btn('新建网页').click();
+    await address.fill(site + '/detail?tab=' + n);
+    await address.press('Enter');
+    await waitFor('page ' + n, async () => (await guest('location.search')) === '?tab=' + n);
+  }
+  const guests = () =>
+    electronApp.evaluate(({ webContents }, site) => webContents.getAllWebContents().filter((w) => w.getURL().startsWith(site)).length, site);
+  await waitFor('one page asleep', async () => (await guests()) === 4);
+  const first = page.locator('.ab-tab').first();
+  assert.equal(await first.innerText(), '详情');
+  await first.locator('button').first().click();
+  await waitFor('slept page restored', async () => (await guest('location.href')) === slept);
+  assert.equal(await address.inputValue(), slept);
+  await shot('restored');
+  await page.locator('.ab-nav').getByRole('button', { name: '后退' }).click();
+  await waitFor('its history', async () => (await guest('document.title')) === '工作周报');
+  for (let n = 4; n > 0; n--) await btn('关闭网页').last().click();
+  await waitFor('first page left', async () => (await guests()) === 1);
   // Use a synthetic cookie on a reserved origin. No personal browser data or account.
   await electronApp.evaluate(async ({ session }) => {
     const jar = session.fromPartition('persist:aha-browser-v1').cookies;

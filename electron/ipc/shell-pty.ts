@@ -136,6 +136,8 @@ export const shellPtyOpenLinkSchema = z.object({
   target: z.string().min(1).max(4096),
   cwd: z.string().max(1024).optional(),
   source: linkSource.optional(),
+  /** A web page that needs the logins of the person's own browser, e.g. on GitHub. */
+  system: z.boolean().optional(),
 }).strict();
 
 export const shellPtyCheckPathsSchema = z.object({
@@ -460,7 +462,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   });
   handleSecure('shell-pty:open-link', {
     schema: shellPtyOpenLinkSchema, authorize, authorizeError,
-    handler: async ({ target, cwd, source }) => {
+    handler: async ({ target, cwd, source, system }) => {
       if (/^https?:\/\//i.test(target)) {
         let parsed: URL;
         try {
@@ -470,6 +472,11 @@ export function registerShellPtyIpc(ctx: IpcContext): {
         }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           return { ok: false, error: '不支持的链接协议' };
+        }
+        if (system) {
+          const { shell } = await import('electron');
+          await shell.openExternal(parsed.href);
+          return { ok: true, action: 'opened' as const };
         }
         const win = ctx.liveWindow();
         if (!win || win.webContents.isDestroyed()) return { ok: false, error: '窗口不可用' };

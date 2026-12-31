@@ -17,7 +17,7 @@ import { BrowserSurface } from '../browser/surface.js';
 import { ElementPicker } from '../browser/element-picker.js';
 import { decodeMarkup } from '../browser/markup.js';
 import { startEgress } from '../browser/egress.js';
-import { destination, localHost, permitted } from '../browser/navigation.js';
+import { destination, devOrigin, devResource, localHost, permitted } from '../browser/navigation.js';
 import { fromTopFrame, isStateIpcStopping } from './validators.js';
 
 const dimension = z.number().int().min(0).max(32000);
@@ -26,6 +26,7 @@ const command = z.strictObject({
   action: z.enum([
     'revoke',
     'navigate',
+    'wake',
     'show',
     'hide',
     'close',
@@ -99,6 +100,8 @@ export function registerBrowser(deps: {
 }) {
   const tabs = new Map<string, Tab>();
   const partitions = new Map<string, Session>();
+  /** Pages closed to save memory. Addresses stay in memory only: the workspace file keeps the origin alone. */
+  const asleep = new Map<string, { url: string; history: Electron.RestoreOptions }>();
   let network: Promise<Awaited<ReturnType<typeof startEgress>>> | undefined;
   let shown = '';
   let generation = 0;
@@ -109,6 +112,7 @@ export function registerBrowser(deps: {
   };
   const action = (id: string, name: string, url?: string) => send({ id, action: name, url });
   function close(id: string) {
+    asleep.delete(id);
     const tab = tabs.get(id);
     if (!tab) return;
     tabs.delete(id);
@@ -120,10 +124,11 @@ export function registerBrowser(deps: {
   }
   function reset() {
     generation++;
+    asleep.clear();
     for (const id of tabs.keys()) close(id);
   }
   const restricted = (u: URL) =>
-    deps.protectedPorts().includes(Number(u.port || (u.protocol === 'https:' ? 443 : 80)));
+    deps.protectedPorts().includes(Number(u.port || (/^(?:https|wss):$/.test(u.protocol) ? 443 : 80)));
   const preview = new AgentPreview({ owner: deps.owner, restricted, source: verificationSource });
   const externalKey = 'persist:aha-browser-v1';
   function partition(key: string, dev: URL | null) {
@@ -136,7 +141,12 @@ export function registerBrowser(deps: {
     ses.webRequest.onBeforeRequest((req, reply) => {
       const u = permitted(req.url, true);
       const allowed =
-        u && !clearing && deps.enabled() && (dev ? u.host === dev.host && !restricted(u) : !localHost(u.hostname));
+        u &&
+        !clearing &&
+        deps.enabled() &&
+        (dev
+          ? devResource(req.url, dev.origin, req.resourceType === 'mainFrame', restricted)
+          : !localHost(u.hostname));
       reply({ cancel: !allowed });
     });
     ses.on('will-download', (event, item, wc) => {
@@ -183,7 +193,7 @@ export function registerBrowser(deps: {
     if (!tab || !win || tab.key === externalKey || tab.sessionId !== sessionId) return null;
     const wc = tab.surface.wc;
     const { url, boundAt } = tab;
-    const documentId = tab.picker.documentId;
+    const site = devOrigin(url);
     const originalShown = () => shown === id && tabs.get(id) === tab && !wc.isDestroyed() && !wc.isCrashed();
     return {
       id,
@@ -201,19 +211,20 @@ export function registerBrowser(deps: {
         !clearing &&
         originalShown() &&
         tab.sessionId === sessionId &&
-        !wc.isLoadingMainFrame() &&
-        !tab.error &&
         !tab.picker.picking &&
-        documentId === tab.picker.documentId &&
-        wc.getURL() === url &&
-        tab.url === url,
+        devOrigin(tab.url) === site,
+      ready: () => !wc.isLoadingMainFrame() && !tab.error && wc.getURL() === url,
+      loading: () => originalShown() && wc.isLoadingMainFrame(),
       update: () => info(id, tab),
     };
   }
-  async function navigate(win: BrowserWindow, req: Command) {
-    const { id } = req;
+  function navigate(win: BrowserWindow, req: Command) {
     const u = destination(req.url ?? '', req.engine ?? 'off');
     if (!u) throw Error('请输入有效的网址或搜索词，不能包含凭据或文件路径');
+    return open(win, req, u);
+  }
+  async function open(win: BrowserWindow, req: Command, u: URL, history?: Electron.RestoreOptions) {
+    const { id } = req;
     const dev = localHost(u.hostname);
     if (dev && restricted(u)) throw Error('不能打开工作台内部服务');
     const key = dev
@@ -251,8 +262,12 @@ export function registerBrowser(deps: {
           )
           .sort((a, b) => a[1].touched - b[1].touched)[0];
         if (idle) {
-          close(idle[0]);
-          action(idle[0], 'sleep');
+          const [key, old] = idle;
+          const past = old.surface.wc.navigationHistory;
+          const page = { url: old.url, history: { entries: past.getAllEntries(), index: past.getActiveIndex() } };
+          close(key);
+          asleep.set(key, page);
+          action(key, 'sleep', page.url);
         } else if (tabs.size >= 12) throw Error('请先关闭不再使用的网页');
       }
       const surface = new BrowserSurface(win, ses, () => {
@@ -298,12 +313,6 @@ export function registerBrowser(deps: {
         if (name === 'will-navigate') wc.on(name, guard);
         else wc.on(name, guard);
       }
-      wc.on('did-start-navigation', (e) => {
-        if (e.isMainFrame) {
-          item.boundAt = Date.now();
-          preview.revoke(id);
-        }
-      });
       wc.on('did-start-loading', () => {
         item.error = undefined;
         update();
@@ -385,11 +394,16 @@ export function registerBrowser(deps: {
         }
       });
     }
+    // Another address than the one on screen is a page the person opened just now, so an earlier message cannot use it.
+    if (tab.url !== u.href) tab.boundAt = Date.now();
+    asleep.delete(id);
     tab.url = u.href;
     tab.error = undefined;
     tab.retries = 0;
     clearTimeout(tab.timer);
-    void tab.surface.wc.loadURL(u.href).catch(() => {});
+    const { wc } = tab.surface;
+    if (history?.entries.length) void wc.navigationHistory.restore(history).catch(() => {});
+    else void wc.loadURL(u.href).catch(() => {});
     info(id, tab);
   }
   async function run(win: BrowserWindow, req: Command) {
@@ -424,6 +438,12 @@ export function registerBrowser(deps: {
     if (op === 'navigate') {
       preview.revoke(id);
       return navigate(win, req);
+    }
+    if (op === 'wake') {
+      const page = asleep.get(id);
+      const url = page && !tabs.has(id) ? permitted(page.url) : null;
+      if (url) await open(win, req, url, page!.history);
+      return;
     }
     if (op === 'copy-image' || op === 'save-image') {
       const bytes = decodeMarkup(req.png);

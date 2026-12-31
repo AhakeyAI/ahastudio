@@ -4,9 +4,9 @@ import remarkGfm from 'remark-gfm';
 
 const isWebUrl = (url: string | undefined): url is string => /^https?:\/\//i.test(url ?? '');
 
-/** Opens a web page in the browser. Anything else is ignored: `openLink` would treat it as a local file. */
+/** Opens a web page in the system browser, where the person is signed in to GitHub. Anything else is ignored: `openLink` would treat it as a local file. */
 export function openWebPage(url: string | null | undefined): void {
-  if (url && isWebUrl(url)) void window.vibeMeet.shellPty.openLink?.({ target: url });
+  if (url && isWebUrl(url)) void window.vibeMeet.shellPty.openLink?.({ target: url, system: true });
 }
 
 export function WebLink({ url, className, children }: { url: string | null | undefined; className?: string; children?: ReactNode }) {

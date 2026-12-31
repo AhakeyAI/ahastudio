@@ -123,6 +123,8 @@ export function useBrowserPanel(
   const [opened, open] = useState(false);
   const [selected, select] = useState('');
   const [pages, setPages] = useState<Record<string, BrowserPageState>>({});
+  // Pages the host closed to save memory: their full address stays here until they are selected again.
+  const [asleep, setAsleep] = useState<Record<string, { url: string; title: string }>>({});
   const [link, setLink] = useState<Link>();
   const [error, setError] = useState('');
   const [menu, setMenu] = useState('');
@@ -148,6 +150,10 @@ export function useBrowserPanel(
       const next = { ...prev };
       for (const id of dead) delete next[id];
       return next;
+    });
+    setAsleep((prev) => {
+      const kept = Object.entries(prev).filter(([id]) => model.tabs.some((t) => t.id === id && !t.archived));
+      return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
     });
   }, [model.tabs]);
   const owned = model.tabs.filter((t) => t.scope === scope);
@@ -175,7 +181,8 @@ export function useBrowserPanel(
       return next;
     });
   }, [expired]);
-  const url = page?.url ?? tab?.origin ?? '';
+  const slept = tab && !page && sourceStatus === 'valid' ? asleep[tab.id] : undefined;
+  const url = page?.url ?? slept?.url ?? tab?.origin ?? '';
   const verifying = !!page?.verification;
   const zoom = page?.zoom ?? 1;
   const [narrow, setNarrow] = useState(window.innerWidth < 1020);
@@ -398,6 +405,12 @@ export function useBrowserPanel(
       },
     });
   }, [owner, canReturn, previous?.id, original?.url, scope]);
+  const titles = useRef<Record<string, string>>({});
+  for (const one of Object.values(pages)) if (one.title) titles.current[one.id] = one.title;
+  const waking = visible && !!slept;
+  useEffect(() => {
+    if (waking && id) void run('wake', { id, cwd: tab.cwd });
+  }, [waking, id]);
   const actions = useRef({ key, add, dismiss, id, cwd });
   actions.current = { key, add, dismiss, id, cwd };
   useEffect(() => {
@@ -426,6 +439,11 @@ export function useBrowserPanel(
           if (recent.size > 64) recent.delete(recent.keys().next().value!);
         }
         setPages((prev) => ({ ...prev, [state.id]: state }));
+        setAsleep((prev) => {
+          if (!prev[state.id]) return prev;
+          const { [state.id]: _awake, ...rest } = prev;
+          return rest;
+        });
         const site = origin(state.url);
         const owner = layout().tabs.find((t) => t.id === state.id)?.scope;
         if (owner && site && !state.loading && !state.error)
@@ -439,6 +457,8 @@ export function useBrowserPanel(
           save({ tabs: layout().tabs.map((t) => (t.id === state.id ? { ...t, origin: site } : t)) });
         }
       } else if (event.action === 'sleep') {
+        const title = titles.current[event.id] ?? '';
+        setAsleep((prev) => ({ ...prev, [event.id]: { url: event.url ?? '', title } }));
         setPages((prev) => {
           const next = { ...prev };
           delete next[event.id];
@@ -641,7 +661,7 @@ export function useBrowserPanel(
           {tabs.map((t) => (
             <div key={t.id} className="ab-tab" data-selected={t.id === id}>
               <button
-                title={pages[t.id]?.title || t.origin}
+                title={(pages[t.id] ?? asleep[t.id])?.title || t.origin}
                 onClick={() => {
                   setLink(undefined);
                   select(t.id);
@@ -652,7 +672,7 @@ export function useBrowserPanel(
                 ) : (
                   <Globe size={13} />
                 )}
-                <span>{pages[t.id]?.title || label(pages[t.id]?.url || t.origin)}</span>
+                <span>{(pages[t.id] ?? asleep[t.id])?.title || label(pages[t.id]?.url || t.origin)}</span>
               </button>
               {button('关闭网页', <X />, () => remove(t))}
             </div>
@@ -783,6 +803,7 @@ export function useBrowserPanel(
                 onClick={async () => {
                   const ok = await run('clear');
                   setPages({});
+                  setAsleep({});
                   remember({});
                   setMenu('');
                   if (ok) {
@@ -929,6 +950,12 @@ export function useBrowserPanel(
               </button>
               {url && <button onClick={() => external(url)}>系统浏览器打开</button>}
             </div>
+          </div>
+        ) : slept ? (
+          <div className="ab-card">
+            <Globe size={26} />
+            <p>正在恢复网页…</p>
+            <button onClick={() => void run('wake', { cwd: tab.cwd })}>重试</button>
           </div>
         ) : !page ? (
           <NewTab
