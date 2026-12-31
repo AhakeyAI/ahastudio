@@ -103,7 +103,7 @@ export function fakeScenario({
       version: '1',
       harness,
       evaluator,
-      repetitions,
+      repetitions: { train: repetitions, development: repetitions },
       evidenceBuilder: { build: (evaluation) => ({ uri: `evidence/${evaluation.evaluation_id}` }) },
       promptPack: {
         session: (kind, context) => ({ kind, context, output_schema: { type: 'object' } }),

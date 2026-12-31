@@ -25,10 +25,10 @@ export function checkScenarios(train, development) {
 }
 
 /** The most threads and optimizer sessions a run can take, for the person who pays for them. */
-export function plannedWork({ train, development, batch, runs, iterations, confirm }) {
+export function plannedWork({ train, development, batch, runs, devRuns, iterations, confirm }) {
   const perBatch = Math.min(batch, train) * runs;
   return {
-    threads: development * runs + iterations * (perBatch * (confirm ? 4 : 2) + development * runs),
+    threads: development * devRuns + iterations * (perBatch * (confirm ? 4 : 2) + development * devRuns),
     sessions: iterations * 3,
   };
 }
@@ -43,7 +43,7 @@ export async function improvePlaybook({ dir, playbook, train, development, setti
   try {
     const store = new RunStore({ runDir: dir, runId: 'playbook', transitionHook });
     const scenario = playbookScenario({
-      store, seed: playbook.text, train, development, repetitions: settings.runs, concurrency, runThread, log, forbiddenNames,
+      store, seed: playbook.text, train, development, repetitions: { train: settings.runs, development: settings.devRuns }, concurrency, runThread, log, forbiddenNames,
       fingerprint: `${settings.source.evalSha256}:${settings.agent.model}`,
     });
     store.writeOnceOrVerify('run.json', {
@@ -148,7 +148,7 @@ ${improved ? `<h2>改了什么</h2>${diffBlock(original.text, selected.text)}` :
 <h2>过程</h2><div class="steps">${iterations.map(step).join('')}</div>
 ${lessons.length ? `<h2>记下的经验</h2><ul>${lessons.map((lesson) => `<li>第 ${lesson.iteration + 1} 轮：${esc(lesson.statement)}</li>`).join('')}</ul>` : ''}
 <h2>用量</h2><p>跑题 ${spend.threads} 次（输入 ${spend.threadTokens.input.toLocaleString('en-US')}、输出 ${spend.threadTokens.output.toLocaleString('en-US')} token），分析和改写 ${spend.sessions} 次（输入 ${spend.sessionTokens.input.toLocaleString('en-US')}、输出 ${spend.sessionTokens.output.toLocaleString('en-US')} token）。</p>
-<h2>设置</h2><dl><dt>时间</dt><dd>${esc(startedAt)} 至 ${esc(finishedAt)}</dd><dt>每题重复</dt><dd>${settings.runs} 次</dd><dt>每轮训练题</dt><dd>${settings.batch} 道</dd><dt>采用前再测一遍</dt><dd>${settings.confirm ? '是' : '否'}</dd><dt>代码</dt><dd>${esc(settings.source.commit)}${settings.source.dirty ? '（有未提交的改动）' : ''}</dd></dl>
+<h2>设置</h2><dl><dt>时间</dt><dd>${esc(startedAt)} 至 ${esc(finishedAt)}</dd><dt>每题重复</dt><dd>训练题 ${settings.runs} 次，开发题 ${settings.devRuns} 次</dd><dt>每轮训练题</dt><dd>${settings.batch} 道</dd><dt>采用前再测一遍</dt><dd>${settings.confirm ? '是' : '否'}</dd><dt>代码</dt><dd>${esc(settings.source.commit)}${settings.source.dirty ? '（有未提交的改动）' : ''}</dd></dl>
 </main></body></html>
 `;
 }

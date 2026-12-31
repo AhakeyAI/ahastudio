@@ -20,7 +20,7 @@
 // `--improve <dir> --playbook <label>=template:<id> --train id,id --dev id,id` searches for a better version of that
 // playbook (agy). It runs the training scenarios, lets an agent explain the failures and propose one change to the
 // steps, and keeps it only when it scores strictly higher, twice. `--plan` prints the most it can cost and stops; the
-// same command continues an interrupted search. Also: [--batch 3] [--runs 2] [--iterations 3] [--max-threads n]
+// same command continues an interrupted search. Also: [--batch 3] [--runs 2] [--dev-runs 4] [--iterations 3] [--max-threads n]
 // [--optimizer-model <id>] [--no-confirm]. The result is a proposal in <dir>/improved.md; no template is changed.
 //
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.

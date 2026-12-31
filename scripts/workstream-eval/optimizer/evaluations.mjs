@@ -8,9 +8,10 @@ import { canonicalJson, checkEvaluation, cost, hexOf, isValid, sha256Digest } fr
 
 const ARTIFACT_PREFIX = { train: 'evaluations', development: 'quarantine/dev' };
 
+/** `repetitions` is a number per split: AutoSaddler has one for both, but a final ranking deserves more than a gate. */
 export class EvaluationRunner {
   constructor({ store, evaluator, repetitions, runInvocationId }) {
-    if (!(repetitions >= 1)) throw new Error('Evaluation repetitions must be positive');
+    if (!(repetitions.train >= 1) || !(repetitions.development >= 1)) throw new Error('Evaluation repetitions must be positive');
     Object.assign(this, { store, evaluator, repetitions, runInvocationId });
   }
 
@@ -38,7 +39,7 @@ export class EvaluationRunner {
       iteration,
       purpose,
       split,
-      repetitions: this.repetitions,
+      repetitions: this.repetitions[split],
       artifactDir: this.store.resolve(directory),
       attempts: new AttemptLog({ store: this.store, evaluationOperation: operation, candidate }),
     });

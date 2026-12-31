@@ -34,7 +34,7 @@ export async function improveCommand({ dir, scenarios, option, flag, repeated })
   const settings = {
     agent: { cli: agent, version: agentVersion(agent), model, timeoutMs: count('timeout-min', 6) * 60_000, sandbox: flag('sandbox') },
     optimizerModel: option('optimizer-model', model),
-    batch: count('batch', Math.min(3, train.length)), runs: count('runs', 2), iterations: count('iterations', 3), seed: count('seed', 1),
+    batch: count('batch', Math.min(3, train.length)), runs: count('runs', 2), devRuns: count('dev-runs', 4), iterations: count('iterations', 3), seed: count('seed', 1),
     confirm: !flag('no-confirm'), source: { ...await sourceVersion(), optimizerSha256: await optimizerVersion() },
   };
   const planned = plannedWork({ ...settings, train: train.length, development: development.length });

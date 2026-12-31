@@ -39,7 +39,7 @@ const TRAIN = [scenario('train-a', 'alpha.js'), scenario('train-b', 'beta.js'), 
 const DEV = [scenario('dev-a', 'delta.js'), scenario('dev-b', 'epsilon.js')];
 const SETTINGS = {
   agent: { cli: 'agy', version: '1', model: 'm', timeoutMs: 1, sandbox: false }, optimizerModel: 'm',
-  batch: 2, runs: 2, iterations: 2, seed: 1, confirm: true, maxThreads: 100, source: { commit: 'c', dirty: false, evalSha256: 'e' },
+  batch: 2, runs: 2, devRuns: 3, iterations: 2, seed: 1, confirm: true, maxThreads: 100, source: { commit: 'c', dirty: false, evalSha256: 'e' },
 };
 
 /** One search with scripted work. `propose(n)` is the n-th proposed playbook, or null for none. */
@@ -84,11 +84,11 @@ test('finds the planted improvement, measures it twice, and reports it as a prop
   assert.equal(summary.selected.developmentScore, 1);
   assert.deepEqual(summary.iterations.map((item) => item.outcome), ['accepted', 'no_training_failures']);
   assert.deepEqual(summary.iterations[0].confirmation, { before: 0, after: 1 });
-  // Seed dev 4, then before, after and both again 4 each, dev 4, and the second round's batch 4.
-  assert.equal(ran.length, 28);
+  // Seed dev 6, then before, after and both again 4 each, dev 6, and the second round's batch 4.
+  assert.equal(ran.length, 32);
   assert.ok(ran.length <= plannedWork({ ...SETTINGS, train: 3, development: 2 }).threads);
   assert.deepEqual(sessions.map((session) => session.kind), ['evolve', 'diagnose_patch', 'reflect', 'evolve']);
-  assert.equal(summary.spend.threads, 28);
+  assert.equal(summary.spend.threads, 32);
   const page = readFileSync(join(dir, 'report.html'), 'utf8');
   for (const words of ['找到了更好的写法', '出了问题要告诉我', '说清楚条件有用', '留出题']) assert.match(page, new RegExp(words));
 
@@ -100,15 +100,15 @@ test('finds the planted improvement, measures it twice, and reports it as a prop
 
 test('a gain that does not repeat is dropped, and without a gain nothing is proposed', async (t) => {
   const dir = scratch(t);
-  // Threads 5-8 measure the parent, 9-12 the change, which passes by luck; from then on it fails like the original.
-  const { summary, improvedFile } = await search(dir, { propose: () => USELESS, passes: (_playbook, _id, count) => count > 8 && count <= 12, settings: { ...SETTINGS, iterations: 1 } }).run();
+  // Threads 7-10 measure the parent, 11-14 the change, which passes by luck; from then on it fails like the original.
+  const { summary, improvedFile } = await search(dir, { propose: () => USELESS, passes: (_playbook, _id, count) => count > 10 && count <= 14, settings: { ...SETTINGS, iterations: 1 } }).run();
   assert.equal(improvedFile, null);
   assert.equal(existsSync(join(dir, 'improved.md')), false);
   assert.equal(summary.iterations[0].outcome, 'declined');
   assert.match(summary.iterations[0].reason, /did not repeat/);
   assert.match(readFileSync(join(dir, 'report.html'), 'utf8'), /没有找到更好的写法/);
 
-  const single = await search(scratch(t), { propose: () => USELESS, passes: (_playbook, _id, count) => count > 8 && count <= 12, settings: { ...SETTINGS, iterations: 1, confirm: false } }).run();
+  const single = await search(scratch(t), { propose: () => USELESS, passes: (_playbook, _id, count) => count > 10 && count <= 14, settings: { ...SETTINGS, iterations: 1, confirm: false } }).run();
   assert.equal(single.summary.iterations[0].outcome, 'accepted');
   assert.equal(single.improvedFile, null, 'a tie on development keeps the playbook people already use');
 });
@@ -150,7 +150,7 @@ test('the optimizing agent sees training threads and aggregate development score
 test('stopped at any point, it goes on to the same result and pays again only for what was running', async (t) => {
   const whole = search(scratch(t));
   const expected = (await whole.run()).summary;
-  for (let stop = 1; stop < 110; stop += 4) {
+  for (let stop = 1; stop < 120; stop += 4) {
     const dir = scratch(t);
     let transitions = 0;
     const first = search(dir, { hook: () => { if (++transitions === stop) throw new Error('stopped'); } });
@@ -168,7 +168,7 @@ test('stopped at any point, it goes on to the same result and pays again only fo
 
 test('a lost connection stops the search without counting as a failure, and it can go on', async (t) => {
   const dir = scratch(t);
-  const broken = search(dir, { threads: (count) => (count > 6 ? 'quota exhausted' : null) });
+  const broken = search(dir, { threads: (count) => (count > 8 ? 'quota exhausted' : null) });
   await assert.rejects(broken.run(), (error) => error.stopsRun && /quota exhausted/.test(error.message));
   const { summary } = await search(dir).run();
   assert.equal(summary.selected.developmentScore, 1);
