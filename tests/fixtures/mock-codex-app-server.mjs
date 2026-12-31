@@ -199,7 +199,14 @@ for await (const line of history) {
     }
     if (scenario === 'disconnect') process.exit(17);
     send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
-    if (prompt.includes('CRASH_LATER')) {
+    if (scenario === 'browser') {
+      const { checkBrowser } = await import('./mock-browser-calls.mjs');
+      const report = await checkBrowser(process.argv.slice(4), prompt, trace).catch(error => ({ failure: error.message.slice(0, 200) }));
+      appendFileSync(trace, JSON.stringify({ method: 'browser-check', report }) + '\n');
+      if (prompt.includes('检查工作区表单')) {
+        notify('item/agentMessage/delta', { turnId, itemId:'answer', delta:'已填写名称并更新预览，正在检查手机布局。' });
+      } else completed('completed','本轮检查结束');
+    } else if (prompt.includes('CRASH_LATER')) {
       notify('item/agentMessage/delta', { turnId, itemId: 'answer', delta: 'output before process crash' });
       setTimeout(() => process.exit(19), 120);
     } else if (prompt.includes('FAIL_LATER')) {

@@ -1,4 +1,7 @@
-import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { webImageDrafts } from '../../lib/web-image-drafts';
+import { VerifiedPageLink } from '../browser/VerifiedPageLink';
+import { WebImageCards } from './WebImageCards';
 import {
   ArrowUp, Check, ChevronDown, ChevronUp, Circle, CircleDot, Eye, FileText, GitBranch, Globe, ListTodo, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
@@ -42,7 +45,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
+  CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WebImageDraft, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -329,7 +332,7 @@ export interface SessionComposerProps {
   /** Keeps the unsent draft across tab switches (and its text across restarts) under this key. */
   draftKey?: string;
   /** Resolves true once the message was accepted, which clears the draft. */
-  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean }) => Promise<boolean>;
+  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean; webImages?: WebImageDraft[] }) => Promise<boolean>;
   onInterrupt: () => void;
   onSteer?: (text: string) => Promise<boolean>;
   handleRef?: Ref<ComposerHandle>;
@@ -387,7 +390,7 @@ export interface ComposerQueue {
   items: readonly AgentQueuedMessage[];
   paused: boolean;
   /** Takes a message out of the queue; resolves null when it already went out. */
-  take: (id: string) => Promise<AgentQueuedMessage | null>;
+  take: (id: string, discard: boolean, webBudget: number) => Promise<AgentQueuedMessage | null>;
   resume: () => void;
 }
 
@@ -576,6 +579,12 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   };
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/(?:brain|memory)$/iu.test(draft);
+  const web = useSyncExternalStore(
+    webImageDrafts.subscribe,
+    () => webImageDrafts.get(toolbar?.sessionId),
+    () => webImageDrafts.get(),
+  );
+  const webSending = useRef(false);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
   const [preparing, setPreparing] = useState(0);
   // Trigger state adapted from T3 Code `useComposerTriggerState.ts` (MIT): edits open suggestions
@@ -800,9 +809,10 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     setHighlight({ itemId, searchKey });
   }, [searchKey]);
 
+  const count = attached.length + web.length;
   const localSlashCommand = brainDraft || Boolean(slash) && runsSlashCommandLocally({
     text: draft,
-    holdsOnlyText: attached.length === 0,
+    holdsOnlyText: count === 0,
     hasTurns: Boolean(slash?.hasTurns),
     hasUsageLimits: Boolean(slash?.hasUsageLimits),
     canHistory: Boolean(slash?.canHistory),
@@ -817,8 +827,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const canSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
-  const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
+  const canSteer = Boolean(!web.length && props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
+  const hasDraftContent = Boolean(draft.trim() || count > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
   const placeholder = props.newChat
@@ -1015,10 +1025,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
    * images they go as plain files, which the agent can still open by path. Other files are saved as is.
    */
   const addFiles = async (list: readonly File[]) => {
+    if (queueBusy) return;
     if (!toolbar) return;
     const api = window.vibeMeet?.agentSessions;
     if (!api?.attachImage || !api.attachFile) return;
-    const room = MAX_ATTACHMENTS - attachedRef.current.length;
+    const room = MAX_ATTACHMENTS - attachedRef.current.length - web.length;
     if (list.length > room) toolbar.onNotify?.(`一条消息最多 ${MAX_ATTACHMENTS} 个附件`);
     const accepted = list.slice(0, Math.max(0, room));
     setPreparing((count) => count + accepted.length);
@@ -1076,18 +1087,22 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const send = async () => {
     if (brain.isBusy() || props.sending || props.steering || queueBusy) return;
+    if (webSending.current) return;
+    if (web.some(i => i.dataUrl) && (!imagesAllowed || !capabilities.images)) {
+      return toolbar?.onNotify?.('当前模型不接收图片，请移除网页引用后发送文字');
+    }
     const text = draft.trim();
     if (brainDraft && !isBrainCommand(text)) return toolbar?.onNotify?.(BRAIN_LOCAL_NOTICE);
     if (isBrainCommand(text)) {
-      if (attached.length || preparing) {
+      if (count || preparing) {
         toolbar?.onNotify?.('本地记忆命令不支持附件');
         return;
       }
       if (await brain.run(text) && draftRef.current === draft) clearDraft();
       return;
     }
-    if ((!text && attached.length === 0) || blocked || preparing > 0) return;
-    if (slash && attached.length === 0 && text) {
+    if ((!text && count === 0) || blocked || preparing > 0) return;
+    if (slash && count === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
         openModelPicker();
@@ -1179,25 +1194,43 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       ...attached.map((item) => item.attachment),
     ];
     const freshContext = Boolean(slash?.freshSessionArmed);
-    const options = freshContext ? { freshContext: true } : undefined;
-    if (await props.onSend(text, attachments, options)) {
-      if (draftRef.current === draft) clearDraft();
-      if (freshContext) slash?.onDisarmFreshSession();
-    }
+    if (attachments.length + web.length > MAX_ATTACHMENTS) return toolbar?.onNotify?.('消息附件过多，请先移除部分附件');
+    const options = freshContext || web.length ? { freshContext, ...(web.length ? { webImages: [...web] } : {}) } : undefined;
+    const target = toolbar?.sessionId;
+    webSending.current = !!web.length;
+    try {
+      if (await props.onSend(text, attachments, options)) {
+        if (target && web.length) webImageDrafts.remove(target, web.map(i => i.id));
+        if (draftRef.current === draft && attachedRef.current === attached) clearDraft();
+        if (freshContext) slash?.onDisarmFreshSession();
+      }
+    } finally { webSending.current = false; }
   };
 
   const [queueBusy, setQueueBusy] = useState(false);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const takeQueued = useCallback(async (id: string, edit: boolean) => {
-    if (!queue) return;
-    if (edit && (draftRef.current.trim() || attachedRef.current.length)) {
+    if (!queue || queueBusy || preparing || props.sending) return;
+    if (edit && (draftRef.current.trim() || attachedRef.current.length || webImageDrafts.get(toolbar?.sessionId).length)) {
       toolbar?.onNotify?.('输入框里还有内容，先发送或清空后再取回');
       return;
     }
-    setQueueBusy(true);
-    const message = await queue.take(id).finally(() => setQueueBusy(false));
+    let space: ReturnType<typeof webImageDrafts.reserve> | undefined;
+    let message;
+    try {
+      if (edit && toolbar) space = webImageDrafts.reserve(toolbar.sessionId);
+      setQueueBusy(true);
+      message = await queue.take(id, !edit, space?.budget ?? 0);
+    } catch (error) {
+      toolbar?.onNotify?.(error instanceof Error ? error.message : '无法取回消息');
+      return;
+    } finally {
+      space?.release();
+      setQueueBusy(false);
+    }
     if (!message || !edit) return;
+    if (message.webImages?.length && toolbar) webImageDrafts.append(toolbar.sessionId, message.webImages);
     setDraft(message.text);
     if (message.freshContext) slash?.onArmFreshSession();
     setAttached(message.attachments.flatMap((attachment): ComposerDraftAttachment[] => attachment.type === 'skill' ? [] : [{
@@ -1209,7 +1242,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       el?.focus();
       el?.setSelectionRange(message.text.length, message.text.length);
     });
-  }, [queue, toolbar, slash]);
+  }, [queue, toolbar, slash, queueBusy, preparing, props.sending]);
   const editQueued = useCallback((id: string) => void takeQueued(id, true), [takeQueued]);
   const removeQueued = useCallback((id: string) => void takeQueued(id, false), [takeQueued]);
 
@@ -1325,7 +1358,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         <SessionQueue
           queued={queue.items}
           paused={queue.paused}
-          busy={queueBusy || brain.isBusy()}
+          busy={queueBusy || brain.isBusy() || preparing > 0 || props.sending}
           onEdit={editQueued}
           onRemove={removeQueued}
           onResume={queue.resume}
@@ -1360,6 +1393,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               onSelect={choose}
             />
           )}
+          {toolbar?.sessionId && <VerifiedPageLink session={toolbar.sessionId} />}
+          {web.length > 0 && <WebImageCards items={web} sending={props.sending} />}
           {(attached.length > 0 || preparing > 0) && (
             <div className="asv-attach-strip">
               {attached.map((item) => item.kind === 'image' && item.previewUrl ? (
@@ -1388,6 +1423,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
           <textarea
             ref={inputRef}
             className="asv-composer-input"
+            readOnly={queueBusy}
             placeholder={placeholder}
             value={draft}
             rows={1}
@@ -1644,7 +1680,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <button
                     type="button"
                     className="asv-round-btn is-primary"
-                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy}
+                    disabled={(!draft.trim() && count === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy}
                     onClick={() => void send()}
                     aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                     title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

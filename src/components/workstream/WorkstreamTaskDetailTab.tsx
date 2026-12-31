@@ -168,7 +168,7 @@ export function WorkstreamTaskDetailTab({
   };
 
   const openExternal = (url: string) => {
-    void window.vibeMeet?.shellPty?.openLink?.({ target: url });
+    void window.vibeMeet?.shellPty?.openLink?.({ target: url, source: { workstreamId, taskId: task.id } });
   };
 
   return (

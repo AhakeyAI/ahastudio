@@ -45,6 +45,7 @@ import type {
   AgentSessionPolicy,
   AgentTurnAttachment,
   CodexModelOption,
+  WebImageDraft,
 } from '../types';
 import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
@@ -67,6 +68,8 @@ import { SessionTurnList } from './agent-session/SessionTurnList';
 import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
 
+import { useCanvasEnabled, useWidgetsEnabled, widgetsApi } from '../lib/widget-client';
+import { CanvasLayout } from './widgets/CanvasLayout';
 const LazyWidgetDialog = lazy(() =>
   import('./widgets/WidgetDialog').then((m) => ({ default: m.WidgetDialog })),
 );
@@ -274,15 +277,17 @@ export function AgentSessionView({
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
   const [switchingAgent, setSwitchingAgent] = useState(false);
-  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
+  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean; webImages?: WebImageDraft[] }) => {
     if (switchingAgent) return false;
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
       // Through the queue, a message written during a turn goes out after it, in order.
       const deliver = sessions.enqueue ?? sessions.send;
+      if (options?.webImages?.length && !sessions.enqueue) return false;
       const ok = await run('send', () => deliver({
         id: sessionId, text,
+        ...(options?.webImages?.length ? { webImages: options.webImages } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(options?.freshContext ? { freshContext: true } : {}),
         ...(nextPolicy && nextPolicy !== info?.policy ? { policy: nextPolicy } : {}),
@@ -411,6 +416,11 @@ export function AgentSessionView({
       && stillEmpty(agentSessionClient.getSession(oldId));
     setSwitchingAgent(true);
     try {
+      const records = await widgetsApi()?.list({ sessionId: oldId });
+      if (records && (!records.ok || records.value.some((r) => r.pinned))) {
+        onNotify?.('请保留原会话并新建对话，或先导出并取消固定画布');
+        return;
+      }
       const catalog = await launcherCatalog.ready();
       const capabilities = agent?.capabilities ?? catalog.drivers.find((driver) => driver.id === driverId)?.capabilities;
       const settings = await agentPermissionsClient.ready();
@@ -499,8 +509,8 @@ export function AgentSessionView({
     return {
       items: info.queued ?? [],
       paused: Boolean(info.queuePaused),
-      take: async (messageId: string) => {
-        const res = await unqueue({ id: sessionId, messageId });
+      take: async (messageId: string, discard: boolean, webBudget: number) => {
+        const res = await unqueue({ id: sessionId, messageId, discard, webBudget });
         if (!res.ok) onNotify?.(res.error);
         return res.ok ? res.message : null;
       },
@@ -515,6 +525,8 @@ export function AgentSessionView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const closeHistory = useCallback(() => setHistoryOpen(false), []);
   const [widgetsOpen, setWidgetsOpen] = useState(false);
+  const widgetsEnabled = useWidgetsEnabled();
+  const canvasEnabled = useCanvasEnabled();
   const openWidgets = useCallback(() => setWidgetsOpen(true), []);
   const closeWidgets = useCallback(() => setWidgetsOpen(false), []);
 
@@ -734,7 +746,7 @@ export function AgentSessionView({
       onRefreshUsageLimits: refreshUsageLimits,
       onCloseUsageLimits: closeUsageLimits,
       onOpenHistory: openHistory,
-      ...(window.vibeMeet?.widgets ? { onOpenWidgets: openWidgets, orchestratorOf } : {}),
+      ...(widgetsEnabled ? { onOpenWidgets: openWidgets, orchestratorOf } : {}),
       onRename: rename,
       ...(canSwarm ? { onSwarmCommand: runSwarmCommand } : {}),
       onGoalCommand: runGoalCommand,
@@ -744,7 +756,7 @@ export function AgentSessionView({
   }, [
     direct, sessionId, info, orchestratorOf, caps, canHistory, title, hasThreadTurns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
-    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, openWidgets, rename,
+    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, openWidgets, widgetsEnabled, rename,
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
 
@@ -809,6 +821,7 @@ export function AgentSessionView({
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
         <TimelineHistoryContext.Provider value={history.controls}>
+      <CanvasLayout sessionId={direct && canvasEnabled && sessionId ? sessionId : null} hidden={!!hidden} info={info}>
       <div className="agent-session-view" data-new-chat={startingChat || undefined} data-running={running || undefined}>
         {startingChat && <ConversationBackdrop />}
         <header className="asv-header">
@@ -940,7 +953,7 @@ export function AgentSessionView({
           </button>
         )}
 
-        {sessionId && widgetsOpen && (
+        {sessionId && widgetsEnabled && widgetsOpen && (
           <Suspense fallback={null}>
             <LazyWidgetDialog sessionId={sessionId} onClose={closeWidgets} />
           </Suspense>
@@ -1039,6 +1052,7 @@ export function AgentSessionView({
           </Suspense>
         )}
       </div>
+        </CanvasLayout>
         </TimelineHistoryContext.Provider>
         </SessionReplyRevealsContext.Provider>
       </SessionDisclosureContext.Provider>

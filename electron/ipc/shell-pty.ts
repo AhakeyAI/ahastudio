@@ -105,7 +105,28 @@ const persistedStageWindowSchema = z.object({
   archived: z.boolean().optional(),
   archivedAt: z.string().max(64).optional(),
 }).strict();
+// Link provenance only suggests a destination. It never grants access to a session or path.
+const sourceId = z.string().min(1).max(160).regex(/^[\w:.-]+$/);
+const linkSource = z.strictObject({
+  targetKey: sourceId.regex(/^(session|pty):/).optional(),
+  workstreamId: sourceId.optional(),
+  taskId: sourceId.optional(),
+});
 export const workspaceStateSetSchema = z.object({
+  browser: z.strictObject({
+    tabs: z.array(z.strictObject({
+      id: z.string().uuid(), scope: z.string().max(2048), cwd: z.string().max(1024),
+      source: z.string().max(160).optional(), archived: z.boolean().optional(),
+      binding: linkSource.extend({
+        agentId: sourceId.optional(), swarmId: sourceId.optional(), memberId: sourceId.optional(),
+        worktree: z.boolean().optional(),
+      }).optional(),
+      origin: z.string().max(512).refine(s => {
+        try { return !s || (/^https?:/.test(s) && new URL(s).origin === s); } catch { return false; }
+      }),
+    })).max(64).refine(tabs => new Set(tabs.map(t => t.id)).size === tabs.length),
+    width: z.number().int().min(300).max(4096), expanded: z.boolean(), engine: z.enum(['google','bing','off']),
+  }).optional().catch(undefined),
   version: z.literal(1),
   windows: z.array(persistedStageWindowSchema).max(64),
   activeWindowId: z.string().regex(PTY_ID_RE).nullable(),
@@ -114,6 +135,9 @@ export const workspaceStateSetSchema = z.object({
 export const shellPtyOpenLinkSchema = z.object({
   target: z.string().min(1).max(4096),
   cwd: z.string().max(1024).optional(),
+  source: linkSource.optional(),
+  /** A web page that needs the logins of the person's own browser, e.g. on GitHub. */
+  system: z.boolean().optional(),
 }).strict();
 
 export const shellPtyCheckPathsSchema = z.object({
@@ -438,7 +462,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   });
   handleSecure('shell-pty:open-link', {
     schema: shellPtyOpenLinkSchema, authorize, authorizeError,
-    handler: async ({ target, cwd }) => {
+    handler: async ({ target, cwd, source, system }) => {
       if (/^https?:\/\//i.test(target)) {
         let parsed: URL;
         try {
@@ -449,9 +473,15 @@ export function registerShellPtyIpc(ctx: IpcContext): {
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           return { ok: false, error: '不支持的链接协议' };
         }
-        const { shell } = await import('electron');
-        await shell.openExternal(parsed.toString());
-        return { ok: true, action: 'external' as const };
+        if (system) {
+          const { shell } = await import('electron');
+          await shell.openExternal(parsed.href);
+          return { ok: true, action: 'opened' as const };
+        }
+        const win = ctx.liveWindow();
+        if (!win || win.webContents.isDestroyed()) return { ok: false, error: '窗口不可用' };
+        win.webContents.send('browser:link', parsed.href, cwd, source);
+        return { ok: true, action: 'opened' as const };
       }
 
       const resolved = resolveTerminalLinkPath(target, cwd);

@@ -36,7 +36,7 @@ export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ ite
     } else if (link.kind === 'swarm') {
       openSwarmPanel(link.target);
     } else {
-      void openSessionFile(link.target, session);
+      void openSessionFile(link.target, session, scope && card.taskId ? { task: { workstreamId: scope, taskId: card.taskId } } : {});
     }
   };
   const links = linksOpen ? card.links : card.links.slice(0, 3);

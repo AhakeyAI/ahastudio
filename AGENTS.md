@@ -293,6 +293,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   a chat confirmation (`agent-runtime/widget-message.ts`). Template panels: `src/lib/workstream-template-widgets.ts`. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
   `tests/e2e-ui/06-html-widgets.spec.mjs`; after touching the frame, CSP or preload run `node scripts/widget-sandbox-smoke.cjs`; real CLI:
   `scripts/widget-acceptance.mjs` (uses quota).
+- In-app browser (`docs/browser-p1.md` to `p5.md`): `electron/ipc/browser.ts` owns the tabs (`WebContentsView`, no preload; the workspace keeps only a tab's origin, a slept tab's address stays in
+  memory). `electron/browser/`: `navigation.ts` (what may be opened or loaded), `egress.ts` (the one loopback proxy of external pages: an upstream proxy resolves names itself, local DNS only refuses
+  local ones), `element-picker.ts` + `grab-guest.ts` (element feedback), `agent-preview.ts` + `agent-tools.ts` (`BrowserOpen` / `Read` / `Screenshot` / `Console` / `Interact` for the person's own
+  conversations, in an isolated copy of the local page on screen). A local page may use other local ports, never `protectedPorts` in `main.ts`: add every new internal listener there. A reload or route change
+  keeps an Agent's preview and makes its `scan` stale; a person's stop blocks it for the turn. Two pins: `setPinned` is a Workstream's panel, `setCanvasPinned` the canvas beside a conversation
+  (`docs/browser-p4.md`). Renderer: `src/components/{browser,markup}/`, `src/components/widgets/WidgetCanvas.tsx`. Tests: `tests/browser-p*.test.mjs`, `tests/widget-canvas.test.mjs`,
+  `tests/e2e-ui/{08-browser,09-browser-markup,10-browser-elements,11-browser-worktrees,12-canvas,13-browser-agent}.spec.mjs`; `AHA_BROWSER_LIVE=1` adds public pages to 08.
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`

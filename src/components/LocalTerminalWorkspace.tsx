@@ -1,3 +1,5 @@
+import { forgetBrowserTabs, useBrowserPanel } from './browser/BrowserPane';
+import { webImageDrafts } from '../lib/web-image-drafts';
 import { agentSessionClient, isStandaloneSession } from '../lib/agent-session-client';
 import { SESSION_DRIVER_IDS } from '../lib/session-capabilities';
 import {
@@ -262,6 +264,7 @@ export function LocalTerminalWorkspace({
   const [searchOpen, setSearchOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
+  const browserClose = useRef<()=>void>(()=>{});
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [brainRequest, setBrainRequest] = useState<BrainPanelRequest | null>(null);
@@ -286,13 +289,21 @@ export function LocalTerminalWorkspace({
 
   // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
   const watchedTargets = watchedStageTargets(stageTabs);
-  const watchedSwarmKey = watchedTargets.swarmIds.join(',');
-  const watchedWsKey = watchedTargets.workstreamIds.join(',');
+  const browserModel = useSyncExternalStore(stageWindowStore.subscribe, stageWindowStore.browserLayout);
+  const bindings = browserModel?.tabs.filter(t => !t.archived).map(t => t.binding) ?? [];
+  const watchedSwarmKey = [...new Set([...watchedTargets.swarmIds, ...bindings.map(b => b?.swarmId).filter(Boolean)])].join(',');
+  const watchedWsKey = [...new Set([...watchedTargets.workstreamIds, ...bindings.map(b => b?.workstreamId).filter(Boolean)])].join(',');
 
   // Overview subscription covers terminal cwd/phase/exit/error without waking on background OSC titles.
   useSyncExternalStore(terminalSessionStore.subscribeOverview, terminalSessionStore.getOverviewSnapshot);
   const agents = useAgentStatuses();
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
+  const previousSessions = useRef<string[]>([]);
+  useEffect(() => {
+    const live = new Set(agentSessions.filter(s => s.status !== 'closed').map(s => s.id));
+    for (const id of previousSessions.current) if (!live.has(id)) webImageDrafts.drop(id);
+    previousSessions.current = [...live];
+  }, [agentSessions]);
   const subscribeWorkspaceWorkstreams = useCallback((listener: () => void) => {
     const offIndex = workstreamClient.subscribeIndex(listener);
     const offSpaces = watchedWsKey ? workstreamClient.subscribeSpaces(watchedWsKey.split(','), listener) : () => {};
@@ -543,6 +554,7 @@ export function LocalTerminalWorkspace({
   }, [commandSignal]);
 
   const toggleRightPanel = useCallback((next?: boolean) => {
+    browserClose.current();
     setRightPanel((value) => {
       const open = next ?? !value;
       localStorage.setItem('aha.rightPanel.open', open ? '1' : '0');
@@ -721,6 +733,10 @@ export function LocalTerminalWorkspace({
     const ids = new Set(liveWindowKey ? liveWindowKey.split('|') : []);
     const liveWs = new Set(liveWorkstreamKey ? liveWorkstreamKey.split('|') : []);
     const snapshotLoaded = Boolean(workstreamClient.getSnapshot().snapshot);
+    if (snapshotLoaded) {
+      const existing = new Set(workstreamClient.getSnapshot().snapshot?.workstreams.map(ws=>'ws:'+ws.id));
+      forgetBrowserTabs(t=>t.scope.startsWith('ws:') && !existing.has(t.scope));
+    }
     setStageTabs((prev) => {
       let next = pruneStageTabs(prev, (tab) => tab.kind !== 'preview' || ids.has(tab.windowId));
       for (const key of Object.keys(next)) {
@@ -918,6 +934,7 @@ export function LocalTerminalWorkspace({
   }), [agentTargets, focusAgentTarget, closeStageTab]);
 
   const forgetFolder = (path: string) => {
+    forgetBrowserTabs(t => t.scope === 'project:'+path || Boolean(t.cwd && isPathInside(path,t.cwd)));
     setDirectories((previous) => {
       const next = previous.filter((item) => !isPathInside(path, item));
       localStorage.setItem('aha.terminal.directories', JSON.stringify(next));
@@ -978,7 +995,7 @@ export function LocalTerminalWorkspace({
   const startingConversation = useRef(false);
   const hasDraft = (sessionId: string) => {
     const draft = composerDrafts.get(sessionId);
-    return Boolean(draft.text.trim() || draft.attachments.length);
+    return Boolean(draft.text.trim() || draft.attachments.length || webImageDrafts.get(sessionId).length);
   };
   const openConversation = async (provider: AgentDriverId, cwd: string): Promise<string | null> => {
     const res = await launchDesktopSession({ provider, cwd });
@@ -1313,11 +1330,12 @@ export function LocalTerminalWorkspace({
     [stage],
   );
 
-  const closeTab = (id: string) => {
+  const closeTab = async (id: string) => {
     const closing = windows.find((win) => win.id === id);
     // Closing the tab of a direct session ends it; Worker sessions keep running without a tab.
     if (closing?.type === 'agent-session' && isStandaloneSession(closing.workerId)) {
-      void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
+      const result = await window.vibeMeet?.agentSessions?.close({ id: closing.workerId }).catch(() => null);
+      if (!result?.ok) { handleNotify(result?.error ?? '关闭会话失败'); return; }
     }
     if (closing?.type === 'agent-session' && closing.workerId) timelineSnapshotStore.forget(closing.workerId);
     // Closing the secondary ends the split; closing the primary promotes the secondary.
@@ -1436,6 +1454,8 @@ export function LocalTerminalWorkspace({
   const windowActionsLatest: SidebarWindowActions = {
     rename: (id, title) => stageWindowStore.renameWindow(id, title),
     archive: (id) => {
+      const owner = stage.windows.find(win=>win.id===id)?.workerId;
+      if (owner) webImageDrafts.drop(owner);
       setStageTabs((prev) => forgetStageContext(prev, windowContextKey(id)));
       stageWindowStore.setWindowArchived(id, true);
     },
@@ -1446,17 +1466,14 @@ export function LocalTerminalWorkspace({
       if (win?.cwd) selectFolder(win.cwd);
       stage.setActiveWindow(id);
     },
-    remove: (id) => {
+    remove: async (id) => {
       const win = stage.windows.find((item) => item.id === id);
       if (!win) return;
       if (win.type === 'agent-session' && win.workerId) {
         const title = win.title;
         const reportCloseFailure = (detail: string) => handleNotify(`「${title}」的会话没有正常关闭：${detail}`);
-        Promise.resolve(window.vibeMeet?.agentSessions?.close({ id: win.workerId }))
-          .then((res) => {
-            if (res && !res.ok) reportCloseFailure(res.error ?? '未知错误');
-          })
-          .catch((error: unknown) => reportCloseFailure(error instanceof Error ? error.message : String(error)));
+        const result = await window.vibeMeet?.agentSessions?.close({ id: win.workerId }).catch(() => null);
+        if (!result?.ok) { reportCloseFailure(result?.error ?? '未知错误'); return; }
         timelineSnapshotStore.forget(win.workerId);
       }
       setStageTabs((prev) => forgetPreviewWindow(forgetStageContext(prev, windowContextKey(id)), id));
@@ -1564,6 +1581,7 @@ export function LocalTerminalWorkspace({
   };
 
   const handleKey = (event: globalThis.KeyboardEvent) => {
+    if (event.target instanceof Element && event.target.closest('.ab-pane, .markup-editor, .web-ref-preview, .grab-review')) return;
     if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
 
     if (pendingClosePane && active && activeLeafId) {
@@ -1836,6 +1854,16 @@ export function LocalTerminalWorkspace({
     </Suspense>
   ) : undefined;
   // The Workstream row stays marked while one of its sub-agent or preview tabs is on screen.
+  const browser = useBrowserPanel({
+    scope: stageWorkstreamId ? 'ws:' + stageWorkstreamId : 'project:' + (selectedCwd ?? ''),
+    cwd: panelCwd ?? '',
+    targetKey: agentTargets.find(t => t.isActive && t.isAgent)?.key,
+    agent: stageFocus.kind === 'agent' ? stageFocus.tab.target : undefined,
+    space: id => workstreamClient.spaceSnapshot(id),
+    swarm: id => swarmClient.getSnapshot().details[id],
+  }, stageCovered, dismissOverlay, agentTargets, target => focusAgentTarget(target, 'paste'));
+  browserClose.current = browser.closePanel;
+  const browserSide = browser.show && !browser.expanded;
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
@@ -1862,11 +1890,11 @@ export function LocalTerminalWorkspace({
       ref={rootRef}
       className="local-terminal-workspace"
       data-sidebar={sidebar}
-      data-right-panel={rightPanel}
+      data-right-panel={browserSide || (!browser.show && rightPanel)}
       data-chrome={chromeKind}
       data-overlay={stageCovered ? 'true' : undefined}
       style={{
-        '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px',
+        '--right-panel-width': browserSide ? browser.width+'px' : !browser.show && rightPanel ? `${rightWidth}px` : '0px',
         ...(sidebar ? { '--sidebar-width': `${effectiveSidebarWidth}px` } : {}),
       } as CSSProperties}
     >
@@ -1974,8 +2002,11 @@ export function LocalTerminalWorkspace({
           shortcut: formatShortcut(['Mod', '\\']),
           onToggle: toggleSplit,
         } : null}
-        rightPanelOpen={rightPanel}
+        browserOpen={browser.show}
+        onBrowser={window.vibeMeet?.browser ? browser.toggle : undefined}
+        rightPanelOpen={rightPanel && !browser.show}
         onToggleRightPanel={() => {
+          if(browser.show){browser.closePanel();toggleRightPanel(true);return;}
           if (stageCovered) {
             dismissOverlay();
             toggleRightPanel(true);
@@ -1996,9 +2027,10 @@ export function LocalTerminalWorkspace({
         onDoubleClick={onTitlebarDoubleClick}
         {...(customStrip ? { customStrip } : {})}
       />
+      {browser.panel}
       <RecoverableErrorBoundary boundaryId="workspace-right-panel" resetKey={rightTab} title="右侧面板出现了问题" className="is-workspace-right-panel">
       <WorkspaceRightPanelHost
-        open={rightPanel}
+        open={rightPanel && !browser.show}
         mode={rightPanelMode}
         workstreamId={stageWorkstreamId}
         swarmRequest={swarmRequest}
@@ -2083,7 +2115,7 @@ export function LocalTerminalWorkspace({
       <WorkspaceStage
         windows={stageWindows}
         activeId={stagePrimaryId}
-        overlayOpen={stageCovered}
+        overlayOpen={stageCovered || (browser.show && browser.expanded)}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}
         getLeafCount={getLeafCount}

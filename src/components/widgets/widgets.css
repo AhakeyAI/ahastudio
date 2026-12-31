@@ -58,6 +58,7 @@
 .aha-widget-frame { display: block; width: 100%; border: 0; background: transparent; }
 iframe.aha-widget-frame { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard) backwards; }
 .aha-widget-note { padding: 12px 16px; color: var(--status-danger-ink); font-size: var(--fs-dense); overflow-wrap: anywhere; }
+.aha-widget-note:not([role="alert"]) { color: var(--ink-muted); }
 
 /* What the app asks or reports inside a card: inset, so it never reads as part of the page below it. */
 .aha-widget-notice { display: flex; gap: 10px; margin: 2px 12px 12px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-canvas); animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo) backwards; }

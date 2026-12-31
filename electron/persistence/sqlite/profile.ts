@@ -382,7 +382,13 @@ export class Profile {
     try {
       const sharedDocs = runtime.prepare('SELECT workstream_id, path, sha256, size_bytes FROM shared_space_docs ORDER BY workstream_id, path_key').all()
         .map(row => ({ workstreamId: String(row.workstream_id), path: String(row.path), sha256: String(row.sha256), sizeBytes: Number(row.size_bytes) }));
-      const attachments = runtime.prepare('SELECT DISTINCT path FROM session_attachment_claims WHERE released_at IS NULL ORDER BY path').all().map(row => String(row.path));
+      // Only use references visible in this exact snapshot, never the live queue or current files.
+      const attachments = runtime.prepare(`SELECT path FROM session_attachment_claims WHERE released_at IS NULL
+        UNION SELECT s.id || '/web-' || json_extract(r.value, '$.id') || '.png' AS path
+        FROM agent_sessions s, json_each(s.payload, '$.markupRecovery') q, json_each(q.value, '$.markupRefs') r
+        WHERE s.kind='direct' AND s.closed_at IS NULL AND json_extract(r.value, '$.sessionId')=s.id
+          AND json_extract(r.value, '$.digest') <> 'text'
+        ORDER BY path`).all().map(row => String(row.path));
       const pendingSharedWrites = Number(runtime.prepare("SELECT COUNT(*) AS n FROM file_operations WHERE state='pending'").get()!.n);
       const pendingMemoryWrites = Number(app.prepare('SELECT COUNT(*) AS n FROM file_operations').get()!.n);
       return { sharedDocs, attachments, pendingSharedWrites, pendingMemoryWrites };

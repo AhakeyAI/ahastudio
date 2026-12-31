@@ -6,7 +6,7 @@ import {
   AtSign, BookOpen, ChevronLeft, ChevronRight, CircleAlert, Code, Globe, LayoutDashboard, Maximize2, MoreHorizontal, Pin, PinOff, RotateCw, Trash2, Wrench,
 } from 'lucide-react';
 import { widgetMention } from '../../lib/widget-bridge';
-import { parkedFrames, useWidget, widgetHeights, widgetsApi } from '../../lib/widget-client';
+import { openCanvas, parkedFrames, useCanvasEnabled, useWidget, useWidgetsEnabled, widgetHeights, widgetsApi } from '../../lib/widget-client';
 import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import type { WidgetRecord } from '../../types';
 import { useAgentSession } from '../agent-session/session-context';
@@ -62,6 +62,8 @@ function useNearScreen() {
 export function WidgetCard({ note }: { note: { id: string; name: string; version: number } }) {
   const record = useWidget(note.id);
   const [open, setOpen] = useState(false);
+  const enabled = useWidgetsEnabled();
+  if (!enabled) return <div className="aha-widget-line">生成式界面已关闭</div>;
   if (record === null) {
     return <div className="aha-widget-line" data-asv-row><LayoutDashboard size={13} aria-hidden="true" />组件「{note.name}」已删除</div>;
   }
@@ -89,10 +91,11 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
   /** Set where the widget can be folded to its head. */
   fold?: { open: boolean; onToggle: () => void };
 }) {
-  const { onNotify } = useAgentSession();
+  const { onNotify, sessionId } = useAgentSession();
   const conversation = useWidgetConversation(record);
   const scope = useContext(WorkstreamScopeContext);
   const { ref, live, onTouched } = useNearScreen();
+  const canvasEnabled = useCanvasEnabled();
   const [picked, setPicked] = useState<number | null>(null);
   const [dialog, setDialog] = useState<'view' | 'source' | null>(null);
   const [askNetwork, setAskNetwork] = useState(false);
@@ -148,6 +151,7 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
         {record.network && <span className="aha-widget-flag" title="你允许了这个组件联网"><Globe size={12} aria-hidden="true" />{narrow ? null : '可联网'}</span>}
         {record.workspaceRead && <span className="aha-widget-flag" title="它能读取这个 Workstream 的任务、代理和共享文档，不能修改"><BookOpen size={12} aria-hidden="true" />{narrow ? null : '读取工作区'}</span>}
         <span className="aha-widget-space" />
+        {canvasEnabled && !narrow && sessionId && sessionId === record.sessionId && <Button size="sm" variant="ghost" onClick={() => openCanvas(record, shown)}>在画布中打开</Button>}
         {errors.length > 0 && (
           <button type="button" className="aha-widget-flag is-error" aria-label={`${errors.length} 个错误`} aria-expanded={showErrors && open} onClick={() => { if (!open) fold?.onToggle(); setShowErrors((value) => !open || !value); }}>
             <CircleAlert size={12} aria-hidden="true" />{errors.length}{narrow ? null : ' 个错误'}

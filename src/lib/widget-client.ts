@@ -15,6 +15,9 @@ const ownedBy = (key: string, record: WidgetRecord) =>
 
 /** Records by id (`null`: deleted), fed by the host's events; an owner's list is asked for once. */
 class WidgetRecords {
+  enabled = false;
+  canvas = false;
+  private checked = false;
   private readonly records = new Map<string, WidgetRecord | null>();
   private readonly lists = new Map<string, WidgetRecord[]>();
   private readonly asked = new Set<string>();
@@ -76,7 +79,14 @@ class WidgetRecords {
   }
 
   private start(): void {
+    if (!this.checked && widgetsApi()) {
+      this.checked = true;
+      void widgetsApi()?.enabled().then((res) => {
+        if (res.ok) { this.enabled = res.value.enabled; this.canvas = res.value.canvas; this.emit(); }
+      });
+    }
     this.stop ??= widgetsApi()?.onEvent((event) => {
+      if (event.kind === 'enabled') { this.enabled = event.enabled; this.canvas = event.canvas; this.emit(); }
       if (event.kind === 'record') this.put(event.record.id, event.record);
       else if (event.kind === 'removed') this.put(event.id, null);
       for (const listener of [...this.eventListeners]) listener(event);
@@ -89,6 +99,21 @@ class WidgetRecords {
 }
 
 export const widgetRecords = new WidgetRecords();
+
+export function useWidgetsEnabled() {
+  return useSyncExternalStore(widgetRecords.subscribe, () => widgetRecords.enabled, () => false);
+}
+
+export function useCanvasEnabled() {
+  return useSyncExternalStore(widgetRecords.subscribe, () => widgetRecords.canvas, () => false);
+}
+
+/** Pinned beside its conversation. The pin of a widget a Workstream keeps belongs to that Workstream's panel. */
+export const canvasPinned = (record: WidgetRecord) => record.pinned === true && record.scope !== 'workstream';
+
+export function openCanvas(record: WidgetRecord, version: number) {
+  window.dispatchEvent(new CustomEvent('aha-open-canvas', { detail: { id: record.id, sessionId: record.sessionId, version } }));
+}
 
 /** The widget's record: undefined while it is asked for, null once it was deleted. */
 export function useWidget(id: string): WidgetRecord | null | undefined {

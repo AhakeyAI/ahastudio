@@ -59,6 +59,8 @@ const ROWS: readonly SettingsSearchEntry[] = [
   { settingId: 'agent-stall-warning', section: 'collaboration', title: '卡住提醒', keywords: ['超时', '分钟', '无输出'] },
   { settingId: 'auto-memory', section: 'memory', title: '自动记忆', keywords: ['memory.md', '偏好', 'memory'] },
   { settingId: 'html-widgets', section: 'memory', title: '交互组件', keywords: ['图表', '表单', 'widget', 'html'] },
+  { settingId: 'widget-canvas', section: 'memory', title: '成果画布', keywords: ['canvas', '固定', '标注', '导出', 'widget'] },
+  { settingId: 'agent-browser', section: 'memory', title: 'Agent 本地网页验证', keywords: ['浏览器', 'browser', '网页', 'localhost', '截图'] },
   { settingId: 'environment-list', section: 'environment', title: '运行环境检测', keywords: ['node.js', 'git', 'shell', 'mcp'] },
   { settingId: 'hooks-list', section: 'hooks', title: '各 CLI 的状态上报', keywords: ['hook', '运行中', '等待确认'] },
   { settingId: 'forge-account', section: 'forge', title: 'GitHub 登录', keywords: ['gh', '账号', '连接'] },

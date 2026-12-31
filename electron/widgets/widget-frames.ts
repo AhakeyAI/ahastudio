@@ -10,7 +10,7 @@ import { WIDGET_DOC_MAX, type WidgetWorkspaceDoc, type WidgetWorkspacePort, type
 /** A burst of Workstream changes reaches a widget as one new snapshot. */
 export const WORKSPACE_PUSH_MS = 500;
 
-export type WidgetPlace = 'inline' | 'dialog' | 'panel';
+export type WidgetPlace = 'inline' | 'dialog' | 'panel' | 'canvas';
 
 export interface WidgetWindow {
   frame: string;
@@ -24,6 +24,9 @@ export interface WidgetWindow {
 }
 
 interface OpenFrame extends WidgetWindow {
+  // Identity changes every time a window loses interaction rights, even if it later reappears.
+  owner: Readonly<{ widgetId: string; version: number }> | null;
+  readOnly: boolean;
   widgetId: string;
   token: string;
   network: boolean;
@@ -55,7 +58,16 @@ export class WidgetFrames {
   constructor(
     private readonly store: WidgetStore, private readonly emit: (event: WidgetFrameEvent) => void, private readonly workspaces: WidgetWorkspacePort | null = null,
     private readonly pushMs = WORKSPACE_PUSH_MS,
-  ) {}
+  ) {
+    store.onChange((event) => {
+      if (event.kind === 'state') return;
+      for (const frame of this.frames.values()) {
+        if (event.kind === 'removed' ? frame.widgetId === event.id :
+          frame.widgetId === event.record.id && !frame.readOnly &&
+          (frame.version !== event.record.latest || frame.network !== event.record.network)) this.close(frame.frame);
+      }
+    });
+  }
 
   /** A new window's address. The token is one unguessable host name, so windows share no origin and no address. */
   open(input: { id: string; version?: number; place: WidgetPlace; theme: WidgetTheme }) {
@@ -63,49 +75,69 @@ export class WidgetFrames {
     if (!record) throw new WidgetRefusal('no such widget');
     const version = input.version ?? record.latest;
     if (version < 1 || version > record.latest) throw new WidgetRefusal(`this widget has versions 1 to ${record.latest}`);
+    const readOnly = version !== record.latest;
+    // A conversation shows one live view at a time; the Workstream's panel stays beside it.
+    if (!readOnly && input.place !== 'panel') for (const old of this.windows(record.id)) if (old.place !== 'panel') this.close(old.frame);
     const frame: OpenFrame = {
-      frame: `f${++this.seq}`, widgetId: record.id, token: randomBytes(20).toString('hex'), version, network: record.network, theme: input.theme,
-      place: input.place, visible: true, width: 0, height: 0, since: Date.now(), value: null, ready: false,
-      workspace: this.workspaces !== null && isWorkstreamWidget(record) && record.workspaceRead === true, watching: false, sent: '', sentSeq: 0,
+      frame: `f${++this.seq}`, widgetId: record.id, token: randomBytes(20).toString('hex'), version, readOnly, network: !readOnly && record.network, theme: input.theme,
+      place: input.place, visible: true, width: 0, height: 0, since: Date.now(), value: null, ready: false, owner: null,
+      workspace: !readOnly && this.workspaces !== null && isWorkstreamWidget(record) && record.workspaceRead === true, watching: false, sent: '', sentSeq: 0,
     };
     this.frames.set(frame.frame, frame);
-    this.announce(record.id);
-    return { frame: frame.frame, url: `${WIDGET_SCHEME}://${frame.token}/`, version, network: record.network };
+    if (!readOnly) this.announce(record.id);
+    return { frame: frame.frame, url: `${WIDGET_SCHEME}://${frame.token}/`, version, readOnly, network: frame.network };
   }
 
   update(id: string, patch: { visible?: boolean; width?: number; height?: number; ready?: true; value?: unknown }): boolean {
     const frame = this.frames.get(id);
-    if (!frame) return false;
+    if (!frame || ('value' in patch && !frame.owner)) return false;
     const { ready, ...shown } = patch;
     Object.assign(frame, shown);
-    if (ready && !frame.ready) {
-      frame.ready = true;
+    if (ready) frame.ready = true;
+    if (!frame.visible && frame.owner) {
+      frame.owner = null;
+      frame.value = null;
+      this.cancelRuns(id, 'the window was hidden before it answered');
+    } else if (!frame.readOnly && frame.visible && frame.ready && !frame.owner) {
+      frame.owner = { widgetId: frame.widgetId, version: frame.version };
       for (const wake of [...this.readyWaits]) wake();
     }
-    if (shown.visible !== undefined || 'value' in shown) this.announce(frame.widgetId);
+    if (!frame.readOnly && (shown.visible !== undefined || 'value' in shown)) this.announce(frame.widgetId);
     return true;
   }
 
   /** The widget and version behind a window, for what its bridge reports. */
-  owner(id: string): { widgetId: string; version: number } | null {
-    const frame = this.frames.get(id);
-    return frame ? { widgetId: frame.widgetId, version: frame.version } : null;
+  owner(id: string) {
+    return this.frames.get(id)?.owner ?? null;
+  }
+
+  private cancelRuns(frame: string, error: string): void {
+    for (const [call, run] of this.runs) if (run.frame === frame) this.answer(frame, call, { ok: false, error });
+  }
+
+  canvas(frame: string, id: string, version: number): boolean {
+    const one = this.frames.get(frame);
+    return !!one && one.place === 'canvas' && one.widgetId === id && one.version === version && one.visible && one.ready;
   }
 
   close(id: string): void {
     const frame = this.frames.get(id);
     if (!frame) return;
     this.frames.delete(id);
-    for (const [call, run] of this.runs) if (run.frame === id) this.answer(id, call, { ok: false, error: 'the window closed before it answered' });
-    this.announce(frame.widgetId);
+    this.cancelRuns(id, 'the window closed before it answered');
+    if (!frame.readOnly) this.announce(frame.widgetId);
   }
 
   closeAll(): void {
     for (const id of [...this.frames.keys()]) this.close(id);
   }
 
+  closeCanvases(): void {
+    for (const frame of this.frames.values()) if (frame.place === 'canvas') this.close(frame.frame);
+  }
+
   windows(widgetId: string): WidgetWindow[] {
-    return [...this.frames.values()].filter((one) => one.widgetId === widgetId)
+    return [...this.frames.values()].filter((one) => one.widgetId === widgetId && !one.readOnly)
       .map(({ frame, version, place, visible, width, height, since, value }) => ({ frame, version, place, visible, width, height, since, value }));
   }
 
@@ -115,6 +147,7 @@ export class WidgetFrames {
     if (!frame) return new Response('Not found', { status: 404 });
     try {
       const html = await this.store.html(frame.widgetId, frame.version);
+      if (!this.frames.has(frame.frame)) return new Response('Not found', { status: 404 });
       return new Response(framedPage(html, frame.theme, { workspace: frame.workspace }), { status: 200, headers: widgetFrameHeaders(frame.network) });
     } catch {
       return new Response('Not found', { status: 404 });
@@ -128,7 +161,7 @@ export class WidgetFrames {
 
   /** Waits until some window shows `version`; false when none did in time (the conversation is not on screen). */
   async shown(widgetId: string, version: number, waitMs: number, signal?: AbortSignal): Promise<boolean> {
-    const showing = () => [...this.frames.values()].some((one) => one.widgetId === widgetId && one.version === version && one.ready);
+    const showing = () => [...this.frames.values()].some((one) => one.widgetId === widgetId && one.version === version && this.owner(one.frame));
     if (showing()) return true;
     return new Promise((resolve) => {
       const finish = (value: boolean) => {
@@ -147,8 +180,8 @@ export class WidgetFrames {
 
   /** Runs the body of an async function in one window: the named one, else the newest that is on screen. */
   run(widgetId: string, input: { frame?: string; code: string; waitMs: number }, signal?: AbortSignal): Promise<WidgetRunResult> {
-    const open = [...this.frames.values()].filter((one) => one.widgetId === widgetId && one.ready);
-    const target = input.frame ? open.find((one) => one.frame === input.frame) : open.filter((one) => one.visible).at(-1) ?? open.at(-1);
+    const open = [...this.frames.values()].filter((one) => one.widgetId === widgetId && this.owner(one.frame));
+    const target = input.frame ? open.find((one) => one.frame === input.frame) : open.at(-1);
     if (!target) return Promise.resolve({ ok: false, error: input.frame ? 'that window is not open' : 'no window shows this widget now: the person must have the conversation or the Workstream\'s panel on screen' });
     const call = randomBytes(8).toString('hex');
     return new Promise((resolve) => {

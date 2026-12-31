@@ -445,7 +445,28 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
+  browser: {
+    onLink: callback => {
+      const listener = (_, url, cwd, source) => source ? callback(url, cwd, source) : callback(url, cwd);
+      ipcRenderer.on('browser:link', listener);
+      return () => ipcRenderer.removeListener('browser:link', listener);
+    },
+    command: request => ipcRenderer.invoke('browser:command', request),
+    onEvent: callback => {
+      const listener = (_, message) => callback(message);
+      ipcRenderer.on('browser:event', listener);
+      return () => ipcRenderer.removeListener('browser:event', listener);
+    },
+  },
   widgets: {
+    enabled: () => ipcRenderer.invoke('widgets:enabled'),
+    pin: (opts) => ipcRenderer.invoke('widgets:pin', opts),
+    inspect: (opts) => ipcRenderer.invoke('widgets:inspect', opts),
+    restore: (opts) => ipcRenderer.invoke('widgets:restore', opts),
+    validate: (opts) => ipcRenderer.invoke('widgets:validate', opts),
+    capture: (opts) => ipcRenderer.invoke('widgets:capture', opts),
+    share: (opts) => ipcRenderer.invoke('widgets:share', opts),
+    exportHtml: (opts) => ipcRenderer.invoke('widgets:export-html', opts),
     list: (opts) => ipcRenderer.invoke('widgets:list', opts),
     get: (opts) => ipcRenderer.invoke('widgets:get', opts),
     source: (opts) => ipcRenderer.invoke('widgets:source', opts),

@@ -3,7 +3,7 @@
 // useSyncExternalStore compatibility.
 
 import { toast } from './toast';
-import { browserStore } from './browser-store';
+
 import { terminalSessionStore } from './terminal-session-store';
 import type { PersistedWorkspaceState } from '../types';
 import { decodeStagePreview, encodeStagePreview, stagePreviewIdentity, stagePreviewTitle, type StagePreview } from './stage-preview';
@@ -101,7 +101,12 @@ function ensureTerminalWindowLayout(win: StageWindow): StageWindow {
 class StageWindowStore {
   private state: StageWindowState = { ...initialState };
   private listeners = new Set<Listener>();
-  private browserUnsubs = new Map<string, () => void>();
+  private browser?: PersistedWorkspaceState['browser'];
+  browserLayout = () => this.browser;
+  saveBrowser(layout: NonNullable<PersistedWorkspaceState['browser']>) {
+    this.browser = layout;
+    this.update({});
+  }
   private closingPanes = new Set<string>();
   private modifiedBeforeHydrate = false;
   // Persisting before the saved state is read would overwrite it with the initial one-tab state.
@@ -130,6 +135,12 @@ class StageWindowStore {
       this.hydrated = true;
       const saved = res.state;
       if (!saved) return;
+      if (saved.browser) {
+        if (!this.browser) this.browser = saved.browser;
+        else this.browser = {...this.browser, tabs:[...this.browser.tabs, ...saved.browser.tabs.filter(t => !this.browser!.tabs.some(item => item.id === t.id))].slice(0,64)};
+        this.state = { ...this.state };
+        this.notify();
+      }
       const restored = saved.windows
         .filter((w) =>
           w.type === 'activity' ||
@@ -195,7 +206,7 @@ class StageWindowStore {
       this.state.activeWindowId && windows.some((w) => w.id === this.state.activeWindowId)
         ? this.state.activeWindowId
         : (windows[0]?.id ?? null);
-    const payload: PersistedWorkspaceState = { version: 1, windows, activeWindowId };
+    const payload: PersistedWorkspaceState = { version: 1, windows, activeWindowId, ...(this.browser ? {browser:this.browser} : {}) };
     // The main process reports rejected or failed saves as { ok: false }, not as a rejection.
     void api.set(payload).then(
       (res) => { if (!res.ok) console.warn('[workspace-state] save failed:', res.error); },
@@ -261,34 +272,8 @@ class StageWindowStore {
     const id = fixedId ?? genId();
 
     if (type === 'browser') {
-      const tab = await browserStore.openTab();
-      if (!tab) return;
-      const window: StageWindow = {
-        id,
-        type: 'browser',
-        title: '新标签页',
-        browserTabId: tab.id,
-      };
-      const unsub = browserStore.subscribe(() => {
-        const snap = browserStore.getSnapshot();
-        const bTab = snap.tabs.find((t) => t.id === tab.id);
-        if (bTab) {
-          const current = this.state.windows.find((w) => w.id === id);
-          if (current && current.title !== bTab.title && bTab.title !== '新标签页') {
-            this.update({
-              windows: this.state.windows.map((w) =>
-                w.id === id ? { ...w, title: bTab.title } : w,
-              ),
-            });
-          }
-        }
-      });
-      this.browserUnsubs.set(id, unsub);
-      this.update({
-        windows: [...this.state.windows, window],
-        activeWindowId: id,
-      });
-      await browserStore.setActiveTab(tab.id);
+      globalThis.dispatchEvent(new CustomEvent('aha:browser-open'));
+      return;
     } else if (type === 'terminal') {
       const title = opts?.title ?? '终端';
       const window: StageWindow = {
@@ -315,7 +300,6 @@ class StageWindowStore {
         this.update({ windows: [...this.state.windows, window] });
         return;
       }
-      await browserStore.setVisible(false);
       this.update({
         windows: [...this.state.windows, window],
         activeWindowId: id,
@@ -347,7 +331,6 @@ class StageWindowStore {
         this.update({ windows: [...this.state.windows, window] });
         return;
       }
-      await browserStore.setVisible(false);
       this.update({
         windows: [...this.state.windows, window],
         activeWindowId: id,
@@ -596,15 +579,6 @@ class StageWindowStore {
       }
     }
 
-    if (win.type === 'browser' && win.browserTabId) {
-      const unsub = this.browserUnsubs.get(id);
-      if (unsub) {
-        unsub();
-        this.browserUnsubs.delete(id);
-      }
-      await browserStore.closeTab(win.browserTabId);
-    }
-
     const newWindows = this.state.windows.filter((w) => w.id !== id);
     let newActiveId = this.state.activeWindowId;
     if (newActiveId === id) {
@@ -614,33 +588,10 @@ class StageWindowStore {
     }
 
     this.update({ windows: newWindows, activeWindowId: newActiveId });
-
-    if (newActiveId) {
-      const nextWin = newWindows.find((w) => w.id === newActiveId);
-      if (nextWin?.type === 'browser' && nextWin.browserTabId) {
-        await browserStore.setActiveTab(nextWin.browserTabId);
-        await browserStore.setVisible(true);
-      } else {
-        await browserStore.setVisible(false);
-      }
-    }
   }
 
   async setActiveWindow(id: string): Promise<void> {
-    const win = this.state.windows.find((w) => w.id === id);
-    if (!win) return;
-
-    const prevWin = this.state.windows.find((w) => w.id === this.state.activeWindowId);
-    if (prevWin?.type === 'browser' && win.type !== 'browser') {
-      await browserStore.setVisible(false);
-    }
-
-    this.update({ activeWindowId: id });
-
-    if (win.type === 'browser' && win.browserTabId) {
-      await browserStore.setActiveTab(win.browserTabId);
-      await browserStore.setVisible(true);
-    }
+    if (this.state.windows.some(w => w.id === id)) this.update({ activeWindowId: id });
   }
 
   /** Archives (or restores) a tab; an archived tab leaves the stage but keeps its session or PTY. */
@@ -717,7 +668,6 @@ class StageWindowStore {
     }
     const filePath = encodeStagePreview(preview);
     if (!filePath) return null;
-    if (activate) await browserStore.setVisible(false);
     const id = genId();
     const window: StageWindow = {
       id,
@@ -732,80 +682,14 @@ class StageWindowStore {
 
   async openFile(filePath: string): Promise<void> {
     const fileName = filePath.split('/').pop() || filePath;
-    const ext = fileName.split('.').pop()?.toLowerCase();
-
-    if (ext === 'html' || ext === 'htm') {
-      await this.openHtmlInBrowser(filePath, fileName);
-      return;
-    }
-
     const existing = this.state.windows.find((w) => w.type === 'file' && w.filePath === filePath);
     if (existing) {
       await this.setActiveWindow(existing.id);
       return;
     }
 
-    const prevWin = this.state.windows.find((w) => w.id === this.state.activeWindowId);
-    if (prevWin?.type === 'browser') {
-      await browserStore.setVisible(false);
-    }
 
-    const id = genId();
-    const window: StageWindow = { id, type: 'file', title: fileName, filePath };
-    this.update({
-      windows: [...this.state.windows, window],
-      activeWindowId: id,
-    });
-  }
 
-  private async openHtmlInBrowser(filePath: string, fileName: string): Promise<void> {
-    const fileUrl = `file://${filePath}`;
-    const existingBrowserWin = this.state.windows.find(
-      (w) => w.type === 'browser' && w.filePath === filePath,
-    );
-    if (existingBrowserWin) {
-      await this.setActiveWindow(existingBrowserWin.id);
-      return;
-    }
-
-    const tab = await browserStore.openTab(fileUrl);
-    if (!tab) {
-      await this.openFileAsRegularFile(filePath, fileName);
-      return;
-    }
-
-    const id = genId();
-    const window: StageWindow = {
-      id,
-      type: 'browser',
-      title: fileName,
-      browserTabId: tab.id,
-      filePath,
-    };
-
-    const unsub = browserStore.subscribe(() => {
-      const snap = browserStore.getSnapshot();
-      const bTab = snap.tabs.find((t) => t.id === tab.id);
-      if (bTab) {
-        const current = this.state.windows.find((w) => w.id === id);
-        if (current && current.title !== bTab.title && bTab.title !== '新标签页') {
-          this.update({
-            windows: this.state.windows.map((w) =>
-              w.id === id ? { ...w, title: bTab.title } : w,
-            ),
-          });
-        }
-      }
-    });
-    this.browserUnsubs.set(id, unsub);
-    this.update({
-      windows: [...this.state.windows, window],
-      activeWindowId: id,
-    });
-    await browserStore.setActiveTab(tab.id);
-  }
-
-  private async openFileAsRegularFile(filePath: string, fileName: string): Promise<void> {
     const id = genId();
     const window: StageWindow = { id, type: 'file', title: fileName, filePath };
     this.update({

@@ -22,13 +22,14 @@ export type WidgetMessage =
   | { kind: 'error'; source: 'console' | 'blocked' | 'uncaught'; text: string }
   | { kind: 'answer'; id: string; ok: true; json?: string }
   | { kind: 'answer'; id: string; ok: false; error: string }
-  | { kind: 'change'; id: string; ops: unknown[] }
-  | { kind: 'send' | 'fill'; id: string; json: string }
+  | { kind: 'change'; id: string; ops: unknown[]; revision: number }
+  | { kind: 'send' | 'fill'; id: string; json: string; revision: number }
   | { kind: 'presence-set'; json: string }
   | { kind: 'workspace'; id: string; watch: boolean }
   | { kind: 'workspace-doc'; id: string; path: string };
 
 const isId = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= ID_MAX;
+const isRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 function isJson(text: string): boolean {
   try {
@@ -69,13 +70,13 @@ export function widgetMessage(data: unknown): WidgetMessage | null {
       return { kind: 'answer', id, ok, json };
     }
     case 'change':
-      return isId(message.id) && Array.isArray(message.ops) && message.ops.length > 0 && message.ops.length <= OPS_MAX
-        ? { kind: 'change', id: message.id, ops: message.ops }
+      return isId(message.id) && isRevision(message.revision) && Array.isArray(message.ops) && message.ops.length > 0 && message.ops.length <= OPS_MAX
+        ? { kind: 'change', id: message.id, ops: message.ops, revision: message.revision }
         : null;
     case 'send':
     case 'fill':
-      return isId(message.id) && typeof message.json === 'string' && message.json.length <= SEND_MAX && isJson(message.json)
-        ? { kind: message.kind, id: message.id, json: message.json }
+      return isId(message.id) && isRevision(message.revision) && typeof message.json === 'string' && message.json.length <= SEND_MAX && isJson(message.json)
+        ? { kind: message.kind, id: message.id, json: message.json, revision: message.revision }
         : null;
     case 'presence-set':
       return typeof message.json === 'string' && message.json.length <= PRESENCE_MAX && isJson(message.json)

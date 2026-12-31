@@ -342,34 +342,67 @@ export type ListDirResult =
   | { ok: true; path: string; parent: string | null; entries: DirListEntry[] }
   | { ok: false; error: string };
 
-export interface BrowserTabInfo {
+export interface BrowserLinkSource {
+  targetKey?: string;
+  workstreamId?: string;
+  taskId?: string;
+}
+export interface BrowserBinding extends BrowserLinkSource {
+  agentId?: string;
+  swarmId?: string;
+  memberId?: string;
+  worktree?: boolean;
+}
+export interface BrowserLayout {
+  tabs: { id: string; scope: string; cwd: string; origin: string; archived?: boolean; source?: string; binding?: BrowserBinding }[];
+  engine: 'google' | 'bing' | 'off';
+  width: number;
+  expanded: boolean;
+}
+export interface BrowserPageState {
+  verification?: { sessionId:string;expires:number;last:string;count:number;device:string;opened:boolean };
+  developer: boolean; documentId: number;
+  id: string; instance: number; url: string; title: string; loading: boolean; back: boolean; forward: boolean;
+  zoom: number; error?: string; matches?: string;
+}
+export interface BrowserElement {
+  key: number; source: string; capturedAt: number; dataUrl: string;
+  tag: string; name: string; role: string; text: string; selector: string;
+  rect: { x: number; y: number; width: number; height: number };
+  viewport: { width: number; height: number };
+  styles: Record<string, string>;
+  react?: { components: string; source: string };
+}
+export type BrowserGrabEvent = { instance: number; documentId: number } & (
+  | {kind:'picked'; request:string; item:BrowserElement; additive?:boolean; copyAs?:'text'|'image'}
+  | {kind:'tool'; request:string; tool:'g'|'a'|'d'|'exit'|'drag'|'review'|'notes'|'copy'|'image'}
+  | {kind:'stop'|'warning'|'busy'; request:string; message?:string}
+  | {kind:'reset'}
+  | {kind:'errors'; recording:boolean; errors:string[]}
+);
+export type BrowserEvent = { page: BrowserPageState } | { action: string; id: string; url?: string } | {id:string; grab:BrowserGrabEvent};
+export interface BrowserShot {
+  source: string; capturedAt: number; width: number; height: number; dpr: number; zoom: number; dataUrl: string;
+}
+export interface WebImageDraft {
+  summary?: string;
   id: string;
-  url: string;
-  title: string;
-  isLoading: boolean;
-  canGoBack: boolean;
-  canGoForward: boolean;
+  sessionId: string;
+  source: string;
+  capturedAt: number;
+  dataUrl: string;
 }
-
-export interface BrowserStateSnapshot {
-  tabs: BrowserTabInfo[];
-  activeTabId: string | null;
-  visible: boolean;
-}
-
 export interface BrowserApi {
-  openTab: (url?: string) => Promise<{ ok: true; tab: BrowserTabInfo } | { ok: false; error: string }>;
-  closeTab: (tabId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  setActive: (tabId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  navigate: (tabId: string, url: string) => Promise<{ ok: boolean }>;
-  back: (tabId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  forward: (tabId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  reload: (tabId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  setBounds: (bounds: { x: number; y: number; width: number; height: number; dpr: number }) => Promise<{ ok: true } | { ok: false; error: string }>;
-  setVisible: (visible: boolean) => Promise<{ ok: true } | { ok: false; error: string }>;
-  getState: () => Promise<BrowserStateSnapshot>;
-  capturePage: (tabId?: string) => Promise<{ ok: true; pngBase64: string; width: number; height: number } | { ok: false; error: string }>;
-  onStateUpdate: (cb: (state: BrowserStateSnapshot) => void) => () => void;
+  onLink: (cb: (url: string, cwd?: string, source?: BrowserLinkSource) => void) => () => void;
+  command: (request: {
+    action: string; id: string; cwd?: string; url?: string; engine?: BrowserLayout['engine'];
+    instance?: number; png?: string; value?: number;
+    request?: string; documentId?: number; keys?: number[]; note?: boolean; notes?:number; selectionText?:string;
+    sessionId?: string;
+    device?: { width: number; height: number };
+    bounds?: { x: number; y: number; width: number; height: number };
+  }) => Promise<{ ok: boolean; error?: string; shot?: BrowserShot; rects?: ([number,number,number,number]|null)[]; cancelled?: boolean }>;
+  onEvent: (callback: (event: BrowserEvent) => void) => () => void;
 }
 
 export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
@@ -535,6 +568,9 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
+  recoveryOnly?: boolean;
+  markupRefs?: readonly { id: string }[];
+  webImages?: WebImageDraft[];
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -668,11 +704,12 @@ export interface AgentSessionsApi {
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
+    webImages?: WebImageDraft[];
     hostComposed?: true;
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult<{ queued: boolean }>;
-  unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
+  unqueue?: (opts: { id: string; messageId: string; discard?: boolean; webBudget?: number }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
   /** Codex's catalog, or with `id` the models that session's driver offered. */
   models: (opts?: { id?: string }) => AgentSessionResult<{ models: CodexModelOption[] }>;
@@ -875,7 +912,7 @@ export interface WidgetRecord {
   /** An agent changed it since the person allowed the network; off until they allow it again. */
   networkPaused?: boolean;
 }
-export type WidgetPlace = 'inline' | 'dialog' | 'panel';
+export type WidgetPlace = 'inline' | 'dialog' | 'panel' | 'canvas';
 /** What `aha.workspace` shows a widget; the renderer only passes it on. */
 export interface WidgetWorkspaceValue { seq: number; snapshot: Record<string, unknown> }
 export interface WidgetWindow {
@@ -883,6 +920,7 @@ export interface WidgetWindow {
 }
 export type WidgetStateSnapshot = { revision: number; value: Record<string, unknown> };
 export type WidgetEvent =
+  | { kind: 'enabled'; enabled: boolean; canvas: boolean }
   | { kind: 'record'; record: WidgetRecord }
   | { kind: 'removed'; id: string; sessionId: string | null }
   | { kind: 'workspace'; frame: string; value: WidgetWorkspaceValue }
@@ -890,7 +928,19 @@ export type WidgetEvent =
   | { kind: 'windows'; id: string; windows: WidgetWindow[] }
   | { kind: 'run'; frame: string; call: string; code: string };
 export type WidgetResult<T = void> = Promise<{ ok: true; value: T } | { ok: false; error: string; detail?: string }>;
+export interface WidgetVersion {
+  version: number; latest: number; revision: number; restoredFrom: number | null;
+  readOnly: boolean; snapshotAt: number | null; html: string;
+}
 export interface WidgetsApi {
+  enabled: () => WidgetResult<{ enabled: boolean; canvas: boolean }>;
+  pin: (opts: { id: string; pinned: boolean }) => WidgetResult;
+  inspect: (opts: { id: string; version: number }) => WidgetResult<WidgetVersion>;
+  restore: (opts: { id: string; frame: string; from: number; latest: number; revision: number; mode: 'snapshot' | 'keep' | 'empty' }) => WidgetResult<WidgetRecord>;
+  validate: (opts: { frame: string; id: string; version: number; revision: number }) => WidgetResult<boolean>;
+  capture: (opts: { frame: string; id: string; version: number; x: number; y: number; width: number; height: number }) => WidgetResult<BrowserShot>;
+  share: (opts: { id: string; version: number; png: string }) => WidgetResult<string>;
+  exportHtml: (opts: { id: string; version: number }) => WidgetResult<boolean>;
   list: (opts: { sessionId: string } | { workstreamId: string }) => WidgetResult<WidgetRecord[]>;
   get: (opts: { id: string }) => WidgetResult<WidgetRecord | null>;
   source: (opts: { id: string; version?: number }) => WidgetResult<string>;
@@ -904,10 +954,10 @@ export interface WidgetsApi {
   workspace: (opts: { frame: string; watch: boolean }) => WidgetResult<WidgetWorkspaceValue>;
   workspaceDoc: (opts: { frame: string; path: string }) => WidgetResult<{ path: string; revision: number; content: string }>;
   open: (opts: { id: string; version?: number; place: WidgetPlace; theme: WidgetTheme }) =>
-    WidgetResult<{ frame: string; url: string; version: number; network: boolean; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
+    WidgetResult<{ frame: string; url: string; version: number; network: boolean; readOnly: boolean; snapshotAt: number | null; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
   update: (opts: { frame: string; visible?: boolean; width?: number; height?: number; ready?: true; value?: string }) => WidgetResult<boolean>;
   close: (opts: { frame: string }) => WidgetResult;
-  change: (opts: { frame: string; ops: unknown[] }) => WidgetResult<{ revision: number }>;
+  change: (opts: { frame: string; revision: number; ops: unknown[] }) => WidgetResult<{ revision: number }>;
   error: (opts: { frame: string; source: string; text: string }) => WidgetResult;
   answer: (opts: { frame: string; call: string; ok: boolean; json?: string; error?: string }) => WidgetResult<boolean>;
   onEvent: (cb: (event: WidgetEvent) => void) => () => void;
@@ -1044,6 +1094,9 @@ export interface VibeMeetApi {
     openLink?: (opts: {
       target: string;
       cwd?: string;
+      source?: BrowserLinkSource;
+      /** Web pages only: the system browser, without asking. */
+      system?: boolean;
     }) => Promise<
       | { ok: true; action: 'external' | 'opened' | 'revealed'; path?: string }
       | { ok: false; error?: string }
@@ -1574,6 +1627,8 @@ export interface OrchestrationSettings {
   autoMemoryEnabled?: false;
   /** Agents may show interactive HTML widgets (default on; `false` when off). */
   htmlWidgetsEnabled?: false;
+  widgetCanvasEnabled?: false;
+  agentBrowserEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
   memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
   /** Sub-agent turns running at once (default 4; 0 = no cap). */
@@ -1602,6 +1657,8 @@ export interface OrchestrationSettingsPatch {
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
   htmlWidgetsEnabled?: boolean;
+  widgetCanvasEnabled?: boolean;
+  agentBrowserEnabled?: boolean;
   memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
   maxRunningAgents?: number;
   maxRunningAgentsPerCli?: number;
@@ -1808,6 +1865,7 @@ export interface PersistedPaneMeta {
 }
 
 export interface PersistedWorkspaceState {
+  browser?: BrowserLayout;
   version: 1;
   windows: Array<{
     id: string;

@@ -1,3 +1,7 @@
+import { BROWSER_TOOLS, browserTools } from './browser/agent-tools.js';
+import type { AgentPreview } from './browser/agent-preview.js';
+import type { ControlPlaneMount } from './agent-runtime/control-plane.js';
+import { registerBrowser } from './ipc/browser.js';
 import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, net, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { WorkstreamDeliveries } from './workstream/workstream-deliveries.js';
@@ -70,7 +74,7 @@ import { registerWidgetsIpc } from './ipc/widgets.js';
 import { WIDGET_SCHEME } from './widgets/widget-frame.js';
 import { WidgetFrames } from './widgets/widget-frames.js';
 import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
-import { WidgetStore } from './widgets/widget-store.js';
+import { isWorkstreamWidget, WidgetStore } from './widgets/widget-store.js';
 import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { createForgeIssueLinks, createForgeService, createForgeWatch } from './forge-host.js';
@@ -578,6 +582,7 @@ function openDataFolder() {
   void shell.openPath(target);
 }
 
+let restoredAtBoot = false;
 /** Lets the person pick a backup generation (this Profile's or any folder) and switches it in. */
 async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Promise<boolean> {
   const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
@@ -621,6 +626,7 @@ async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Prom
   if (confirm === '取消') return false;
   try {
     const result = await restoreAtStartup({ generationDir, profilesRoot: paths.profiles, profileRoot, openProfile, allowIncomplete: !manifest.complete });
+    restoredAtBoot = true;
     console.info('[profile] restored backup generation', result.manifest.id, 'previous Profile kept at', result.preservedAs);
     return true;
   } catch (err) {
@@ -679,7 +685,7 @@ async function openProfileAtStartup() {
     const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
     if (result.kind === 'opened') {
       if (result.restored.applied) console.info('[profile] restored backup generation', result.restored.generation, 'previous Profile kept at', result.restored.preservedAs);
-      return { profile: result.profile, created: result.created };
+      return { profile: result.profile, created: result.created, restored: result.restored.applied };
     }
     if (quitting) return undefined;
     const next = await recoverAtStartup(result);
@@ -706,6 +712,11 @@ async function startApp() {
     }
   });
   if (quitting) return;
+  if (!profile.readOnly && (started.restored || started.created || restoredAtBoot)) {
+    const browserSession = session.fromPartition('persist:aha-browser-v1');
+    await browserSession.clearData();
+    await browserSession.clearCache();
+  }
   const db = profile.appState;
   const memoryRoot = paths.memory;
   const workspace = await installWorkspaceState(db);
@@ -1174,6 +1185,7 @@ async function startApp() {
   controlPlane.useReceipts(deliveryLedger.receipts());
   // HTML widgets of the person's own conversations and Workstreams; independent of memory and auto-teaming.
   const widgetsEnabled = () => swarmSettings().htmlWidgetsEnabled !== false;
+  const canvasEnabled = () => widgetsEnabled() && swarmSettings().widgetCanvasEnabled !== false;
   const openConversation = (sessionId: string) => agentSessions.list().find((info) => info.id === sessionId && info.status !== 'closed');
   const widgetEvent = (event: unknown) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('widgets:event', event); };
   const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)), (id) => Boolean(workstreamStore.getWorkstream(id)));
@@ -1261,10 +1273,15 @@ async function startApp() {
       setTimeout(forgeChanged, 4_000).unref();
     },
   });
-  controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(swarmControlMount(swarmService)))));
-  controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(workstreamControlMount(workstreamService)))));
+  let preview: AgentPreview | undefined;
+  const agentBrowserEnabled = () => swarmSettings().agentBrowserEnabled !== false;
+  const conversationTools = <C>(mount: ControlPlaneMount<C>) =>
+    pullRequests.extend(browserTools(widgets.extend(mount), (caller) => agentBrowserEnabled() ? widgets.sessionOf(caller) : null, async (id, call, signal) =>
+      preview ? preview.call(id, call, signal) : { status: 'unavailable' }));
+  controlPlane.mount(brain.extend(conversationTools(swarmControlMount(swarmService))));
+  controlPlane.mount(brain.extend(conversationTools(workstreamControlMount(workstreamService))));
   // Plain conversations get project memory on its own plane, without any coordination tools.
-  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), (mount) => pullRequests.extend(widgets.extend(mount)));
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), conversationTools);
   controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
@@ -1278,6 +1295,9 @@ async function startApp() {
   syncWorkstreamAutonomy();
   await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(() => {
+    if (!widgetsEnabled()) widgetFrames.closeAll();
+    else if (!canvasEnabled()) widgetFrames.closeCanvases();
+    widgetEvent({ kind: 'enabled', enabled: widgetsEnabled(), canvas: canvasEnabled() });
     syncWorkstreamAutonomy();
     void agentModels.pruneKinds()
       .then((changed) => { for (const id of changed) if (workstreamStore.getWorkstream(id)) workstreamStore.notifyChanged(id, 'agent-models'); })
@@ -1291,7 +1311,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -1302,7 +1322,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
@@ -1313,7 +1333,7 @@ async function startApp() {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
       // These tools are optional: a missing one never blocks a plain conversation, but warm one briefly before Turn 1.
-      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : PULL_REQUEST_CHECK, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : PULL_REQUEST_CHECK, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES, ...BROWSER_TOOLS], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -1415,7 +1435,8 @@ async function startApp() {
     brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()),
     brainMemory: memoryEnabled,
     brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
-    turnNote: (sessionId) => widgets.errorNote(sessionId),
+    turnNote: (sessionId) => (widgets.errorNote(sessionId) ?? '') + (preview?.note(sessionId) ?? '') || null,
+    onStopInteraction: (sessionId) => preview?.end(sessionId),
     onSessionRemoved: (sessionId) => {
       void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error));
       forgetForgeLink(`session:${sessionId}`);
@@ -1424,6 +1445,7 @@ async function startApp() {
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
       attachmentKey: (path) => attachmentKey(attachmentsRoot, path),
+      attachmentsRoot,
     },
     flushOrchestration: async (id, dispatchOrchestrator) => {
       await workstreamStore.flushWorkstreamDurable(id);
@@ -1437,13 +1459,31 @@ async function startApp() {
     defaultWorkstreamId: () => workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId(),
     // A turn that edited its memory file with its own tools gets the record's turn end (put back, keep out, attribute).
     // Returned so the session's next turn reads memory only after it (bounded).
-    onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
+    onTurnEnded: (sessionId, turn) => {
+      preview?.end(sessionId);
+      return memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null;
+    },
   });
   void widgetStore.sweep().catch((error) => console.warn('[widgets] sweep failed:', error));
   void forgeIssues.load().catch((error) => console.warn('[forge] the issues of conversations were not read:', error));
   void forgeWatch.load().then(() => forgeWatch.tick()).catch((error) => console.warn('[forge] pull request links were not read:', error));
   protocol.handle(WIDGET_SCHEME, (request) => widgetFrames.page(request.url));
-  mainPageGone = () => widgetFrames.closeAll();
+  const browser = registerBrowser({
+    window: () => mainWindow,
+    verificationEnabled: agentBrowserEnabled,
+    owner: id => {
+      const info = openConversation(id);
+      const ws = info?.workstreamId;
+      if (!info || (ws && (workstreamService.isDeleting(ws) || workstreamStore.isWorkstreamReadOnly(ws)))) return null;
+      return agentSessions.browserOwner(id);
+    },
+    enabled: () => !profile.readOnly && !persistenceFatal && !quitting,
+    protectedPorts: () => [agentHookServer?.port ?? 0, controlPlane.listening ? Number(new URL(controlPlane.url('brain')).port) : 0],
+  });
+  preview = browser.preview;
+  const offBrowserSettings = onOrchestrationSettingsChanged(browser.settingsChanged);
+  mainPageGone = () => { widgetFrames.closeAll(); browser.reset(); };
+  app.once('will-quit', browser.shutdown);
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
   rememberDriverModels = (cliId, models) => {
     if ((AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) {
@@ -1629,7 +1669,23 @@ async function startApp() {
     },
   });
   ipcCtx.workstreamService = workstreamService;
+  const confirmCanvasRemoval = async (sessions: string[], wholeWorkstream = false) => {
+    await widgetStore.settled();
+    const pins = sessions.flatMap((id) => widgetStore.list(id)).filter((r) => r.pinned && !isWorkstreamWidget(r));
+    if (!pins.length) return true;
+    const win = ipcCtx.liveWindow();
+    if (!win) return false;
+    const result = await dialog.showMessageBox(win, {
+      type: 'warning', message: wholeWorkstream ? '删除 Workstream 也会删除固定画布和共享空间' : '删除对话也会删除固定画布及其全部数据',
+      detail: pins.map((r) => r.name + ' · ' + r.latest + ' 个版本').join('\n') +
+        '\n\n如需保留，请先取消并在画布中导出。' + (wholeWorkstream ? '' : '已发布的静态副本不受影响。'),
+      buttons: ['取消，先保留', wholeWorkstream ? '删除 Workstream 和画布' : '删除对话和画布'], defaultId: 0, cancelId: 0,
+    });
+    return result.response === 1;
+  };
   const workstreamIpc = registerWorkstreamIpc(ipcCtx, {
+    confirmDeletion: (id) => confirmCanvasRemoval(agentSessions.list()
+      .filter((s) => s.workstreamId === id && s.sessionRole === 'orchestrator').map((s) => s.id), true),
     service: workstreamService,
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
@@ -1702,6 +1758,8 @@ async function startApp() {
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   let piModelsProbe: Promise<CodexModelOption[]> | null = null;
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
+    ownsWidget: (sessionId, id) => widgetStore.get(id)?.sessionId === sessionId,
+    confirmClose: (sessionId) => confirmCanvasRemoval([sessionId]),
     catalog: codexCatalog,
     drivers: driverRegistry,
     isDriverInstalled: (provider) => driverRegistry.has(provider) && localTools.get(provider).launch !== null,
@@ -1715,6 +1773,7 @@ async function startApp() {
     },
     attachmentsDir: () => attachmentsRoot,
     attachmentClaims: sessionHistory,
+    skipAttachmentCleanup: profile.readOnly,
     history: subAgentTimelines,
     assertWritable: assertSessionWritable,
     modelSettings: {
@@ -1979,7 +2038,19 @@ async function startApp() {
   });
   const disposeWidgets = registerWidgetsIpc({
     isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
-    enabled: widgetsEnabled, store: widgetStore, frames: widgetFrames,
+    enabled: widgetsEnabled, canvasEnabled, store: widgetStore, frames: widgetFrames,
+    window: () => ipcCtx.liveWindow() ?? null,
+    share: async (record, version, png) => {
+      const id = isWorkstreamWidget(record) ? record.workstreamId : record.sessionId === null ? undefined : openConversation(record.sessionId)?.workstreamId;
+      if (!id || !workstreamService) throw Error('Missing owning Workstream');
+      workstreamService.store.assertWritable(id);
+      const path = 'canvas/' + (record.name.replace(/[^\p{L}\p{N}_-]/gu, '_').slice(0, 36) || 'canvas') + '-v' + version + '-' + Date.now() + '.png';
+      await workstreamService.spaceDoc(workstreamService.personCaller(id), {
+        action: 'write', path, mime: 'image/png', contentBase64: png.toString('base64'), expectedVersion: 0,
+      });
+      await workstreamService.store.flushDurable();
+      return path;
+    },
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
     workstreamOf: (sessionId) => openConversation(sessionId)?.workstreamId ?? null,
   });
@@ -2009,6 +2080,8 @@ async function startApp() {
     disposeSearch();
     disposeProfileBackup();
     disposeWidgets();
+    offBrowserSettings();
+    preview?.revoke();
     offWidgetWorkspaces();
     widgetFrames.closeAll();
     // Always disposed so the final state is saved; sessions resume on the next launch.

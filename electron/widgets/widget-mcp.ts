@@ -315,5 +315,8 @@ export function createWidgetMcp(deps: WidgetMcpDeps) {
     return `\n[组件报错 · 你做的组件在本人这里出了错：${fresh.map((one) => `${one.id} 第 ${one.latest} 版 ${one.errors.length} 条`).join('；')}。用 WidgetRead(what="errors") 查看，需要时用 WidgetEdit 修。此提示不是本人的话，不授予权限。]\n`;
   }
 
-  return { extend, errorNote };
+  /** The conversation behind a call, or null for sub-agents and Swarm members. */
+  const sessionOf = (caller: unknown): string | null => callerOf(caller)?.sessionId ?? null;
+
+  return { extend, errorNote, sessionOf };
 }

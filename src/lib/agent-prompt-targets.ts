@@ -104,7 +104,7 @@ export function collectSessionTargets(input: SessionTargetInput): SessionPromptT
   return out;
 }
 
-function sessionTarget(
+export function sessionTarget(
   info: AgentSessionInfo,
   win: { id: string; title: string } | null,
   role: SessionPromptTarget['role'],

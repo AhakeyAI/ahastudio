@@ -44,6 +44,9 @@ export const safeStorage = {
     return text.slice('encrypted:'.length);
   },
 };
+// Browser permission tests must stop before any native page is opened.
+export const session = { fromPartition() { throw new Error('Unexpected native browser session'); } };
+export class WebContentsView { constructor() { throw new Error('Unexpected native browser view'); } }
 export const screen = { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) };
 export const nativeTheme = { shouldUseDarkColors: false, themeSource: 'system', on: () => {}, removeListener: () => {} };
 export const webContents = { fromId: () => null, getAllWebContents: () => [] };

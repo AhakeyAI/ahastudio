@@ -98,10 +98,13 @@ test('a window serves its own version at an unguessable address and answers runs
   const events = [];
   const frames = new WidgetFrames(store, (event) => events.push(event));
   const { id } = await store.create('s', 'n', '<!doctype html><p>v1</p>');
+  const original = frames.open({ id, place: 'inline', theme });
+  assert.match(original.url, /^aha-widget:\/\/[0-9a-f]{40}\/$/);
+  await store.write(id, { html: '<p>v2</p>' });
+  assert.equal((await frames.page(original.url)).status, 404);
   const opened = frames.open({ id, place: 'inline', theme });
   assert.match(opened.url, /^aha-widget:\/\/[0-9a-f]{40}\/$/);
-  await store.write(id, { html: '<p>v2</p>' });
-  const page = await frames.page(opened.url);
+  const page = await frames.page(frames.open({ id, place: 'dialog', theme, version: 1 }).url);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /^<!doctype html><script>[\s\S]*<p>v1<\/p>$/);
   assert.equal((await frames.page('aha-widget://' + '0'.repeat(40) + '/')).status, 404);
@@ -233,13 +236,12 @@ test('the network a person allowed ends with an agent\'s next version, and a con
   online = true;
   assert.deepEqual(await drive(), ['failed', 'ok']);
 
-  // The page loaded with the network keeps it until it loads again, so it stays out of reach as well.
+  // A new version closes the page that loaded with the network, so nothing keeps it.
   online = false;
   const edited = await m.call(direct, 'WidgetEdit', { widget, edits: [{ old: 'one', new: 'two' }] });
   assert.match(edited.network, /asked again/);
   assert.deepEqual([store.get(widget).network, store.get(widget).networkPaused], [false, true]);
-  assert.deepEqual(await drive(), ['refused', 'refused']);
-  m.frames.close(frame);
+  assert.deepEqual([m.frames.online(widget), m.frames.windows(widget).length], [false, 0]);
   show();
   assert.deepEqual(await drive(), ['failed', 'ok']);
 
@@ -442,19 +444,22 @@ test('aha.workspace is in the page only with the permission, which every request
   assert.equal(events.length, 1, 'nothing is pushed once the person took the permission back');
 });
 
-test('inline, enlarged and panel windows of one widget share its state and presence', async (t) => {
+test('a conversation shows one live window of a widget, and the Workstream panel stays beside it', async (t) => {
   const { database } = await memoryProfile(t, 'aha-widgets-');
   const store = await WidgetStore.open(database, () => true);
   const events = [];
   const frames = new WidgetFrames(store, (event) => events.push(event));
   store.onChange((event) => events.push(event));
   const { id } = await store.createForWorkstream('ws1', 'n', '<p>', { sessionId: 's' });
-  const opened = ['inline', 'dialog', 'panel'].map((place) => frames.open({ id, place, theme }));
-  assert.equal(new Set(opened.map((one) => one.url)).size, 3);
-  assert.deepEqual(events.at(-1).windows.map((one) => one.place), ['inline', 'dialog', 'panel']);
-  frames.update(opened[2].frame, { value: { cursor: 1 } });
-  assert.deepEqual(events.at(-1).windows.map((one) => one.value), [null, null, { cursor: 1 }]);
-  await store.changeState(frames.owner(opened[2].frame).widgetId, [['s', ['done'], true]]);
+  const inline = frames.open({ id, place: 'inline', theme });
+  const opened = ['dialog', 'panel'].map((place) => frames.open({ id, place, theme }));
+  assert.equal(new Set([inline, ...opened].map((one) => one.url)).size, 3);
+  assert.equal((await frames.page(inline.url)).status, 404, 'enlarging it closed the inline window');
+  assert.deepEqual(events.at(-1).windows.map((one) => one.place), ['dialog', 'panel']);
+  for (const one of opened) frames.update(one.frame, { ready: true });
+  frames.update(opened[1].frame, { value: { cursor: 1 } });
+  assert.deepEqual(events.at(-1).windows.map((one) => one.value), [null, { cursor: 1 }]);
+  await store.changeState(frames.owner(opened[1].frame).widgetId, [['s', ['done'], true]]);
   assert.deepEqual(events.at(-1), { kind: 'state', id, revision: 1, value: { done: true } });
   assert.deepEqual(await store.state(frames.owner(opened[0].frame).widgetId), { revision: 1, value: { done: true } });
 });
@@ -594,6 +599,12 @@ test('the renderer takes only well-formed frame messages', async () => {
   const { widgetMessage, widgetSendText, widgetMention } = await source('../src/lib/widget-bridge.ts');
   const say = (message) => widgetMessage({ channel: 'aha-widget', ...message });
   assert.deepEqual(say({ kind: 'ready', extra: 1 }), { kind: 'ready' });
+  for (const kind of ['send', 'fill', 'change']) {
+    const payload = { kind, id: 'a', ...(kind === 'change' ? { ops: [1] } : { json: '{}' }) };
+    assert.equal(say(payload), null);
+    assert.equal(say({ ...payload, revision: -1 }), null);
+    assert.deepEqual(say({ ...payload, revision: 2 }), { ...payload, revision: 2 });
+  }
   assert.equal(widgetMessage({ kind: 'ready' }), null);
   for (const bad of [null, 'x', { kind: 'size', height: NaN }, { kind: 'size', height: -1 }, { kind: 'send', id: 'a', json: '{' }, { kind: 'send', id: 'a', json: JSON.stringify('x'.repeat(70_000)) }, { kind: 'change', id: 'a', ops: [] }, { kind: 'change', id: '', ops: [1] }, { kind: 'network', on: true },
     { kind: 'workspace', id: 'a' }, { kind: 'workspace', id: '', watch: true }, { kind: 'workspace-doc', id: 'a', path: 1 }, { kind: 'workspace-doc', id: 'a', path: 'x'.repeat(513) }, { kind: 'pin', id: 'a' }]) {

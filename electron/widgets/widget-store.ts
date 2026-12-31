@@ -51,7 +51,7 @@ export type WidgetChange =
   | { kind: 'state'; id: string; revision: number; value: WidgetStateValue };
 
 export type WidgetDatabase = Pick<AppState,
-  'readWidgets' | 'readWidgetHtml' | 'readWidgetState' | 'saveWidget' | 'saveWidgetState' | 'deleteWidgets'>;
+  'readWidgets' | 'readWidgetVersion' | 'readWidgetHtml' | 'readWidgetState' | 'saveWidget' | 'saveWidgetState' | 'deleteWidgets'>;
 
 /** A refusal whose text the caller may show as is. */
 export class WidgetRefusal extends Error {}
@@ -74,6 +74,9 @@ function checkedHtml(html: string): string {
   if (Buffer.byteLength(html) > WIDGET_HTML_MAX) refuse('the HTML is larger than 1 MiB');
   return html;
 }
+
+/** The person allowed the network for the content they saw, not for the next version. */
+const withoutNetwork = (current: WidgetRecord) => (current.network ? { network: false, networkPaused: true } : {});
 
 export class WidgetStore {
   private readonly records = new Map<string, WidgetRecord>();
@@ -157,7 +160,7 @@ export class WidgetStore {
     return this.change(id, async (current) => {
       const html = checkedHtml('html' in input ? input.html : editedHtml(await this.html(id, current.latest), input.edits));
       const record: WidgetRecord = {
-        ...current, latest: current.latest + 1, updatedAt: this.now(), errors: [], ...(current.network ? { network: false, networkPaused: true } : {}),
+        ...current, latest: current.latest + 1, updatedAt: this.now(), errors: [], ...withoutNetwork(current),
       };
       await this.save(record, { number: record.latest, html });
       return structuredClone(record);
@@ -177,9 +180,41 @@ export class WidgetStore {
     return { revision, value: document ?? {} };
   }
 
-  changeState(id: string, ops: readonly unknown[]): Promise<{ revision: number }> {
+  /** Pinned beside its conversation; a widget a Workstream keeps is pinned in that Workstream's panel instead. */
+  setCanvasPinned(id: string, pinned: boolean): Promise<void> {
+    return this.change(id, (current) => this.save({ ...(isWorkstreamWidget(current) ? refuse('kept by its Workstream') : current), pinned }));
+  }
+
+  inspect(id: string, version?: number) {
+    return this.change(id, async (current) => {
+      const number = version ?? current.latest;
+      const info = await this.db.readWidgetVersion({ id, version: number });
+      if (number < 1 || number > current.latest || info.html === null) return refuse('this version is no longer stored');
+      const live = await this.state(id);
+      const readOnly = number !== current.latest;
+      return {
+        version: number, latest: current.latest, revision: live.revision, restoredFrom: info.restoredFrom,
+        readOnly, snapshotAt: info.snapshot?.at ?? null, html: info.html,
+        state: readOnly ? info.snapshot ?? { revision: 0, value: {} } : live,
+      };
+    });
+  }
+
+  restore(id: string, from: number, latest: number, revision: number, mode: 'snapshot' | 'keep' | 'empty', preview?: () => boolean) {
+    return this.change(id, async (current) => {
+      if (from >= latest || latest !== current.latest || (await this.state(id)).revision !== revision) return refuse('stale version');
+      const html = await this.html(id, from);
+      if (preview && !preview()) return refuse('stale version');
+      const record: WidgetRecord = { ...current, latest: latest + 1, updatedAt: this.now(), errors: [], ...withoutNetwork(current) };
+      await this.save(record, { number: record.latest, html, restore: { from, revision, mode } });
+      return structuredClone(record);
+    });
+  }
+
+  changeState(id: string, ops: readonly unknown[], guard?: (revision: number) => boolean): Promise<{ revision: number }> {
     return this.change(id, async () => {
       const { revision, value } = await this.state(id);
+      if (guard && !guard(revision)) return refuse('stale version');
       let next: WidgetStateValue = {};
       try { next = applyWidgetOps(value, ops); } catch (error) { refuse(error instanceof Error ? error.message : String(error)); }
       if (Buffer.byteLength(JSON.stringify(next)) > WIDGET_STATE_MAX) refuse('the state would be larger than 1 MiB');
@@ -189,9 +224,16 @@ export class WidgetStore {
     });
   }
 
+  // Validate behind any pending publish or state write, including when the person confirms a send.
+  validate(id: string, version: number, revision: number, active: () => boolean) {
+    return this.change(id, async (current) =>
+      current.latest === version && (await this.state(id)).revision === revision && active());
+  }
+
   /** Errors of an older version, a repeated text and everything past the first 20 are dropped. */
-  reportError(id: string, version: number, source: string, text: string): Promise<void> {
+  reportError(id: string, version: number, source: string, text: string, active?: () => boolean): Promise<void> {
     return this.change(id, async (current) => {
+      if (active && !active()) return;
       const shown = text.slice(0, WIDGET_ERROR_MAX);
       if (version !== current.latest || !shown.trim() || current.errors.length >= WIDGET_ERRORS_KEPT || current.errors.some((one) => one.text === shown)) return;
       await this.save({ ...current, errors: [...current.errors, { source: source.slice(0, 20), text: shown, at: this.now() }] });
@@ -267,7 +309,7 @@ export class WidgetStore {
     return this.records.get(id) ?? refuse('no such widget');
   }
 
-  private async save(record: WidgetRecord, version?: { number: number; html: string }): Promise<void> {
+  private async save(record: WidgetRecord, version?: Parameters<WidgetDatabase['saveWidget']>[0]['version']): Promise<void> {
     await this.db.saveWidget({ id: record.id, record: record as unknown as Record<string, unknown>, ...(version ? { version } : {}) });
     this.records.set(record.id, record);
     this.emit({ kind: 'record', record: structuredClone(record) });
