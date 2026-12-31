@@ -152,8 +152,9 @@ spec('09-session-file-preview', 'clicking a file in a conversation previews it a
   await preview.waitFor({ state: 'hidden' });
 
   assert.deepEqual(await external(), []);
-  await row('long.ts').click({ modifiers: ['Control'] });
-  await waitFor('Ctrl + click went to the system', async () => (await external()).length === 1);
+  // Control+click opens a context menu on macOS instead of firing click, so use Meta there.
+  await row('long.ts').click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] });
+  await waitFor('Cmd/Ctrl + click went to the system', async () => (await external()).length === 1);
   await row('logo.bin').click();
   await waitFor('a binary file went to the system', async () => (await external()).length === 2);
   assert.equal(await preview.count(), 0);

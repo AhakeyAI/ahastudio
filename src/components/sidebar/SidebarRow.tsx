@@ -192,20 +192,7 @@ export const SidebarRow = memo(function SidebarRow({
 
   const tooltip = errorTooltip ?? [title, providerLabel, folderName, branch].filter(Boolean).join('\n');
 
-  const handleSurfaceClick = () => {
-    if (renaming) return;
-    onSelect(win.id);
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (renaming) return;
-    if (event.key === 'Enter' || event.key === ' ') {
-      if (event.target === event.currentTarget) {
-        event.preventDefault();
-        onSelect(win.id);
-      }
-      return;
-    }
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'F2' && canMutate) {
       event.preventDefault();
       startRename();
@@ -229,132 +216,141 @@ export const SidebarRow = memo(function SidebarRow({
     </span>
   );
 
+  const subLine = hasSubLine ? (
+    <div className="sb-row-sub">
+      {prLink && <PullRequestChip link={prLink} />}
+      {placeParts && <span className="sb-row-meta">{placeParts}</span>}
+      {branch && (
+        <span className="sb-row-meta-branch" title={branch}>
+          {isWorktree ? <FolderGit2 size={11} aria-hidden="true" /> : <GitBranch size={11} aria-hidden="true" />}
+          <span>{branch}</span>
+        </span>
+      )}
+      {splitSuffix && <span className="sb-row-meta">{splitSuffix}</span>}
+    </div>
+  ) : null;
+
+  const mainClass = `sb-row-main terminal-directory-session ${isCard ? 'is-card is-two-line' : 'is-folder'}${active ? ' is-active' : ''}${receded ? ' is-receded' : ''}`;
+
   const surface = (
     <div
-      role="button"
-      tabIndex={0}
-      data-sidebar-row={rowId}
-      data-sidebar-parent={parentId}
       data-menu-open={menuOpen ? 'true' : undefined}
-      aria-current={active ? 'page' : undefined}
-      className={`sb-row-surface terminal-directory-session ${isCard ? 'is-card is-two-line' : 'is-folder'}${active ? ' is-active' : ''}${receded ? ' is-receded' : ''}`}
-      title={renaming ? undefined : tooltip}
-      onClick={handleSurfaceClick}
-      onDoubleClick={(event) => {
-        if (!canMutate) return;
-        if ((event.target as HTMLElement).closest('button, input')) return;
-        event.preventDefault();
-        startRename();
-      }}
-      onKeyDown={handleKeyDown}
+      className={`sb-row-surface terminal-session-wrap ${isCard ? 'is-card' : 'is-folder'}${active ? ' is-active' : ''}${receded ? ' is-receded' : ''}`}
     >
-      <div className="sb-row-top">
-        <span className="sb-row-icon" aria-hidden="true">{iconNode}</span>
-        {renaming ? (
-          <input
-            ref={inputRef}
-            type="text"
-            className="sb-rename-input"
-            value={draft}
-            maxLength={120}
-            aria-label="重命名"
-            onClick={stopBubble}
-            onChange={(event) => setDraft(event.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(event) => {
-              event.stopPropagation();
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                commitRename();
-              } else if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                cancelRename();
-              }
-            }}
-          />
-        ) : (
-          <span className="sb-row-title">{title}</span>
-        )}
-        {!renaming && pinned && (
-          <Pin size={11} className="sb-row-pin" aria-label="已置顶" />
-        )}
-        {!renaming && !isCard && prLink && <PullRequestChip link={prLink} />}
-        {!renaming && (
-          <span className="sb-row-slot" data-jump={jumpLabel ? 'true' : undefined}>
-            {statusContent}
-            {canMutate && (
-              <span className="sb-row-actions" onClick={stopBubble}>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className={`sb-row-action-btn${pinned ? ' is-pinned' : ''}`}
-                      aria-label={pinned ? '取消置顶' : '置顶'}
-                      onClick={() => onTogglePin(win.id)}
-                    >
-                      {pinned ? <PinOff size={12} aria-hidden="true" /> : <Pin size={12} aria-hidden="true" />}
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">{pinned ? '取消置顶' : '置顶'}</TooltipContent>
-                </Tooltip>
-                {win.type !== 'file' && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        className="sb-row-action-btn"
-                        aria-label="归档"
-                        onClick={() => onArchive(win.id)}
-                      >
-                        <Archive size={12} aria-hidden="true" />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent side="top">归档</TooltipContent>
-                  </Tooltip>
-                )}
-                <DropdownMenu onOpenChange={setMenuOpen}>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      className="sb-row-action-btn"
-                      aria-label={`${title} 的更多操作`}
-                    >
-                      <MoreHorizontal size={13} aria-hidden="true" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="terminal-project-menu">
-                    <RowMenuItems
-                      kit="dropdown"
-                      win={win}
-                      pinned={pinned}
-                      onTogglePin={() => onTogglePin(win.id)}
-                      onStartRename={startRename}
-                      onArchive={() => onArchive(win.id)}
-                      onDelete={() => onDelete(win)}
-                    />
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </span>
-            )}
-            {jumpLabel && (
-              <span className="sb-jump-badge" aria-hidden="true">{jumpLabel}</span>
-            )}
-          </span>
-        )}
-      </div>
-
-      {hasSubLine && (
-        <div className="sb-row-sub">
-          {prLink && <PullRequestChip link={prLink} />}
-          {placeParts && <span className="sb-row-meta">{placeParts}</span>}
-          {branch && (
-            <span className="sb-row-meta-branch" title={branch}>
-              {isWorktree ? <FolderGit2 size={11} aria-hidden="true" /> : <GitBranch size={11} aria-hidden="true" />}
-              <span>{branch}</span>
-            </span>
-          )}
-          {splitSuffix && <span className="sb-row-meta">{splitSuffix}</span>}
+      {renaming ? (
+        <div className={mainClass}>
+          <div className="sb-row-top">
+            <span className="sb-row-icon" aria-hidden="true">{iconNode}</span>
+            <input
+              ref={inputRef}
+              type="text"
+              className="sb-rename-input"
+              value={draft}
+              maxLength={120}
+              aria-label="重命名"
+              onClick={stopBubble}
+              onChange={(event) => setDraft(event.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  commitRename();
+                } else if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  cancelRename();
+                }
+              }}
+            />
+          </div>
+          {subLine}
         </div>
+      ) : (
+        <button
+          type="button"
+          data-sidebar-row={rowId}
+          data-sidebar-parent={parentId}
+          aria-current={active ? 'page' : undefined}
+          className={mainClass}
+          title={tooltip}
+          onClick={() => onSelect(win.id)}
+          onDoubleClick={(event) => {
+            if (!canMutate) return;
+            event.preventDefault();
+            startRename();
+          }}
+          onKeyDown={handleKeyDown}
+        >
+          <div className="sb-row-top">
+            <span className="sb-row-icon" aria-hidden="true">{iconNode}</span>
+            <span className="sb-row-title">{title}</span>
+            {pinned && (
+              <Pin size={11} className="sb-row-pin" aria-label="已置顶" />
+            )}
+            {!isCard && prLink && <PullRequestChip link={prLink} />}
+            <span className="sb-row-slot" data-jump={jumpLabel ? 'true' : undefined}>
+              {statusContent}
+              {jumpLabel && (
+                <span className="sb-jump-badge" aria-hidden="true">{jumpLabel}</span>
+              )}
+            </span>
+          </div>
+          {subLine}
+        </button>
+      )}
+      {!renaming && canMutate && !jumpLabel && (
+        <span className={`sb-row-actions${isCard ? ' is-card' : ''}`} onClick={stopBubble}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                className={`sb-row-action-btn${pinned ? ' is-pinned' : ''}`}
+                aria-label={pinned ? '取消置顶' : '置顶'}
+                onClick={() => onTogglePin(win.id)}
+              >
+                {pinned ? <PinOff size={12} aria-hidden="true" /> : <Pin size={12} aria-hidden="true" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top">{pinned ? '取消置顶' : '置顶'}</TooltipContent>
+          </Tooltip>
+          {win.type !== 'file' && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className="sb-row-action-btn"
+                  aria-label="归档"
+                  onClick={() => onArchive(win.id)}
+                >
+                  <Archive size={12} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">归档</TooltipContent>
+            </Tooltip>
+          )}
+          <DropdownMenu onOpenChange={setMenuOpen}>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="sb-row-action-btn"
+                aria-label={`${title} 的更多操作`}
+              >
+                <MoreHorizontal size={13} aria-hidden="true" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="terminal-project-menu">
+              <RowMenuItems
+                kit="dropdown"
+                win={win}
+                pinned={pinned}
+                onTogglePin={() => onTogglePin(win.id)}
+                onStartRename={startRename}
+                onArchive={() => onArchive(win.id)}
+                onDelete={() => onDelete(win)}
+              />
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </span>
       )}
     </div>
   );

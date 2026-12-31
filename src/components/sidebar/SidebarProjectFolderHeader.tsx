@@ -112,14 +112,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     if (collapsible) onToggle(path);
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      if (event.target === event.currentTarget) {
-        event.preventDefault();
-        handleClick();
-      }
-      return;
-    }
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     onRowKeyDown?.(rowId, event);
   };
 
@@ -127,17 +120,12 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
-          role="button"
-          tabIndex={0}
           draggable
-          data-sidebar-row={rowId}
           data-drag-over={showDragOver ? 'true' : undefined}
           data-menu-open={menuOpen ? 'true' : undefined}
-          aria-expanded={collapsible ? !collapsed : undefined}
+          data-collapsed={collapsible && collapsed ? 'true' : undefined}
           title={path}
           className={`sb-folder-head terminal-directory-row${selected ? ' is-selected' : ''}`}
-          onClick={handleClick}
-          onKeyDown={handleKeyDown}
           onDragStart={handleDragStart}
           onDragEnd={() => {
             setDragOver(false);
@@ -147,51 +135,58 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
         >
-          <span className="sb-monogram" aria-hidden="true">{projectMonogram(name)}</span>
-          <span className="sb-folder-name terminal-directory-open">{name}</span>
-          {pinned && <Pin size={11} className="sb-row-pin sb-folder-pin" aria-label="已置顶项目" />}
-          {dotTone && (
-            <span
-              className={`sb-dot sb-folder-dot is-${dotTone}`}
-              role="status"
-              aria-label={dotLabel ? `${name}：${dotLabel}` : undefined}
-              title={dotLabel ?? undefined}
-            />
-          )}
-          <span className="sb-folder-trail">
+          <button
+            type="button"
+            data-sidebar-row={rowId}
+            aria-expanded={collapsible ? !collapsed : undefined}
+            className="sb-folder-main"
+            onClick={handleClick}
+            onKeyDown={handleKeyDown}
+          >
+            <span className="sb-monogram" aria-hidden="true">{projectMonogram(name)}</span>
+            <span className="sb-folder-name terminal-directory-open">{name}</span>
+            {pinned && <Pin size={11} className="sb-row-pin sb-folder-pin" aria-label="已置顶项目" />}
+            {dotTone && (
+              <span
+                className={`sb-dot sb-folder-dot is-${dotTone}`}
+                role="status"
+                aria-label={dotLabel ? `${name}：${dotLabel}` : undefined}
+                title={dotLabel ?? undefined}
+              />
+            )}
             {collapsible && collapsed && hiddenCount > 0 && (
               <span className="sb-folder-count">{hiddenCount}</span>
             )}
-            <span className={`sb-folder-actions${collapsible ? '' : ' is-flush'}`} onClick={stopBubble}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    className="sb-row-action-btn"
-                    aria-label={`在 ${name} 新建对话`}
-                    onClick={() => onNewConversationIn(path)}
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="top">在 {name} 新建对话</TooltipContent>
-              </Tooltip>
-              <DropdownMenu onOpenChange={setMenuOpen}>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    className="sb-row-action-btn"
-                    aria-label={`${name} 的更多操作`}
-                  >
-                    <MoreHorizontal size={13} aria-hidden="true" />
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="terminal-project-menu">
-                  <ProjectDropdownItems model={menu} />
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </span>
             {collapsible && <ChevronDown size={12} className="sb-folder-chevron" aria-hidden="true" />}
+          </button>
+          <span className={`sb-folder-actions${collapsible ? '' : ' is-flush'}`} onClick={stopBubble}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className="sb-row-action-btn"
+                  aria-label={`在 ${name} 新建对话`}
+                  onClick={() => onNewConversationIn(path)}
+                >
+                  <Plus size={13} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">在 {name} 新建对话</TooltipContent>
+            </Tooltip>
+            <DropdownMenu onOpenChange={setMenuOpen}>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="sb-row-action-btn"
+                  aria-label={`${name} 的更多操作`}
+                >
+                  <MoreHorizontal size={13} aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="terminal-project-menu">
+                <ProjectDropdownItems model={menu} />
+              </DropdownMenuContent>
+            </DropdownMenu>
           </span>
         </div>
       </ContextMenuTrigger>
