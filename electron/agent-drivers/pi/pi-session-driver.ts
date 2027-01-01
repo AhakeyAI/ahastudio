@@ -2,6 +2,7 @@
 // Adapted from Orca (MIT, Copyright (c) 2026 Lovecast Inc.):
 // - src/main/pi/rpc/rpc-protocol.ts, rpc-messages.ts, rpc-turns.ts, rpc-extension-dialogs.ts
 // - src/main/pi/rpc/launch/rpc-launch.ts, src/main/pi/rpc/rpc-compaction.ts
+import { RoomReplies, unboundRoomReply } from '../room-reply.js';
 import { ROOM_PI_READ_TOOLS, roomToolAllowed, roomToolDenial } from '../room-tools.js';
 import { readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -96,7 +97,7 @@ export function piRpcArgs(options: PiRpcArgsOptions): string[] {
   return [
     '--mode', 'rpc',
     ...(worker ? ['--no-extensions', '--no-approve', '--no-mcp'] : []),
-    ...(options.roomPolicy==='workspace-write'?['--tools','read,grep,find,ls,edit,write' + (allowMcp ? ',mcp__aha__*' : '')]:[]),
+    ...(options.roomPolicy==='workspace-write'?['--tools','read,grep,find,ls,edit,write' + (options.permission ? ',bash' : '') + (allowMcp ? ',mcp__aha__*' : '')]:[]),
     ...(readOnly ? ['--tools', readTools, ...(worker ? [] : ['--no-mcp'])] : []),
     ...(options.bridgeExtensionPath ? ['--extension', options.bridgeExtensionPath] : []),
     ...(options.appendSystemPromptFile ? ['--append-system-prompt', options.appendSystemPromptFile] : []),
@@ -156,6 +157,10 @@ export interface PiDriverOptions {
 }
 
 interface PiTurn {
+  roomModel?: string;
+  roomModelReported?: boolean;
+  roomLevel?: string;
+  modelConflict?: boolean;
   turnKey: string;
   turnId: string;
   ordinal: number;
@@ -192,6 +197,14 @@ export class PiSessionDriver implements AgentSessionDriver {
   private bridgeReady: PiBridgeReadyPayload | null = null;
   private readonly bridgeWaiters: Array<() => void> = [];
   private _optionalMcpReady: boolean | undefined = undefined;
+  private roomInteractive = false;
+  private readonly roomReplies = new RoomReplies();
+  private roomSessionId?: string;
+  private readonly roomPairs: string[] = [];
+  private readonly roomRoots = new Map<string, Pick<Obj, 'provider' | 'model'>>();
+  private roomEnd?: Obj;
+  private roomStarted = false;
+  private replayedRoot = false;
   private roomPolicy?:'workspace-write'|'read-only';
   private roomRoot?: RoomRootBinding;
   private openCwd: string | null = null;
@@ -335,17 +348,18 @@ export class PiSessionDriver implements AgentSessionDriver {
     });
   }
 
-  async open({ roomPolicy, roomDemo, roomRoot, cwd, model, effort, policy, permission }: {
+  async open({ roomPolicy, roomDemo, roomRoot, cwd, model, effort, policy, permission, resumeSessionId }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
     roomPolicy?:'workspace-write'|'read-only'; roomDemo?:boolean; roomRoot?: RoomRootBinding;
   } & DriverPermissionInput): Promise<string> {
-    if(roomDemo || (roomPolicy && roomPolicy !== policy)) throw Error('讨论室驱动或权限不匹配');
+    if(roomDemo || (roomPolicy && roomPolicy !== (policy === 'full-auto' ? 'workspace-write' : policy))) throw Error('讨论室驱动或权限不匹配');
     if(roomPolicy&&!this.bridgeSentinel)throw Error('讨论室需要 Pi 权限桥接');
     if (roomPolicy === 'workspace-write' && (roomRoot?.path !== cwd || !roomRoot.valid()))
       throw Error('项目目录已失效，请重新绑定项目目录');
     this.roomRoot = roomRoot;
     this.roomPolicy=roomPolicy;
+    this.roomInteractive = roomPolicy === 'workspace-write' && !!permission && !permission.readOnly;
     const clamped = piPermission({ policy, permission }, this.scope);
     if (clamped.state.readOnly !== this.launchedReadOnly) throw new Error('Pi 的只读档位在启动时确定');
     this.openCwd = cwd;
@@ -355,6 +369,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     try {
       this.readState(await this.rpc.request('get_state', {}, { timeoutMs: 60_000 }));
       if (!this.sessionFile) throw new Error('Pi 没有返回会话文件');
+      if (roomPolicy && resumeSessionId && resumeSessionId !== this.sessionFile) throw Error('Pi 返回了其他会话，未恢复。');
       if (this.bridgeSentinel) {
         const ready = await this.waitForBridgeReady();
         if (!ready || (this.roomPolicy && (!ready.gate || ready.error))) {
@@ -379,17 +394,19 @@ export class PiSessionDriver implements AgentSessionDriver {
         const offered = this.available.find((entry) => entry.id === this.effectiveModel)?.efforts.map((option) => option.value);
         if ((offered ?? PI_THINKING_LEVELS as readonly string[]).includes(effort)) await this.setThinking(effort);
       }
+      await this.verifyRoomSelection(model, effort);
       return this.sessionFile;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(describe(error)), (value) => this.redact(value)));
     }
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, permission, attachments = [] }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, permission, attachments = [], dispatchAllowed }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
     if (!this.alive || !this.sessionFile || this.active) return { status: 'not_accepted', reason: 'Pi 会话已关闭或正忙' };
+    if (this.roomPolicy && !this.roomReplies.reusable) return { status: 'not_accepted', reason: unboundRoomReply };
     if (policy || permission) {
       const clamped = piPermission({ policy, permission }, this.scope);
       if (clamped.state.readOnly !== this.launchedReadOnly) {
@@ -403,11 +420,30 @@ export class PiSessionDriver implements AgentSessionDriver {
     try {
       if (model && model !== this.effectiveModel) await this.setModel(model);
       if (effort && effort !== this.thinking) await this.setThinking(effort);
+      const state = await this.verifyRoomSelection(model, effort);
+      if (this.roomPolicy) {
+        if (!state || !this.roomCursor(state, this.roomPairs.length * 2)) {
+          this.roomReplies.retire();
+          return { status: 'not_accepted', reason: 'Pi 无法核对当前会话的消息位置，未发送。' };
+        }
+        this.roomSessionId = nonEmpty(state.sessionId);
+        if (this.active || !this.roomReplies.reusable) return { status: 'not_accepted', reason: unboundRoomReply };
+      }
       images = this.images(attachments);
     } catch (error) {
       return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(describe(error)) };
     }
+    if (dispatchAllowed && !dispatchAllowed()) return { status: 'not_accepted', reason: '模型或授权已变化，请重新核对。' };
     const turn = this.beginTurn(turnKey, null);
+    if (this.roomPolicy) {
+      this.roomReplies.start();
+      this.roomRoots.clear();
+      this.roomStarted = false;
+      this.roomEnd = undefined;
+      this.replayedRoot = false;
+      turn.roomModel = model || this.effectiveModel || undefined;
+      turn.roomLevel = effort || undefined;
+    }
     const notes = attachments.filter((item) => item.type !== 'skill')
       .map((item) => `[Attached ${item.type === 'localImage' ? 'image' : 'file'} "${(item.name || basename(item.path)).replace(/"/gu, "'")}" is saved at: ${item.path}]`);
     try {
@@ -416,7 +452,13 @@ export class PiSessionDriver implements AgentSessionDriver {
       }));
       this.started(turn);
       // A command Pi handled without running the agent (an extension's own) ends the turn here.
-      if (object(reply).disposition === 'handled') queueMicrotask(() => this.finish(turn));
+      if (this.roomPolicy) {
+        if (reply.disposition !== 'started') this.finish(turn);
+        else {
+          this.roomStarted = true;
+          if (this.roomEnd) void this.checkRoomEnd(turn, this.roomEnd);
+        }
+      } else if (reply.disposition === 'handled') queueMicrotask(() => this.finish(turn));
       return { status: 'accepted' };
     } catch (error) {
       this.dropTurn(turn);
@@ -428,6 +470,7 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   async compactThread(turnKey: string): Promise<TurnDelivery> {
     if (!this.alive || !this.sessionFile || this.active) return { status: 'not_accepted', reason: 'Pi 会话已关闭或正忙' };
+    if (this.roomPolicy && !this.roomReplies.reusable) return { status: 'not_accepted', reason: unboundRoomReply };
     const turn = this.beginTurn(turnKey, 'compact');
     this.started(turn);
     void this.rpc.request('compact', {}, { timeoutMs: null }).then(
@@ -586,11 +629,31 @@ export class PiSessionDriver implements AgentSessionDriver {
         return {
           id, model: id, displayName: text(model.name) ?? (model.id as string), description: model.provider as string,
           isDefault: id === this.effectiveModel,
-          efforts: piModelEfforts(model).map((value) => ({ value, description: '' })),
+          // A room must not present the generic Pi fallback as reported levels.
+          efforts: (this.roomPolicy && !Object.keys(object(model.thinkingLevelMap)).length ? [] : piModelEfforts(model)).map((value) => ({ value, description: '' })),
           defaultEffort: model.reasoning === true ? this.thinking : null,
           images: array(model.input).includes('image'),
         };
       });
+  }
+
+  private async verifyRoomSelection(model?: string | null, effort?: string | null) {
+    if (!this.roomPolicy) return;
+    // Never merge a partial state with requested or previously cached values.
+    const state = object(await this.rpc.request('get_state', {}, { timeoutMs: 10_000 }));
+    if (!model && !effort) return state;
+    const actual = object(state.model);
+    const id = nonEmpty(actual.provider) && nonEmpty(actual.id) ? actual.provider + '/' + actual.id : null;
+    const rows = this.available.filter(entry => entry.id === id);
+    const [row] = rows;
+    const currentMap = object(actual.thinkingLevelMap);
+    if (rows.length !== 1 || !row || state.sessionFile !== this.sessionFile || (model && model !== id) ||
+        (effort && (state.thinkingLevel !== effort || !row.efforts.some(e => e.value === effort) ||
+          (actual.thinkingLevelMap !== undefined && effort !== 'off' && currentMap[effort] == null)))) {
+      throw Error('Pi 未确认当前会话、供应商、型号或思考档位，未发送。');
+    }
+    this.readState(state);
+    return state;
   }
 
   private async setModel(value: string): Promise<void> {
@@ -598,15 +661,25 @@ export class PiSessionDriver implements AgentSessionDriver {
     if (slash <= 0 || slash === value.length - 1) throw new Error(`Pi 模型需写作 provider/model：${value}`);
     const provider = value.slice(0, slash);
     const modelId = value.slice(slash + 1);
-    await this.rpc.request('set_model', { provider, modelId });
-    this.model = { provider, id: modelId };
+    const result = object(await this.rpc.request('set_model', { provider, modelId }));
+    if (!this.roomPolicy) {
+      this.model = { provider, id: modelId };
+      return;
+    }
+    for (const reported of [result, object(result.model)]) {
+      if ((reported.provider != null && reported.provider !== provider) ||
+          (reported.id != null && reported.id !== modelId)) throw Error('Pi 返回的模型与选择不一致，未发送。');
+    }
+    await this.verifyRoomSelection(value);
   }
 
   private async setThinking(level: string): Promise<void> {
     const offered = this.available.find((model) => model.id === this.effectiveModel)?.efforts.map((option) => option.value);
     if (!(offered ?? PI_THINKING_LEVELS as readonly string[]).includes(level)) throw new Error(`Pi 当前模型不支持思考强度 ${level}`);
-    await this.rpc.request('set_thinking_level', { level });
-    this.thinking = level;
+    const response = object(await this.rpc.request('set_thinking_level', { level }));
+    if (this.roomPolicy) {
+      if ([response.thinkingLevel, response.level].some(value => value != null && value !== level)) throw Error('Pi 未确认所选思考档位，未发送。');
+    } else this.thinking = level;
   }
 
   private images(attachments: readonly AgentTurnAttachment[]): Obj[] {
@@ -654,6 +727,44 @@ export class PiSessionDriver implements AgentSessionDriver {
       return;
     }
     const turn = this.active;
+    if (this.roomPolicy && ((record.sessionFile != null && record.sessionFile !== this.sessionFile) ||
+        (record.sessionId != null && record.sessionId !== this.roomSessionId) ||
+        record.parent_tool_use_id || record.parentToolUseId)) return;
+    if (this.roomPolicy && !turn?.command) {
+      if (record.type === 'message_update') return;
+      if (record.type === 'message_end') {
+        const root = object(record.message);
+        if (!this.isRoomRoot(root)) return;
+        const ids = this.roomAliases(root);
+        if (!turn) return this.roomReplies.idle(ids);
+        this.replayedRoot = this.roomReplies.old(ids);
+        if (this.roomReplies.observe(ids)) {
+          const key = JSON.stringify(ids);
+          const previous = this.roomRoots.get(key);
+          if (previous && (previous.provider !== root.provider || previous.model !== root.model)) this.roomReplies.retire();
+          this.roomRoots.set(key, { provider: root.provider, model: root.model });
+        }
+        return; // Never publish a candidate before the prompt and end agree.
+      }
+      if (record.type === 'agent_settled' || record.type === 'agent_end') {
+        if (!turn || record.willRetry === true) return;
+        const last = array(record.messages).map(object).filter(m => m.role === 'assistant').at(-1);
+        if (last && !this.isRoomRoot(last)) return;
+        if (last && this.roomReplies.old(this.roomAliases(last))) {
+          // A named stale end already consumed its replay marker. Do not
+          // drop the following end for the live, transcript-bound pair.
+          this.replayedRoot = false;
+          return;
+        }
+        if (!last && (record.type === 'agent_settled' || this.replayedRoot)) {
+          this.replayedRoot = false;
+          return;
+        }
+        this.roomEnd = last ?? {};
+        if (this.roomStarted) void this.checkRoomEnd(turn, this.roomEnd);
+        return;
+      }
+    }
     if (!turn) return;
     switch (record.type) {
       case 'message_start': {
@@ -732,6 +843,14 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private messageEnd(turn: PiTurn, message: Obj): void {
     if (message.role !== 'assistant') return;
+    if (this.roomPolicy && turn.command) return;
+    if (turn.roomModel) {
+      const slash = turn.roomModel.indexOf('/');
+      const provider = nonEmpty(message.provider), model = nonEmpty(message.model);
+      turn.roomModelReported = !!(provider && model);
+      if ((provider && provider !== turn.roomModel.slice(0, slash)) ||
+          (model && model !== turn.roomModel.slice(slash + 1))) turn.modelConflict = true;
+    }
     const usage = object(message.usage);
     for (const key of ['input', 'output', 'cacheRead', 'cacheWrite'] as const) {
       if (typeof usage[key] === 'number') turn.usage[key] = (turn.usage[key] ?? 0) + (usage[key] as number);
@@ -805,11 +924,73 @@ export class PiSessionDriver implements AgentSessionDriver {
     });
   }
 
+  private isRoomRoot(m: Obj) {
+    return m.role === 'assistant' && !m.parent_tool_use_id && !m.parentToolUseId &&
+      (m.sessionFile == null || m.sessionFile === this.sessionFile) &&
+      (m.sessionId == null || m.sessionId === this.roomSessionId);
+  }
+
+  private roomAliases(m: Obj) {
+    return [nonEmpty(m.id), nonEmpty(m.responseId)].filter((v): v is string => !!v);
+  }
+
+  private roomCursor(state: Obj, count: number) {
+    return state.sessionFile === this.sessionFile && !!nonEmpty(state.sessionId) &&
+      (!this.roomSessionId || this.roomSessionId === state.sessionId) &&
+      state.messageCount === count && state.isStreaming === false && state.isCompacting === false &&
+      state.pendingMessageCount === 0;
+  }
+
+  // Pi does not echo the prompt RPC id on assistant events. Only accept the
+  // single appended pair in an initially empty session owned by this driver.
+  // No transcript read for an existing history, changed session or busy queue.
+  private async checkRoomEnd(turn: PiTurn, end: Obj) {
+    const current = () => this.active === turn && this.roomEnd === end;
+    const offset = this.roomPairs.length * 2;
+    try {
+      const state = object(await this.rpc.request('get_state', {}, { timeoutMs: 10_000 }));
+      if (!current()) return;
+      if (offset && this.roomCursor(state, offset) && !this.roomRoots.size && !end.role) return;
+      if (!this.roomCursor(state, offset + 2)) throw Error(unboundRoomReply);
+      const data = object(await this.rpc.request('get_messages', {}, { timeoutMs: 10_000 }));
+      if (!current()) return;
+      const messages = array(data.messages).map(object);
+      const root = messages[offset + 1];
+      if (messages.length !== offset + 2 || messages[offset]?.role !== 'user' || !root || !this.isRoomRoot(root) ||
+          !this.roomPairs.every((key, i) => messages[2*i]?.role === 'user' &&
+            JSON.stringify(this.roomAliases(messages[2*i+1]!)) === key)) throw Error(unboundRoomReply);
+      const ids = this.roomAliases(root);
+      const key = JSON.stringify(ids);
+      const candidate = this.roomRoots.get(key);
+      const model = object(state.model);
+      if (!candidate || this.roomReplies.old(ids) || (data.sessionId != null && data.sessionId !== this.roomSessionId) ||
+          (data.sessionFile != null && data.sessionFile !== this.sessionFile) ||
+          (end.role && JSON.stringify(this.roomAliases(end)) !== key)) throw Error(unboundRoomReply);
+      if ((turn.roomModel && turn.roomModel !== model.provider + '/' + model.id) ||
+          (turn.roomLevel && state.thinkingLevel !== turn.roomLevel) ||
+          [candidate, end].some(m => (m.model && m.model !== root.model) ||
+            (m.provider && m.provider !== root.provider))) turn.modelConflict = true;
+      this.roomPairs.push(key);
+      this.roomReplies.confirm();
+      if (this.roomReplies.confirmed) this.messageEnd(turn, root);
+    } catch {
+      if (!current()) return;
+      this.roomReplies.retire();
+    }
+    this.finish(turn);
+  }
+
   /** Pi can end a run and start another (a queued follow-up or retry), so idleness is confirmed first. */
   private async checkSettled(turn: PiTurn): Promise<void> {
     const check = ++this.settleCheck;
     try {
-      const state = this.readState(await this.rpc.request('get_state', {}, { timeoutMs: 10_000 }));
+      const state = object(await this.rpc.request('get_state', {}, { timeoutMs: 10_000 }));
+      if (this.active !== turn || check !== this.settleCheck) return;
+      const model = object(state.model);
+      if (this.roomPolicy && ((state.sessionFile && state.sessionFile !== this.sessionFile) ||
+          (turn.roomModel && model.id && model.provider && turn.roomModel !== model.provider + '/' + model.id) ||
+          (turn.roomLevel && state.thinkingLevel && turn.roomLevel !== state.thinkingLevel))) turn.modelConflict = true;
+      if (!turn.modelConflict) this.readState(state);
       const idle = state.isStreaming !== true && state.isCompacting !== true && !(typeof state.pendingMessageCount === 'number' && state.pendingMessageCount > 0);
       if (idle && check === this.settleCheck) this.finish(turn);
     } catch {
@@ -819,6 +1000,8 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private finish(turn: PiTurn): void {
     if (this.active !== turn) return;
+    if (turn.roomModel && !turn.modelConflict && !turn.roomModelReported)
+      this.timeline(turn, { type: 'notice', level: 'warning', text: 'Pi 根回复缺少供应商或模型，执行型号未验。' });
     // A late/outstanding native steer has no provider turn-id fence. Retire this process
     // before another prompt can consume its in-memory queue; its session file is resumable.
     const unconfirmed = turn.steer;
@@ -826,11 +1009,19 @@ export class PiSessionDriver implements AgentSessionDriver {
     if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.abort.abort();
     turn.finish();
+    if (turn.modelConflict) turn.failure = 'Pi 回执中的供应商、模型或思考档位与选择不一致。';
+    const unbound = this.roomPolicy && !turn.command && !this.roomReplies.confirmed;
+    if (this.roomPolicy && !turn.command) {
+      this.roomRoots.clear();
+      this.roomEnd = undefined;
+      this.roomStarted = false;
+    }
+    if (unbound) turn.failure = unboundRoomReply;
     const stopReason = turn.stopped ? 'interrupted' : turn.failure ? 'failed' : 'completed';
     const finalText = turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '';
     this.events.onTurnCompleted(turn.turnKey, {
       turnId: turn.turnId, stopReason,
-      finalText: this.redact(finalText),
+      finalText: turn.modelConflict || unbound ? '' : this.redact(finalText),
       diff: null, usage: Object.keys(turn.usage).length ? { ...turn.usage } : null,
       error: stopReason === 'failed' ? (turn.failure === null ? null : this.redact(turn.failure)) : null,
     });
@@ -945,9 +1136,11 @@ export class PiSessionDriver implements AgentSessionDriver {
       return { allow: false, reason: '无法解析工具调用参数，已阻止执行。' };
     }
 
-    if(this.roomPolicy){
-      return roomToolAllowed('pi',this.roomPolicy,this.openCwd,req.cwd,req.toolName,req.input,this.roomRoot,this.ahaMcp?.approvedTools)
-        ? {allow:true} : {allow:false,reason:roomToolDenial(this.roomRoot)};
+    if (this.roomPolicy) {
+      if (!roomToolAllowed('pi', this.roomPolicy, this.openCwd, req.cwd, req.toolName, req.input,
+          this.roomRoot, this.ahaMcp?.approvedTools, this.roomInteractive ? this.effectivePermission : undefined))
+        return { allow: false, reason: roomToolDenial(this.roomRoot) };
+      if (!this.roomInteractive || req.toolName.startsWith('mcp__aha__')) return { allow: true };
     }
     const ahaTool = this.ahaMcp ? parseAhaMcpToolName(req.toolName) : null;
     if (this.ahaMcp && ahaTool !== null) {

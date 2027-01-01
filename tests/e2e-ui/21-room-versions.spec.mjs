@@ -33,12 +33,69 @@ spec('21-room-versions', 'room counts live among five visible and ten total vers
     });
     await dialogs(app).nextOpenDialog({ filePaths: [cwd] });
     await page.getByRole('button', { name: '新建项目', exact: true }).click();
+    await page.getByRole('button', { name: '确认创建项目' }).click();
     const trigger = page.locator('#versionMenu');
     await trigger.waitFor();
     const menu = page.getByRole('dialog', { name: '版本号' });
     const history = menu.locator('.room-version-history [data-version]');
     const more = menu.getByRole('button', { name: '更多', exact: true });
     const ids = [];
+    const capsule = page.locator('#composeBar .room-config-trigger');
+    const name = 'synthetic-long-model-name-20261231';
+    await capsule.click();
+    await page.fill('[aria-label="模型 ID"]', name);
+    await page.getByRole('button', {name:'应用',exact:true}).click();
+    await page.locator('.room-config-menu').waitFor({ state:'hidden' });
+    const shot = async label => {
+      if (!process.env.AHA_ROOM_SHOTS) return;
+      mkdirSync(process.env.AHA_ROOM_SHOTS, {recursive:true});
+      await page.screenshot({path:join(process.env.AHA_ROOM_SHOTS, label + '.png'), scale:'css'});
+    };
+    for (const width of [1280, 913]) {
+      await app.electronApp.evaluate(({BrowserWindow}, width) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        win.setMinimumSize(900, 700);
+        win.setContentSize(width, 800);
+      }, width);
+      await page.waitForFunction(width => innerWidth === width, width);
+      if (width === 913) {
+        await app.electronApp.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setMinimumSize(860, 700));
+        for (let w = 904; w >= 887; w--) {
+          await app.electronApp.evaluate(({BrowserWindow}, n) => BrowserWindow.getAllWindows()[0].setContentSize(n, 800), w);
+          await page.waitForFunction(n => innerWidth === n, w);
+          if ((await page.locator('#chat').boundingBox()).width === 322) break;
+        }
+      }
+      const result = await page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const span = document.querySelector('.room-config-trigger span');
+        const buttons = Array.from(document.querySelectorAll('#composeBar button'), b => {
+          const {left, right, width} = b.getBoundingClientRect();
+          return { id:b.id || b.className, left, right, width };
+        });
+        return { width:box('#chat').width, from:box('#composeBar').left, to:box('#composeBar').right, buttons,
+          clipped:span.clientWidth < span.scrollWidth, ellipsis:getComputedStyle(span).textOverflow };
+      });
+      t.diagnostic(JSON.stringify(result));
+      assert.deepEqual(result.buttons.map(b => b.id), ['attach','room-config-trigger','versionMenu','chatArea','chatMic','ask']);
+      assert.ok(result.buttons.every((b,i) => b.width > 0 && b.left >= (result.buttons[i-1]?.right ?? result.from)-1 && b.right <= result.to+1));
+      if (width === 913) assert.equal(result.width, 322);
+      assert.ok(result.clipped && result.ellipsis === 'ellipsis');
+      await capsule.hover();
+      assert.ok((await capsule.getAttribute('title') || await capsule.getAttribute('data-tip')).includes(name));
+      await shot('bar-' + result.width);
+      await capsule.click();
+      await shot('config-' + result.width);
+      await page.keyboard.press('Escape');
+      await trigger.click();
+      await menu.waitFor();
+      const a = await trigger.boundingBox(), b = await menu.boundingBox();
+      t.diagnostic(JSON.stringify({ anchor:a, version:b }));
+      assert.ok(Math.abs(a.x+a.width-b.x-b.width)<2 && b.y+b.height<=a.y);
+      await shot('version-' + result.width);
+      await page.keyboard.press('Escape');
+    }
+    await app.electronApp.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
     const verifyRows = async () => {
       const { snapshots } = await page.evaluate(cwd => window.vibeMeet.snapshots.list({ cwd }), cwd);
       const rows = await history.evaluateAll(items => items.map(row => ({
@@ -124,6 +181,12 @@ spec('21-room-versions', 'room counts live among five visible and ten total vers
     await history.first().click();
     await waitFor('first historical version', async () =>
       await trigger.isEnabled() && (await trigger.getAttribute('data-version')) === ids.at(-1));
+    await capsule.click();
+    assert.ok((await page.locator('.rc-lock').innerText()).includes('历史快照'));
+    assert.ok(await page.locator('.rc-permission.rc-lock').isDisabled());
+    assert.equal(await page.locator('[data-tier]').count(),0);
+    await shot('historical');
+    await page.keyboard.press('Escape');
     await trigger.click();
     await more.click();
     assert.equal(await history.count(), 9);
@@ -228,6 +291,8 @@ async function verifyDock(t, { electronApp, page }, cwd) {
     s.visible && !s.disabled && s.bounds.height === 182 && s.bounds.x + s.bounds.width === width);
   assert.equal(await probe('document.querySelector("button#version").type'), 'button');
   assert.equal(await probe('document.querySelectorAll("select").length'), 0);
+  assert.equal(await probe('document.querySelectorAll(".room-config-trigger").length'), 0);
+  await capture('closed-350x182');
   // Change the independent archive while folded. The dock must fetch the new row and pin on open.
   writeFileSync(join(cwd, 'note.txt'), '浮卡备注');
   const id = await page.evaluate(async cwd => {

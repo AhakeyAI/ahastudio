@@ -568,7 +568,7 @@ test('R2 Pi room gate requires a working bridge and limits native edits to the p
           statusText: JSON.stringify({ ready: true, gate, tools: [] }) });
       }
       io.send({ id: msg.id, type: 'response', command: msg.type, success: true,
-        data: { sessionFile: 'room.jsonl', isStreaming: false, models: [], disposition: 'started' } });
+        data: { sessionFile: 'room.jsonl', sessionId: 'room', messageCount: 0, pendingMessageCount: 0, isCompacting: false, isStreaming: false, models: [], disposition: 'started' } });
     });
     const driver = new PiSessionDriver(child, rec.events, { policy, executionScope: 'direct', bridgeSentinel: sentinel });
     try {

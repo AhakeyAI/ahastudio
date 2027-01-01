@@ -1,89 +1,96 @@
-import { z } from 'zod';
-import { AGENT_DRIVER_IDS, driverCapabilities } from '../agent-drivers/driver-capabilities.js';
-import { modelIdProblem, effortProblem, type AgentModelRequest } from '../agent-runtime/model-settings.js';
+import { driverCapabilities } from '../agent-drivers/driver-capabilities.js';
+import { effortProblem, type AgentModelRequest } from '../agent-runtime/model-settings.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
-
 import type { RoomProvider, RoomModel } from '../artifacts/room-model-state.js';
+import { roomDrivers, roomModelConfig, type RoomModelConfig } from '../artifacts/room-config.js';
+export { roomDrivers, roomModelConfig, type RoomModelConfig };
 export type { RoomModel } from '../artifacts/room-model-state.js';
-const allowed = ['codex', 'claude', 'pi', 'opencode'] as const;
-export const roomDrivers = AGENT_DRIVER_IDS.filter(
-  (id): id is RoomProvider => allowed.some((x) => x === id) && driverCapabilities(id).supportsReadOnly,
-);
-export const roomModelConfig = z
-  .discriminatedUnion('mode', [
-    z.strictObject({ mode: z.literal('global') }),
-    z.strictObject({
-      mode: z.literal('custom'),
-      cliId: z.enum(allowed),
-      model: z.string().min(1).max(128).nullable().optional(),
-      effort: z
-        .string()
-        .regex(/^[a-z][a-z0-9_-]{0,31}$/)
-        .nullable()
-        .optional(),
-    }),
-  ])
-  .superRefine((v, ctx) => {
-    if (v.mode === 'global') return;
-    const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
-    if (!roomDrivers.includes(v.cliId)) fail('该驱动不能保证只读');
-    if (v.model) {
-      const problem = modelIdProblem(v.model);
-      if (problem) fail(problem);
-      if (v.cliId === 'pi' && !/^[^/]+\/.+/.test(v.model)) fail('Pi 模型 ID 需写作 provider/model');
-    }
-    if (v.effort && !driverCapabilities(v.cliId).efforts) fail('当前驱动不支持思考档位');
-  });
-export type RoomModelConfig = z.infer<typeof roomModelConfig>;
 export type RoomEnvironment = {
   installed: readonly string[];
+  disabled?: readonly string[];
+  unavailableChoices?: readonly string[];
+  checking?: readonly string[];
+  programId?: (id: RoomProvider) => string | undefined;
+  contextId?: (id: RoomProvider) => string | undefined;
+  dispatchIssue?: (id: RoomProvider, model: string | null, effort: string | null) => string | undefined;
+  codexAuthProblem?: string;
+  historyOwner?: (id: RoomProvider, contextId?: string) => string | undefined;
   coordinator?: AgentModelRequest | null;
   preferred?: string | null;
+  // A launcher choice persisted by the user, as distinct from a discovery hint.
+  preferredExplicit?: boolean;
   models?: (id: RoomProvider) => CodexModelOption[];
 };
+// Record only the global choice that selected a provider. Installation checks and
+// launcher switches are availability changes, not new user preferences.
+export type RoomGlobalEngine = { preference: string; provider: RoomProvider };
+export function roomPreference(env: RoomEnvironment) {
+  const preferred = env.preferred || null;
+  const choice = !preferred || env.coordinator?.cliId === preferred ? env.coordinator : null;
+  return JSON.stringify([preferred, choice?.cliId, choice?.model, choice?.effort, !!env.preferredExplicit]);
+}
 export function resolveRoomModel(
   config: RoomModelConfig | undefined,
   demo: boolean,
   env: RoomEnvironment,
-): RoomModel {
+  existing?: RoomGlobalEngine,
+): RoomModel & { programId?: string; contextId?: string } {
   const custom = !demo && config?.mode === 'custom' ? roomModelConfig.parse(config) : undefined;
   const chosen = custom?.mode === 'custom' ? custom : undefined;
-  const available = (id: string) => env.installed.includes(id);
+  const available = (id: string) => env.installed.includes(id) && !env.disabled?.includes(id);
   // Match globalSetting() in the settings card. A previous coordinator's model
   // belongs to that CLI only, even when the current default is unavailable.
   const desired = env.preferred || env.coordinator?.cliId;
   const global = env.coordinator?.cliId === desired ? env.coordinator : undefined;
-  // OpenCode can be an explicit room default, never an implicit writable fallback.
+  // OpenCode is the final fallback and always read-only.
   // Workstream coordinator eligibility remains independent of the room resolver.
-  // A broken read-only selection must not silently become a writable session.
-  const preferred = desired === 'opencode'
-    ? 'opencode'
-    : [desired, 'codex', 'claude', 'pi'].find((id): id is RoomProvider =>
-        roomDrivers.some((driver) => driver === id && available(driver)),
-      );
+  // Selecting the engine default deliberately stores null model and effort.
+  // Only unconfirmed recommendations can be replaced after discovery.
+  const explicit = !!global?.cliId || !!(env.preferred && env.preferredExplicit);
+  const pinned = roomDrivers.find(id => id === desired && (explicit || id === 'opencode' ||
+    env.disabled?.includes(id) || env.unavailableChoices?.includes(id)));
+  // A pending higher-priority probe is not a miss. Open the room immediately,
+  // but do not dispatch or remember a lower-priority result until it settles.
+  const preferred = [desired, 'codex', 'claude', 'pi', 'opencode'].find((id): id is RoomProvider =>
+    roomDrivers.some((driver) => driver === id && (available(driver) || env.checking?.includes(driver))),
+  );
   const requested = roomDrivers.find((driver) => driver === desired);
-  const provider = demo ? 'codex' : (chosen?.cliId ?? preferred ?? requested ?? 'codex');
+  const retained = existing?.preference === roomPreference(env) ? existing.provider : undefined;
+  const provider = demo ? 'codex' : (chosen?.cliId ?? pinned ?? retained ?? preferred ?? requested ?? 'codex');
+  // A workbench-only global choice must never turn into a room dispatch
+  // through the first installed engine. Keep the preference recoverable.
+  const blocked = !demo && !chosen && (desired === 'antigravity' || desired === 'grok') ? desired : undefined;
   const caps = driverCapabilities(provider);
   const configured = chosen ?? (!demo && global?.cliId === provider ? global : undefined);
   const model = configured?.model ?? null;
-  const effort = caps.efforts ? (configured?.effort ?? null) : null;
-  roomModelConfig.parse({ mode: 'custom', cliId: provider, model, effort });
-  const error = !available(provider)
+  // A previously stored workbench preference can carry a level or ID the
+  // room driver cannot represent. Preserve it and require an explicit change.
+  const effort = configured?.effort ?? null;
+  const compatible = roomModelConfig.safeParse({ mode: 'custom', cliId: provider, model, effort });
+  const checking = !available(provider) && !!env.checking?.includes(provider);
+  const error = checking ? '正在检测所选引擎，请稍后发送或选择已就绪的引擎。' : !available(provider)
     ? demo
       ? '演示房需安装 Codex 才能启用离线只读沙箱'
       : '所选 CLI 未安装或已停用，请在设置中管理 CLI 与模型'
+    : !compatible.success ? '已存模型或思考档位不适用于当前引擎，请在选择器中核对或改选引擎默认。'
     : effortProblem(provider, model, effort, env.models?.(provider) ?? []);
+  const programId = env.programId?.(provider);
+  const contextId = env.contextId?.(provider);
   return {
+    ...(programId ? { programId } : {}),
+    ...(contextId ? { contextId } : {}),
     mode: chosen ? ('custom' as const) : ('global' as const),
     provider,
     model,
     effort,
-    error,
+    error: blocked ? (blocked === 'antigravity' ? 'Antigravity' : 'Grok') + ' 仅工作台可用，讨论室尚不能验证工具限制，请明确选择其他引擎。' : error,
+    ...(blocked ? { blockedSource: blocked } : {}),
+    ...(checking ? { checking } : {}),
     images: caps.images,
     efforts: caps.efforts,
     supportsSteer: caps.supportsSteer,
-    network: caps.network,
-    readOnly: demo || provider === 'opencode',
+    network: !blocked && !checking && caps.network,
+    readOnly: !!blocked || demo || provider === 'opencode',
     drivers: roomDrivers.map((id) => ({
       id,
       installed: available(id),

@@ -4,8 +4,11 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+import { programKey, type VersionCheck } from './cli-checks.js';
+import { discoverEngine, isRoomCli, projectFilter, ROOM_CLI_IDS, validMemory, type RoomCli } from './engine-discovery.js';
 import {
-  LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalToolId, toolIdForCommand,
+  LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalToolId, toolIdForCommand,
   type LocalToolId, type LocalToolSpec, type RuntimeToolId,
 } from './catalog.js';
 import { launchPlanFor, type LaunchPlanResult, type LaunchProblem } from './launch-plan.js';
@@ -15,7 +18,7 @@ import {
 } from './resolver.js';
 
 export type ToolSource = 'auto' | 'chosen';
-export type ToolProblem = 'not-found' | 'chosen-missing' | LaunchProblem;
+export type ToolProblem = 'not-found' | 'chosen-missing' | 'program-invalid' | 'checking' | LaunchProblem;
 
 export interface LocalToolStatus {
   id: LocalToolId;
@@ -24,6 +27,9 @@ export interface LocalToolStatus {
   command: string;
   /** The program the terminal runs; null when nothing usable was found. */
   path: string | null;
+  attemptedPath?: string;
+  verifiedVersion?: VersionCheck;
+  programId?: string;
   source: ToolSource;
   chosenPath: string | null;
   foundBy: FoundBy | 'chosen' | null;
@@ -79,6 +85,10 @@ function problemText(spec: LocalToolSpec, problem: ToolProblem, chosen: string |
       return `没有找到 ${spec.label}。安装后点「重新检测」，或点「选择程序」指定它的位置。`;
     case 'chosen-missing':
       return `你选择的程序已不存在或不能启动：${chosen ?? ''}。请重新选择，或恢复自动查找。`;
+    case 'program-invalid':
+      return '程序异常，请重新选择或复检。';
+    case 'checking':
+      return '正在检测程序，请稍后重试。';
     case 'node-missing':
       return `${spec.label} 需要 Node.js 才能在桌面会话中启动，但没有找到 Node.js。`;
     case 'launcher-unsupported':
@@ -93,13 +103,20 @@ export class LocalToolsService {
   private readonly systemLocations: boolean;
   private readonly cache = new Map<string, CacheEntry>();
   private chosen = new Map<LocalToolId, string>();
+  private automatic = new Map<RoomCli, FoundCommand>();
+  private readonly verified = new Map<RoomCli, LocalToolStatus>();
+  private readonly verifying = new Map<RoomCli, { controller: AbortController; done: Promise<void> }>();
+  private projectRoots?: () => string[];
+  private filter?: { roots: readonly string[]; allowed: (file: string) => boolean };
   private readonly listeners = new Set<(tools: LocalToolStatus[]) => void>();
+  private readonly scanListeners = new Set<() => void>();
   private readonly inflight = new Map<string, Promise<LocalToolStatus[]>>();
   private configFile: string | null = null;
   private writes: Promise<void> = Promise.resolve();
   private npmPrefix: string | null = null;
   private npmProbe: 'idle' | 'running' | 'done';
   private lastEmitted: string | null = null;
+  private scanScheduled: 'full' | 'npm-prefix' | false = false;
   /** Shared environment for one list / refresh step, so each lookup in it sees the same PATH. */
   private snapshot: Snapshot | null = null;
   private readonly plans = new Map<string, { key: string; result: LaunchPlanResult }>();
@@ -116,6 +133,12 @@ export class LocalToolsService {
   configure(options: { configFile: string | null }): void {
     this.configFile = options.configFile;
     this.chosen.clear();
+    this.automatic.clear();
+    this.verified.clear();
+    for (const job of this.verifying.values()) job.controller.abort();
+    this.verifying.clear();
+    this.projectRoots = undefined;
+    this.filter = undefined;
     if (!this.configFile) return;
     let raw: string;
     try {
@@ -124,18 +147,126 @@ export class LocalToolsService {
       return;
     }
     try {
-      const value = JSON.parse(raw) as { version?: unknown; chosen?: unknown };
+      const value = JSON.parse(raw) as { version?: unknown; chosen?: unknown; automatic?: unknown };
       if (value?.version !== CONFIG_VERSION || !value.chosen || typeof value.chosen !== 'object') return;
       for (const [id, path] of Object.entries(value.chosen as Record<string, unknown>)) {
         if (isLocalToolId(id) && typeof path === 'string' && isAbsolute(path)) this.chosen.set(id, path);
+      }
+      if (value.automatic && typeof value.automatic === 'object') {
+        for (const [id, entry] of Object.entries(value.automatic)) {
+          if (isRoomCli(id) && validMemory(id, entry, this.platform))
+            this.automatic.set(id, { path: entry.path, foundBy: entry.foundBy });
+        }
       }
     } catch (error) {
       console.warn('[local-tools] ignoring unreadable chosen paths:', error);
     }
   }
 
+  /** Start after the Profile's project roots are known, before opening any room. */
+  async startEngineDiscovery(projectRoots: () => string[]): Promise<void> {
+    this.projectRoots = projectRoots;
+    await this.scanClis();
+  }
+
+  /** Revisit misses and changed files without waiting for a slow engine to publish the others.
+   * The checks service follows the resulting program identities, never a second PATH lookup. */
+  async scanClis(reason: 'full' | 'npm-prefix' = 'full'): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const id of LOCAL_CLI_IDS) {
+      if (!isRoomCli(id)) {
+        this.cache.delete(LOCAL_TOOLS[id].command);
+        continue;
+      }
+      if (this.verified.get(id)?.path && this.engineStatus(id).launch) continue;
+      pending.push(this.verify(id).then(() => this.emitIfChanged()));
+    }
+    this.emitIfChanged();
+    // Dependency repairs need not change any files we track. Notify checks once per
+    // full scan, never on individual engine completions or the startup prefix update.
+    if (reason === 'full') for (const listener of this.scanListeners) listener();
+    await Promise.all(pending);
+  }
+
+  onCliScan(listener: () => void): () => void {
+    this.scanListeners.add(listener);
+    return () => this.scanListeners.delete(listener);
+  }
+
+  scheduleCliScan(reason: 'full' | 'npm-prefix' = 'full'): void {
+    if (this.scanScheduled) {
+      if (reason === 'full') this.scanScheduled = reason;
+      return;
+    }
+    this.scanScheduled = reason;
+    setImmediate(() => {
+      const scan = this.scanScheduled;
+      this.scanScheduled = false;
+      if (scan) void this.scanClis(scan).catch(() => console.warn('[local-tools] 本机程序后台复查未完成。'));
+    });
+  }
+
+  private allowedProgram() {
+    const roots = this.projectRoots?.() ?? [];
+    if (this.filter?.roots === roots) return this.filter.allowed;
+    const env = this.env();
+    const allowed = projectFilter(this.platform, roots, env.HOME || env.USERPROFILE || homedir());
+    this.filter = { roots, allowed };
+    return allowed;
+  }
+
+  private verify(id: RoomCli, replace = false): Promise<void> {
+    const pending = this.verifying.get(id);
+    if (pending && !replace) return pending.done;
+    pending?.controller.abort();
+    const controller = new AbortController();
+    const chosen = this.chosen.get(id) ?? null;
+    const allowed = (file: string) => this.allowedProgram()(file);
+    const node = this.get('node', { fresh: true }).path;
+    const done = discoverEngine(id, {
+      ctx: this.context(), chosen, remembered: this.automatic.get(id), allowed, now: this.now,
+      node: node && (this.chosen.has('node') || allowed(node)) ? node : null, signal: controller.signal,
+    }).then(async status => {
+      if (controller.signal.aborted || chosen !== (this.chosen.get(id) ?? null)) return;
+      this.verified.set(id, status);
+      if (chosen) return;
+      const old = this.automatic.get(id);
+      if (old?.path === status.path && old?.foundBy === status.foundBy) return;
+      if (status.path && status.foundBy && status.foundBy !== 'chosen') {
+        this.automatic.set(id, { path: status.path, foundBy: status.foundBy });
+      } else if (!this.automatic.delete(id)) return;
+      // A cache write must never roll back a concurrent explicit choice.
+      this.writes = this.writes.then(() => this.persist(this.chosen)).catch(() => {
+        console.warn('[local-tools] 无法保存自动查找结果。');
+      });
+      await this.writes;
+    }).finally(() => {
+      if (this.verifying.get(id)?.controller === controller) this.verifying.delete(id);
+    });
+    this.verifying.set(id, { controller, done });
+    return done;
+  }
+
+  private engineStatus(id: RoomCli): LocalToolStatus {
+    const status = this.verified.get(id);
+    const chosen = this.chosen.get(id) ?? null;
+    // A cached miss belongs to the last scan. Reads can arrive between scheduling
+    // the next scan and starting its probes, or while a shared probe is running.
+    const pending = this.scanScheduled || this.verifying.has(id);
+    if (status && status.chosenPath === chosen) {
+      if (!status.path && !pending) return status;
+      if (status.path && status.programId === programKey(status) && isLaunchableFile(status.path, this.platform)
+        && (chosen || [...new Set([status.path, status.launch!.file, ...status.launch!.args])].every(this.allowedProgram()))) return status;
+    }
+    // A new/moved file must pass its own check. Never launch a second PATH hit here.
+    if (!pending) void this.verify(id).then(() => this.emitIfChanged());
+    return { id, command: id, label: LOCAL_TOOLS[id].label, kind: 'cli', source: chosen ? 'chosen' : 'auto',
+      path: null, chosenPath: chosen, launch: null, foundBy: null, checkedAt: this.now(),
+      problem: 'checking', problemText: '正在检测程序，请稍后重试。' };
+  }
+
   private context(): SearchContext {
-    if (this.npmProbe === 'idle') this.startNpmProbe();
+    if (this.npmProbe === 'idle' && (!this.configFile || this.projectRoots)) this.startNpmProbe();
     return { env: this.env(), platform: this.platform, npmPrefix: this.npmPrefix, systemLocations: this.systemLocations };
   }
 
@@ -152,7 +283,9 @@ export class LocalToolsService {
   private takeSnapshot(listings?: Map<string, DirListing>): Snapshot {
     const base = this.context();
     const ctx: SearchContext = { ...base, dirs: searchDirs(base) };
-    if (listings) {
+    // With project roots available, check only literal candidate names. Never enumerate
+    // a user's project just because its directory is present in PATH.
+    if (listings && !this.projectRoots) {
       ctx.listing = (dir) => {
         if (!listings.has(dir)) listings.set(dir, dirListing(dir, this.platform));
         return listings.get(dir);
@@ -197,29 +330,36 @@ export class LocalToolsService {
   private startNpmProbe(): void {
     this.npmProbe = 'running';
     const env = { ...this.env() };
-    env.PATH = augmentedPathFor({ env, platform: this.platform, npmPrefix: null, systemLocations: this.systemLocations });
-    execFile('npm', ['config', 'get', 'prefix'], { encoding: 'utf8', timeout: 5_000, env, windowsHide: true }, (error, stdout) => {
+    const ctx = { env, platform: this.platform, npmPrefix: null, systemLocations: this.systemLocations };
+    const allowed = this.allowedProgram();
+    env.PATH = searchDirs(ctx).filter(dir => allowed(dir + '/npm')).join(':');
+    const npm = findCommand('npm', ctx, file => allowed(file) && isLaunchableFile(file, this.platform));
+    if (!npm) { this.npmProbe = 'done'; return; }
+    execFile(npm.path, ['config', 'get', 'prefix'], { cwd: env.HOME || homedir(), encoding: 'utf8', timeout: 5_000, env, windowsHide: true }, (error, stdout) => {
       this.npmProbe = 'done';
       const prefix = error ? '' : String(stdout).trim();
-      if (!prefix || !existsSync(prefix)) return;
+      if (!isAbsolute(prefix) || !existsSync(prefix)) return;
       this.npmPrefix = prefix;
-      void this.refresh();
+      if (this.projectRoots) this.scheduleCliScan('npm-prefix');
+      else void this.refresh();
     });
   }
 
   /** Where `command` is found automatically; `fresh` skips a cached "not found". */
   private find(command: string, fresh = false, aliases?: readonly string[]): FoundCommand | null {
     const ctx = this.snapshot?.ctx ?? this.context();
+    const allowed = this.projectRoots && toolIdForCommand(command) ? this.allowedProgram() : undefined;
+    const usable = (file: string) => isLaunchableFile(file, this.platform) && (!allowed || allowed(file));
     const fingerprint = this.snapshot?.fingerprint ?? this.fingerprint(ctx);
     const cached = this.cache.get(command);
     if (cached && cached.fingerprint === fingerprint) {
       if (cached.found) {
-        if (isLaunchableFile(cached.found.path, this.platform)) return cached.found;
+        if (usable(cached.found.path)) return cached.found;
       } else if (!fresh && this.now() - cached.checkedAt < MISSING_RECHECK_MS) {
         return null;
       }
     }
-    const found = findCommand(command, ctx, isLaunchableFile, aliases);
+    const found = findCommand(command, ctx, usable, aliases);
     this.cache.set(command, { found, fingerprint, checkedAt: this.now() });
     return found;
   }
@@ -229,6 +369,7 @@ export class LocalToolsService {
   }
 
   private status(id: LocalToolId, options: { fresh?: boolean }): LocalToolStatus {
+    if (this.projectRoots && isRoomCli(id)) return this.engineStatus(id);
     const spec = LOCAL_TOOLS[id];
     const chosenPath = this.chosen.get(id) ?? null;
     let path: string | null = null;
@@ -259,17 +400,24 @@ export class LocalToolsService {
         launch = { file: path, args: [] };
       } else {
         const result = this.launchPlan(path, this.status('node', options).path, spec.npmEntry);
-        if (result.ok) launch = { file: result.plan.file, args: result.plan.args };
+        if (result.ok && !chosenPath && this.projectRoots && result.plan.file !== path &&
+            ![result.plan.file, ...result.plan.args].every(this.allowedProgram())) {
+          path = null;
+          foundBy = null;
+          problem = 'not-found';
+        } else if (result.ok) launch = { file: result.plan.file, args: result.plan.args };
         else problem = result.problem;
       }
     }
     const executable = path && spec.aliases ? basename(path).replace(/\.(?:cmd|bat|exe|com)$/i, '').toLowerCase() : null;
-    return {
+    const status: LocalToolStatus = {
       id, kind: spec.kind, label: spec.label,
       command: executable && spec.aliases?.includes(executable) ? executable : spec.command,
       path, source: chosenPath ? 'chosen' : 'auto', chosenPath, foundBy, launch,
       problem, problemText: problem ? problemText(spec, problem, chosenPath, path) : null, checkedAt,
     };
+    if (this.projectRoots && spec.kind === 'cli' && launch) status.programId = programKey(status) ?? undefined;
+    return status;
   }
 
   list(): LocalToolStatus[] {
@@ -332,14 +480,21 @@ export class LocalToolsService {
     if (running) return running;
     const job = (async () => {
       const listings = new Map<string, DirListing>();
+      const engines = targets.filter(isRoomCli);
+      if (this.projectRoots && engines.length) {
+        const pending = engines.map(id => this.verify(id));
+        this.emitIfChanged();
+        await Promise.all(pending);
+      }
       for (const id of targets) {
+        if (this.projectRoots && isRoomCli(id)) continue;
         // Each lookup is synchronous and written at once, so whatever it stores is the newest answer;
         // yielding between tools keeps the main thread responsive during a full rescan.
         await yieldToEventLoop();
         const command = LOCAL_TOOLS[id].command;
         this.batch(() => {
-          const { ctx, fingerprint } = this.snapshot!;
-          this.cache.set(command, { found: findCommand(command, ctx, isLaunchableFile, LOCAL_TOOLS[id].aliases), fingerprint, checkedAt: this.now() });
+          this.cache.delete(command);
+          this.find(command, true, LOCAL_TOOLS[id].aliases);
         }, listings);
       }
       this.emitIfChanged();
@@ -371,11 +526,14 @@ export class LocalToolsService {
       await this.persist(next);
       this.chosen = next;
       if (path === null) this.cache.delete(LOCAL_TOOLS[id].command);
+    });
+    this.writes = update.then(() => {}, () => {});
+    return update.then(async () => {
+      if (this.projectRoots && isRoomCli(id)) await this.verify(id, true);
+      if (this.projectRoots && id === 'node') await Promise.all(ROOM_CLI_IDS.map(cli => this.verify(cli, true)));
       this.emitIfChanged();
       return this.get(id);
     });
-    this.writes = update.then(() => {}, () => {});
-    return update;
   }
 
   onChange(listener: (tools: LocalToolStatus[]) => void): () => void {
@@ -387,7 +545,8 @@ export class LocalToolsService {
 
   private emitIfChanged(): void {
     const tools = this.list();
-    const key = JSON.stringify(tools.map(({ id, path, source, problem, launch }) => [id, path, source, problem, launch]));
+    const key = JSON.stringify(tools.map(tool => [tool.id, tool.path, tool.chosenPath, tool.attemptedPath,
+      tool.source, tool.problem, tool.launch, tool.programId]));
     if (key === this.lastEmitted) return;
     this.lastEmitted = key;
     for (const listener of [...this.listeners]) {
@@ -402,7 +561,8 @@ export class LocalToolsService {
   private async persist(choices: ReadonlyMap<LocalToolId, string>): Promise<void> {
     const file = this.configFile;
     if (!file) return;
-    const body = `${JSON.stringify({ version: CONFIG_VERSION, chosen: Object.fromEntries(choices) }, null, 2)}\n`;
+    const automatic = this.automatic.size ? Object.fromEntries(this.automatic) : undefined;
+    const body = `${JSON.stringify({ version: CONFIG_VERSION, chosen: Object.fromEntries(choices), automatic }, null, 2)}\n`;
     await mkdir(dirname(file), { recursive: true });
     const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
     try {

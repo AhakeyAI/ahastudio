@@ -7,7 +7,7 @@ import { dirname, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalCliId, type LocalToolId } from '../local-tools/catalog.js';
 import { CLI_ADAPTERS, TERMINAL_ACTIONS, maskEmail, terminalArgs, type TerminalAction } from '../local-tools/cli-adapters.js';
-import { ToolChecksService, programKey, type CheckKind, type ToolChecks } from '../local-tools/cli-checks.js';
+import { ToolChecksService, programKey, type CheckKind, type ToolChecks, type ToolChecksOptions } from '../local-tools/cli-checks.js';
 import { CliUpdatesService } from '../local-tools/cli-updates.js';
 import { CLI_GUIDES, RUNTIME_GUIDES, guidePlatform, guideUrl, type GuideCommand } from '../local-tools/cli-guides.js';
 import { cleanToolEnv } from '../local-tools/clean-env.js';
@@ -55,6 +55,7 @@ export interface LocalToolsIpcOptions {
   controlPlaneReady: () => boolean;
   service?: LocalToolsService;
   checks?: ToolChecksService;
+  codexAuth?: ToolChecksOptions['codexAuth'];
   updates?: CliUpdatesService;
   /** The default shell the terminal opens. */
   shellPath?: () => string | null;
@@ -133,7 +134,7 @@ function describeCodexError(error: unknown, what: string): string {
 export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(): void; checks: ToolChecksService } {
   const service = options.service ?? defaultService;
   const ownsChecks = !options.checks;
-  const checks = options.checks ?? new ToolChecksService({ tools: service });
+  const checks = options.checks ?? new ToolChecksService({ tools: service, codexAuth: options.codexAuth });
   const platform = options.platform ?? process.platform;
   const updates = options.updates ?? new CliUpdatesService({ platform });
   const home = options.home ?? homedir;
@@ -183,6 +184,13 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
   handleSecure('local-tools:list', {
     schema: z.object({}).strict(), authorize, authorizeError,
     handler: () => ({ ok: true, tools: summaries() }),
+  });
+  handleSecure('local-tools:scan-clis', {
+    schema: z.object({}).strict(), authorize, authorizeError,
+    handler: () => {
+      service.scheduleCliScan();
+      return { ok: true };
+    },
   });
   handleSecure('local-tools:refresh', {
     schema: z.object({ ids: z.array(toolId).max(LOCAL_TOOL_IDS.length).optional() }).strict(), authorize, authorizeError,

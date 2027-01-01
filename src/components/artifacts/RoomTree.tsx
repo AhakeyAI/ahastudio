@@ -1,3 +1,5 @@
+import { InitialMain } from './RoomComposerConfigPopover';
+import type { RoomMemberConfig } from '../../../electron/artifacts/room-config';
 import { useLayoutEffect, useState, type ReactElement } from 'react';
 import { Folder, Pin, Plus } from 'lucide-react';
 import { Button, ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
@@ -99,9 +101,10 @@ export type ProductChoice = {
 };
 export function ProductDialog({ choice, busy, cancel, choose, enter }: {
   choice: ProductChoice; busy: boolean; cancel: () => void;
-  choose: (file?: ArtifactOpen, sharedWith?: string[]) => void; enter: (r: DiscussionRoom) => void;
+  choose: (file?: ArtifactOpen, sharedWith?: string[], initialMain?: RoomMemberConfig) => void; enter: (r: DiscussionRoom) => void;
 }) {
   const { room, files, shared } = choice;
+  const [initial, setInitial] = useState<RoomMemberConfig>();
   return <Dialog open onOpenChange={value => { if (!value && !busy) cancel(); }}>
     <DialogContent showCloseButton={false} className="discussion-dialog" busy={busy}>
       <HideStage />
@@ -109,16 +112,17 @@ export function ProductDialog({ choice, busy, cancel, choose, enter }: {
       <DialogDescription>{shared
         ? shared.input.entry + ' · 另开一室将共用同一份文件，不会创建副本。各室分别保存讨论和页签。'
         : '选定后，主产物将固定在本室。要讨论其他产物，请从左侧切换或新建讨论室。'}</DialogDescription>
+      {!room && !shared && <InitialMain key={choice.project.id} scope={{ workstreamId: choice.project.id }} value={initial} change={setInitial} />}
       <div className="discussion-products">
         {shared ? shared.matches.map(r => <Button key={r.id} disabled={busy} variant="outline" onClick={() => enter(r)}>
           <span>{r.title}</span>进入原室
         </Button>) : files?.map(file => <Button key={JSON.stringify([file.kind, file.entry])}
-          disabled={busy} variant="outline" onClick={() => choose(file)}><span>{file.entry}</span></Button>)}
+          disabled={busy} variant="outline" onClick={() => choose(file, undefined, initial)}><span>{file.entry}</span></Button>)}
       </div>
       <div className="discussion-actions">
         <Button variant="outline" disabled={busy} onClick={cancel}>取消</Button>
-        {shared ? <Button disabled={busy} onClick={() => choose(shared.input, shared.matches.map(r => r.id))}>另开一室</Button>
-          : !room && <Button disabled={busy} onClick={() => choose()}>先开始讨论</Button>}
+        {shared ? <Button disabled={busy} onClick={() => choose(shared.input, shared.matches.map(r => r.id), initial)}>另开一室</Button>
+          : !room && <Button disabled={busy} onClick={() => choose(undefined, undefined, initial)}>先开始讨论</Button>}
       </div>
     </DialogContent>
   </Dialog>;

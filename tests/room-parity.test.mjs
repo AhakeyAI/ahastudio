@@ -78,7 +78,9 @@ test('room metadata atomically persists separately from legacy history', async (
   await h.persist(m);
   await h.save([{ name: '我', text: 'hi', files: [{ name: png.name, ext: 'png' }] }]);
   const fresh = new RoomHistory(root, 'room');
-  assert.deepEqual(await fresh.metadata(), m);
+  const { approval, ...withoutRetiredApproval } = m;
+  assert.deepEqual(await fresh.metadata(), withoutRetiredApproval);
+  assert.equal((await fresh.metadata()).approval, undefined);
   assert.equal((await fresh.load()).length, 1);
   for (const file of await readdir(root)) {
     assert.equal((await stat(join(root, file))).mode & 511, 384);
@@ -123,7 +125,9 @@ async function fixture(t, environment, coordination, address) {
         id,
         policy: o.policy,
         providerSessionId: o.roomThread || 'thread-' + id,
-        permission: { readOnly: o.policy === 'read-only' },
+        permission: o.permission,
+        network: o.network,
+        effectivePermission: { requested: o.permission, effective: o.permission },
       };
     },
     close: async (id, o) => {
@@ -486,18 +490,17 @@ test('read-only reuse, restart, version, association, guests and discussion dele
   assert.equal(f.state.rows.length, 0);
   assert.equal(f.state.associate, false);
 });
-test('confirmation cancellation and drift prevent model delivery, no implicit cloud lookup', async (t) => {
+test('R9 no pre-send dialog, stale selection still prevents model delivery and no implicit cloud lookup', async t => {
   const f = await fixture(t);
-  await f.act('approval', 'confirm');
   f.confirmed = false;
-  await assert.rejects(f.act('ask', { text: '@小屿 看边界', files: [note] }), /取消/);
-  assert.match(f.confirmation.join(' '), /小屿.*token\.md/s);
-  f.confirmed = true;
-  f.drift = () => {
-    f.packet = { token: 'new' };
-  };
+  await f.act('ask', { text: '@小屿 看边界', files: [note] });
+  assert.equal(f.confirmation, undefined);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /token\.md/);
+  f.packet = { token:'old', artifact:{kind:'markdown'}, selection:{ type:'line' }, excerpts:[] };
+  f.host.validatePacket = async () => { f.packet = { token:'new' }; return true; };
   await assert.rejects(f.ask('检查布局'), /现场已变化/);
-  assert.equal(f.sent.length, 0);
+  assert.equal(f.sent.length, 1);
   assert.equal(f.creds, 0);
 });
 test('delegate validates the roster and review runs once offline then closes', async (t) => {
@@ -817,7 +820,7 @@ for (const cliId of ['claude', 'pi'])
     async (t) => {
       const f = await fixture(t, () => ({ installed: ['codex', 'claude', 'pi', 'opencode'] }));
       const config = { mode: 'custom', cliId, model: 'fixture/test', effort: 'high' };
-      await f.act('model', config);
+      for (const member of ['main', 'design']) await f.act('model', { member, modelConfig: config });
       await f.close();
       await f.open();
       assert.equal(f.state.model.provider, cliId);
@@ -833,7 +836,8 @@ for (const cliId of ['claude', 'pi'])
         assert.equal(o.network, false);
         assert.equal(f.sent.find((s) => s.id === o.id).effort, 'high');
       }
-      await assert.rejects(f.act('model', { mode: 'global' }), /请等待/);
+      for (const member of ['main', 'design'])
+        await assert.rejects(f.act('model', { member, modelConfig: { mode:'global' } }), /请等待/);
       const job = f.state.rows.find((r) => r.member === 'design').job;
       await f.act('steer', { member: job.member, job: job.id, text: '补充' });
       assert.equal(f.steers.length, 1);
@@ -841,7 +845,10 @@ for (const cliId of ['claude', 'pi'])
       f.hold = false;
       await jobs;
       assert.equal(f.writer.size, 0);
-      await f.act('model', { mode: 'global' });
+      await f.act('model', { member:'main', modelConfig:{mode:'global'} });
+      assert.equal(f.closed.length, 1);
+      assert.equal(f.state.memberConfigs.design.model.provider, cliId);
+      await f.act('model', { member:'design', modelConfig:{mode:'global'} });
       assert.equal(f.closed.length, 2);
       assert.equal(f.state.model.provider, 'codex');
     },
@@ -851,7 +858,8 @@ for (const cliId of ['codex', 'claude', 'pi', 'opencode']) {
     'R2 ' + cliId + ' follows the selected engine for collaborator, review, history and detached turns',
     async (t) => {
       const f = await fixture(t, () => ({ installed: ['codex', cliId] }));
-      await f.act('model', { mode: 'custom', cliId });
+      for (const member of ['main', 'design', 'dev'])
+        await f.act('model', { member, modelConfig: { mode:'custom', cliId } });
       await f.ask('@阿澈 查看');
       f.packet = {
         token: 'p',
@@ -906,7 +914,7 @@ for (const cliId of ['codex', 'claude', 'pi', 'opencode']) {
 test('R2 demo requires Codex before opening and never falls back to the selected project engine', async (t) => {
   const installed = ['claude'];
   const f = await fixture(t, () => ({ installed }));
-  await f.act('model', { mode: 'custom', cliId: 'claude' });
+  await f.act('model', { member:'main', modelConfig:{ mode: 'custom', cliId: 'claude' } });
   await f.close();
   f.d.kind = 'web-static';
   f.d.capabilities.snapshotSwitchable = false;
@@ -923,6 +931,278 @@ test('R2 demo requires Codex before opening and never falls back to the selected
   installed.pop();
   await assert.rejects(f.ask('检查'), /演示房.*Codex.*离线/);
   assert.equal(f.sent.length, 1);
+});
+
+test('R9 defaults track startup discovery, active preferences and disabled engines without mutating active rooms', async t => {
+  const env = {installed:['pi'], checking:['codex'], unavailableChoices:['codex']};
+  const f = await fixture(t,()=>env);
+  assert.ok(f.room.defaults(null,[]).checking);
+  assert.equal(f.room.defaults(null,[]).model.provider, 'codex');
+  assert.equal(f.room.defaults(null,['codex']).model.provider, 'pi');
+  assert.equal(f.room.defaults('pi',[]).checking, false);
+  assert.equal(f.state.model.checking, true);
+  assert.equal(f.state.memberConfigs.main.effectiveNetwork, false);
+  await assert.rejects(f.ask('普通稿'), /正在检测/);
+  assert.equal(f.opened.length, 0);
+  env.checking = env.unavailableChoices = [];
+  assert.equal(f.room.defaults(null,[]).model.provider,'pi');
+  env.installed = ['pi','codex','claude','opencode'];
+  f.room.refreshPermissions();
+  for (const id of ['main', 'design', 'dev']) {
+    const { model } = f.state.memberConfigs[id];
+    assert.equal(model.provider, 'codex');
+    assert.equal(model.error, null);
+  }
+  await f.ask('普通稿');
+  assert.equal(f.opened[0].provider, 'codex');
+  assert.equal(f.room.defaults(null,[]).model.provider,'codex');
+  assert.equal(f.room.defaults(null,['codex']).model.provider,'claude');
+  env.coordinator = {cliId:'pi',model:'local/sample',effort:'low'};
+  assert.equal(f.room.defaults(null,[]).model.model,'local/sample');
+  assert.equal(f.room.defaults('claude',[]).model.provider,'claude');
+  assert.equal(f.room.defaults('opencode',[]).model.readOnly,true);
+});
+test('R9 a failed probe releases the fallback once and an explicit choice survives detection', async t => {
+  const env = { installed: ['opencode'], checking: ['codex', 'claude'] };
+  const f = await fixture(t, () => env);
+  const providers = () => ['main', 'design', 'dev'].map(id => f.state.memberConfigs[id].model.provider);
+  assert.deepEqual(providers(), ['codex', 'codex', 'codex']);
+  await f.act('model', { member: 'dev', modelConfig: { mode: 'custom', cliId: 'opencode' } });
+  env.checking = ['claude'];
+  f.room.refreshPermissions();
+  assert.deepEqual(providers(), ['claude', 'claude', 'opencode']);
+  assert.equal(f.state.model.checking, true);
+  env.installed.push('claude');
+  env.checking = [];
+  f.room.refreshPermissions();
+  assert.equal(f.state.model.error, null);
+  env.installed.push('codex');
+  f.room.refreshPermissions();
+  assert.deepEqual(providers(), ['claude', 'claude', 'opencode']);
+  assert.equal(f.room.defaults(null, []).model.provider, 'codex');
+});
+
+test('R9 clearing a previous avatar is idempotent even after a different candidate was selected', async t => {
+  const f = await fixture(t);
+  for (const id of ['design', '', 'dev', '', '']) {
+    await f.act('target', id);
+    assert.equal(f.state.reply.target, id);
+  }
+  await f.ask('普通稿');
+  assert.equal(f.state.rows.find(row => row.job).job.member, 'main');
+  assert.equal(f.opened[0].permission.readOnly, false);
+});
+
+test('R9 scopes pin effective permission and network, member eviction keeps other threads and chat', async t => {
+  const f = await fixture(t, undefined, undefined, {workstreamId:'project',roomId:'room'});
+  await f.ask('@阿澈 看设计');
+  await f.ask('@小屿 看性能');
+  const [design,dev] = f.opened;
+  const metadata = () => f.history.metadata();
+  const before = await metadata();
+  assert.deepEqual(JSON.parse(before.threads.design.scope).slice(-3),['ask',false,true]);
+  await f.act('model',{member:'dev',modelConfig:{mode:'custom',cliId:'codex',model:'fixture-a',effort:'low'}});
+  assert.deepEqual(f.closed,[dev.id]);
+  assert.equal((await metadata()).threads.dev,undefined);
+  assert.deepEqual((await metadata()).threads.design,before.threads.design);
+  await f.ask('@阿澈 继续');
+  assert.equal(f.sent.at(-1).id,design.id);
+  assert.ok(f.state.rows.some(r=>r.text.includes('看性能')));
+  for (const permission of ['ask','auto','full-access']) {
+    await f.act('model',{member:'main',permission});
+    await f.ask('@林夏 看设计');
+    assert.deepEqual(JSON.parse((await metadata()).threads.main.scope).slice(-3),[permission,true,false]);
+    assert.equal(f.opened.at(-1).roomThread,undefined);
+  }
+});
+
+test('R9 different landed networks and unconfirmed sessions cannot resume, even with the same preference', async t => {
+  const f = await fixture(t, undefined, undefined, {workstreamId:'project',roomId:'room'});
+  let network = false, confirmed = true;
+  f.agents.roomExecution = () => ({
+    permission: {permissionMode: confirmed ? 'auto' : 'ask', readOnly:false}, network: confirmed && network, confirmed,
+  });
+  const ask = async label => {
+    await f.ask(label);
+    const {threads:{main}} = await f.history.metadata();
+    const scope = JSON.parse(main.scope).slice(-3);
+    assert.deepEqual(scope,[confirmed ? 'auto' : 'ask', confirmed && network, false]);
+    assert.equal(f.state.memberConfigs.main.effectiveNetwork,confirmed && network);
+    assert.equal(f.state.memberConfigs.main.permissionConfirmed,confirmed);
+    console.log('R9 network',label,JSON.stringify({scope,prior:f.opened.at(-1).roomThread ?? null,id:main.id,confirmed}));
+    return main.id;
+  };
+  const offline = await ask('offline');
+  network = true;
+  const online = await ask('online');
+  assert.notEqual(offline,online);
+  assert.equal(f.opened.at(-1).roomThread,undefined);
+  assert.equal(await ask('same'),online);
+  assert.equal(f.opened.at(-1).roomThread,online);
+  confirmed = false;
+  assert.equal(await ask('unconfirmed'),'');
+  assert.equal(f.opened.at(-1).roomThread,undefined);
+  confirmed = true;
+  assert.notEqual(await ask('confirmed'),online);
+  assert.equal(f.opened.at(-1).roomThread,undefined);
+  assert.equal(f.sent.length,5);
+});
+
+test('R9 disabling a CLI blocks new entry points without retargeting global or custom members', async t => {
+  const f = await fixture(t, () => ({installed:['codex','claude']}));
+  await f.act('model',{member:'dev',modelConfig:{mode:'custom',cliId:'codex',model:'reader-test'}});
+  const before = f.state.memberConfigs;
+  f.answer = JSON.stringify({answer:'建议',assignments:[{member:'dev',question:'检查'},{member:'design',question:'配色'}]});
+  await f.ask('安排分工');
+  const job = f.state.rows.at(-1).job.id;
+  f.answer = 'ok';
+  f.hold = true;
+  const pending = f.ask('@阿澈 看看').catch(e=>e);
+  await f.until(()=>f.sent.length===2);
+  const interrupted = f.state.rows.at(-1).job.id;
+  await f.act('stop',{member:'design',job:interrupted});
+  f.hold = false;
+  f.busy.clear();
+  await pending;
+  f.packet = {token:'p',artifact:{kind:'markdown'},label:'line',selection:{type:'line'},snapshotId:'working',excerpts:[]};
+  await f.room.action(undefined,'preferredCli',null,['codex']);
+  for (const id of ['main','design','dev']) {
+    const {model} = f.state.memberConfigs[id];
+    assert.equal(model.provider,'codex');
+    assert.equal(model.model,before[id].model.model);
+    assert.match(model.error,/已停用/);
+  }
+  for (const [op,value] of [['ask',{text:'新消息'}],['review',{job}],['delegate',{job}],['resume',{job:interrupted,member:'design'}],
+    ['resume',{job:interrupted,member:'dev'}]])
+    await assert.rejects(f.act(op,value),/Codex 已停用/,op);
+  assert.equal(f.sent.length,2);
+  await f.act('model',{member:'design',modelConfig:{mode:'custom',cliId:'claude'}});
+  await f.ask('@阿澈 看布局');
+  assert.equal(f.opened.at(-1).provider,'claude');
+  await f.room.action(undefined,'preferredCli',null,[]);
+  await f.act('resume',{job:interrupted,member:'dev'});
+  assert.equal(f.opened.at(-1).model,'reader-test');
+  assert.equal(f.sent.length,4);
+});
+
+test('R9 launcher changes reach both open rooms, each retains its own models and resumes immediately', async t => {
+  const f=await fixture(t,()=>({installed:['codex','claude']}));
+  const root=await realpath(await mkdtemp(join(tmpdir(),'room-second-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const descriptor={...f.d,workspaceRoot:root,entry:'b.md',artifactId:'b'};
+  let second;
+  const host={...f.host,descriptor:()=>descriptor,layers:{registerFloatingOverlay:(...args)=>{
+    const overlay=f.host.layers.registerFloatingOverlay(...args);
+    overlay.view.webContents.send=(_,s)=>{if(s.rows)second=structuredClone(s);};
+    return overlay;
+  }}};
+  await f.room.toggle(host,'b',true);
+  await f.room.action('b','model',{member:'main',modelConfig:{mode:'custom',cliId:'codex',model:'second'}});
+  await f.act('model',{member:'main',modelConfig:{mode:'custom',cliId:'codex',model:'first'}});
+  f.room.setPreferredCli(null,['codex']);
+  for (const [room,state,model] of [['a',f.state,'first'],['b',second,'second']]) {
+    assert.equal(state.model.model,model);
+    assert.equal(state.model.disabled,true);
+    await assert.rejects(f.room.action(room,'ask',{text:'检查'}),/Codex 已停用/);
+  }
+  assert.equal(f.opened.length,0);
+  f.room.setPreferredCli(null,[]);
+  await f.ask('检查');
+  await f.room.action('b','ask',{text:'检查'});
+  assert.deepEqual(f.opened.map(o=>o.model),['first','second']);
+});
+
+test('R9 re-enabling the preferred CLI keeps each global fallback until an explicit selection', async (t) => {
+  const env = { installed: ['opencode'] };
+  const f = await fixture(t, () => env);
+  f.room.setPreferredCli(null, ['codex', 'claude']);
+  env.installed.push('codex', 'claude');
+  f.room.setPreferredCli(null, ['codex']);
+  await f.act('model', { member: 'dev', modelConfig: { mode: 'global' } });
+  f.room.setPreferredCli(null, []);
+  const providers = () => ['main', 'design', 'dev'].map(id => f.state.memberConfigs[id].model.provider);
+  assert.deepEqual(providers(), ['opencode', 'opencode', 'claude']);
+  assert.equal(f.state.memberConfigs.main.readOnly, true);
+  assert.equal(f.state.memberConfigs.main.effectiveNetwork, false);
+  await assert.rejects(f.act('model', { member: 'main', permission: 'full-access' }), /只读/);
+  assert.equal(f.room.defaults(null, []).model.provider, 'codex');
+  f.room.setPreferredCli(null, ['opencode']);
+  await assert.rejects(f.ask('核对'), /已停用/);
+  f.room.setPreferredCli(null, []);
+  await f.ask('再次核对');
+  assert.equal(f.opened.length, 1);
+  assert.equal(f.opened[0].provider, 'opencode');
+  assert.equal(f.opened[0].permission.readOnly, true);
+  await f.act('model', { member: 'main', modelConfig: { mode: 'global' } });
+  assert.deepEqual(providers(), ['codex', 'opencode', 'claude']);
+  f.room.setPreferredCli('claude');
+  assert.deepEqual(providers(), ['claude', 'claude', 'claude']);
+  env.coordinator = { cliId: 'claude', model: 'new-model', effort: 'high' };
+  f.room.refreshPermissions();
+  assert.equal(f.state.model.model, 'new-model');
+  assert.equal(f.state.model.effort, 'high');
+});
+
+test('R9 pending decisions check the running session and executable, independently of the next preference', async t => {
+  let program = 'original';
+  const f = await fixture(t, () => ({ installed: ['codex', 'claude'], programId: () => program }));
+  const replies = [];
+  const state = {
+    permission: { permissionMode: 'auto', readOnly: false },
+    pending: ['allow', 'deny'].map(approvalId => ({ kind: 'approval', approvalId, id: approvalId })),
+    denial: { id: 'once', approvable: true },
+  };
+  f.agents.roomApprovals = id => id === f.sent[0]?.id ? state : undefined;
+  f.agents.respond = (...args) => {
+    replies.push(args);
+    state.pending = state.pending.filter(x => x.approvalId !== args[1]);
+    return true;
+  };
+  f.agents.approveAutoReviewDenial = async (...args) => {
+    replies.push(args);
+    state.denial = null;
+    return { ok: true };
+  };
+  const reply = (requestId, member = 'main') => f.act('respondApproval', {
+    member, requestId, allow: requestId === 'allow', reason: '暂缓',
+  });
+  const release = () => f.act('approveAutoReviewDenial', { member: 'main', denialId: 'once' });
+  f.hold = true;
+  const running = f.ask('核对');
+  try {
+    await f.until(() => f.sent.length === 1);
+    f.room.setPreferredCli('claude');
+    assert.equal(f.state.model.provider, 'codex');
+    assert.equal(f.state.memberConfigs.dev.model.provider, 'claude');
+    await assert.rejects(reply('allow', 'dev'), /失效/);
+    await assert.rejects(reply('stale'), /过期/);
+    program = 'replaced';
+    for (const decide of [() => reply('allow'), () => reply('deny'), release])
+      await assert.rejects(decide(), /失效/);
+    program = 'original';
+    f.historical = true;
+    await assert.rejects(reply('allow'), /失效/);
+    f.historical = false;
+    state.permission.readOnly = true;
+    await assert.rejects(reply('allow'), /失效/);
+    state.permission = { permissionMode: 'ask', readOnly: false };
+    await assert.rejects(release(), /失效/);
+    assert.equal(replies.length, 0);
+    await reply('allow');
+    await reply('deny');
+    state.permission.permissionMode = 'auto';
+    await release();
+    await assert.rejects(reply('allow'), /过期/);
+    await assert.rejects(release(), /失效/);
+    const id = f.sent[0].id;
+    assert.deepEqual(replies, [[id, 'allow', true, undefined], [id, 'deny', false, '暂缓'], [id, 'once']]);
+  } finally {
+    f.hold = false;
+    f.busy.clear();
+    await running;
+  }
+  assert.equal(f.state.model.provider, 'claude');
+  await assert.rejects(reply('deny'), /失效/);
 });
 
 test('R2 changes to global CLI, model or effort never resume the previous room thread', async (t) => {
@@ -973,10 +1253,10 @@ test('R2 workbench inherits the current launcher on open, handles clearing it, a
   await dispatch(['codex', null, null]);
   f.room.setPreferredCli(null);
   await dispatch(['claude', 'sonnet', 'high']);
-  await f.act('model', { mode: 'custom', cliId: 'pi', model: 'local/model', effort: 'low' });
+  await f.act('model', { member:'design', modelConfig:{ mode:'custom', cliId:'pi', model:'local/model', effort:'low' } });
   f.room.setPreferredCli('codex');
   await dispatch(['pi', 'local/model', 'low']);
-  await f.act('model', { mode: 'global' });
+  await f.act('model', { member:'design', modelConfig:{ mode:'global' } });
   await dispatch(['codex', null, null]);
 });
 
@@ -1009,8 +1289,13 @@ test('R2 switching defaults during a running reply does not leak a new prompt to
     const { id, member } = f.state.rows.at(-1).job;
     await assert.rejects(f.act('steer', { member, job: id, text: '补充' }), /全局默认已变化/);
     assert.equal(f.steers.length, 0);
-    await assert.rejects(f.ask('@小屿 检查'), /全局默认已变化/);
     assert.equal(f.sent.length, 1);
+    f.hold = false;
+    await f.ask('@小屿 检查');
+    assert.equal(f.sent.length, 2);
+    assert.notEqual(f.sent[1].id, f.sent[0].id);
+    assert.equal(f.opened.at(-1).provider, 'codex');
+    assert.equal(f.busy.has(f.sent[0].id), true);
     assert.equal(f.interrupts.length, 0);
   } finally {
     f.hold = false;
@@ -1026,7 +1311,7 @@ test('R2 switching defaults during a running reply does not leak a new prompt to
 
 test('R2 OpenCode keeps main read-only and replaces image blocks with temporary paths', async (t) => {
   const f = await fixture(t, () => ({ installed: ['opencode'] }));
-  await f.act('model', { mode: 'custom', cliId: 'opencode', model: 'fixture/test' });
+  await f.act('model', { member:'main', modelConfig:{ mode: 'custom', cliId: 'opencode', model: 'fixture/test' } });
   f.hold = true;
   const job = f.act('ask', { text: '看看', files: [png] });
   await f.until(() => f.sent.length === 1);
@@ -1093,9 +1378,7 @@ test('web send consumes only the accepted packet and keeps it on failed prefligh
   f.host.validatePacket = async () => false;
   await assert.rejects(f.ask('@小屿 分析'), /选区已失效/);
   f.host.validatePacket = async () => true;
-  await f.act('approval', 'confirm');
-  f.confirmed = false;
-  await assert.rejects(f.ask('@阿澈 不能发'), /取消/);
+  await assert.rejects(f.act('ask', { text:'@阿澈 不能发', files:[{ ...note, name:'../token.md' }] }));
   assert.equal(f.packet, old);
   assert.equal(f.sent.length, 0);
   assert.equal(f.clears, 0);
@@ -1126,10 +1409,10 @@ test('interrupted web crop survives restart for resume, queue retains its own to
   await f.close();
   await f.open();
   assert.ok(f.state.rows.at(-1).savedSelection);
-  await f.act('approval', 'confirm');
   const resumed = f.act('resume', { job, member: 'dev' });
   await f.until(() => f.sent.length === 2);
-  assert.match(f.confirmation[1], /选区：原选区/);
+  assert.equal(f.confirmation, undefined);
+  assert.equal(f.opened.at(-1).roomMember, 'dev');
   assert.equal(sentEvidence(f).label, '原选区');
   const queue = () => f.act('queue', { job: f.state.rows.at(-1).job.id, member: 'dev', text: '排队请求' });
   f.select('新选区');

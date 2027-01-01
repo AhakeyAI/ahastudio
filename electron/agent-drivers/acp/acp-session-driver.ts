@@ -217,6 +217,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private modeConfigId: string | null = null;
   private modeValues: string[] = [];
   private currentMode: string | null = null;
+  private roomModel: string | null = null;
+  private roomDrift = false;
   private readonly outputBuffer: RedactedOutputBuffer;
   private outputTurnKey: string | null = null;
   private disconnected = false;
@@ -382,7 +384,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
       )));
       const id = resumeSessionId ?? text(response.sessionId);
       if (!id) throw new Error(`${this.spec.label} 没有返回会话 ID`);
+      if (this.roomPolicy && resumeSessionId && response.sessionId != null && response.sessionId !== resumeSessionId)
+        throw Error('OpenCode 返回了其他会话，未恢复。');
       this.acpSessionId = id;
+      this.roomModel = model;
       this.readSessionOptions(response);
       if (model && model !== this.currentModel) await this.setModel(model);
       const supported = this.effortConfigId && this.effortValues.some(option => option.value === effort);
@@ -398,6 +403,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         this.requestedPermission = { ...picked };
         this.emitPermissionState();
       }
+      this.checkRoomSelection();
       this.pendingInstructions = instructions && !sessionMeta ? instructions : null;
       return id;
     } catch (error) {
@@ -414,7 +420,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     return this.runPrompt(input, true);
   }
 
-  private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [], permission, executionScope }: {
+  private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [], permission, executionScope, dispatchAllowed }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput, withInstructions: boolean): Promise<TurnDelivery> {
@@ -428,12 +434,15 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return { status: 'not_accepted', reason: `需要重启 ${this.spec.label} 才能切换到这个权限` };
     }
     try {
+      this.checkRoomSelection();
       if (model && model !== this.currentModel) await this.setModel(model);
       if (effort && effort !== this.currentEffort) await this.setEffort(effort);
       if (requested) await this.applyPermission(requested, permission ? undefined : policy);
+      this.checkRoomSelection(model);
     } catch (error) {
       return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(this.describe(error)) };
     }
+    if (dispatchAllowed && !dispatchAllowed()) return { status: 'not_accepted', reason: '模型或授权已变化，请重新核对。' };
     const instructions = withInstructions ? this.pendingInstructions : null;
     let blocks: Obj[];
     try {
@@ -602,10 +611,43 @@ export class AcpSessionDriver implements AgentSessionDriver {
       if (!(error instanceof JsonlRpcError) || error.code !== AUTH_REQUIRED) throw error;
       const advertised = array(initialized.authMethods).map(object).map((method) => text(method.id)).filter((id): id is string => Boolean(id));
       const methodId = this.spec.dialect.authMethod?.(advertised, this.env);
-      if (!methodId) throw new Error(`${this.spec.label} 需要先登录：请在终端运行 ${this.spec.command} 完成登录后重试`);
+      if (this.roomPolicy || !methodId) throw new Error(`${this.spec.label} 需要先登录：请在终端运行 ${this.spec.command} 完成登录后重试`);
       await this.rpc.request('authenticate', { methodId }, { timeoutMs: this.setupTimeoutMs });
       return run();
     }
+  }
+
+  private checkRoomSelection(model = this.roomModel) {
+    if (this.roomPolicy && (this.roomDrift || this.currentMode !== 'plan' ||
+        (model && this.currentModel !== model))) throw Error('OpenCode 未确认只读 plan 模式或所选模型，请重新核对。');
+  }
+
+  // A legacy and a config-option report in the same frame must agree.
+  // An empty setter acknowledgement does not attest the selected value.
+  private roomSetting(response: Obj, category: 'mode' | 'model'): string | undefined {
+    const key = category === 'mode' ? 'currentModeId' : 'currentModelId';
+    const configId = category === 'mode' ? this.modeConfigId : this.modelConfigId;
+    const reported = [
+      ...array(response.configOptions).map(object)
+        .filter(o => o.category === category || (configId && o.id === configId)).map(o => o.currentValue),
+      ...[response, object(response[category + 's'])].filter(o => key in o).map(o => o[key]),
+    ];
+    if (!reported.length) return;
+    const first = text(reported[0]);
+    if (!first || reported.some(value => value !== first)) {
+      this.roomDrift = true;
+      throw Error('OpenCode 返回了不一致的会话配置。');
+    }
+    return first;
+  }
+
+  private readRoomSetting(response: Obj, category: 'mode' | 'model', wanted: string) {
+    if (this.roomSetting(response, category) !== wanted ||
+        (response.sessionId !== undefined && response.sessionId !== this.acpSessionId)) {
+      this.roomDrift = true;
+      throw Error('OpenCode 未确认所选模型或只读模式，未发送。');
+    }
+    this.readSessionOptions(response);
   }
 
   private readSessionOptions(response: Obj): void {
@@ -619,13 +661,17 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }
     this.readConfigOptions(response.configOptions);
     const modes = object(response.modes);
+    if (this.roomPolicy) {
+      this.currentMode = this.roomSetting(response, 'mode') ?? this.currentMode;
+      this.currentModel = this.roomSetting(response, 'model') ?? this.currentModel;
+    }
     const available = array(modes.availableModes).map(object).map((mode) => text(mode.id)).filter((id): id is string => Boolean(id));
     if (!this.modeConfigId) {
       // A reported current mode stands on its own: an empty catalog does not mean no native mode.
       const current = text(modes.currentModeId);
       if (available.length) {
         this.modeValues = available;
-        this.currentMode = current ?? null;
+        this.currentMode = current ?? (this.roomPolicy ? this.currentMode : null);
       } else if (current) {
         this.currentMode = current;
       }
@@ -639,7 +685,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
       const values = array(option.options).map(object).filter((entry) => typeof entry.value === 'string');
       if (option.category === 'model') {
         this.modelConfigId = id;
-        this.currentModel = text(option.currentValue) ?? this.currentModel;
+        this.currentModel = text(option.currentValue) ?? (this.roomPolicy ? null : this.currentModel);
         this.modelOptions = values.map((entry) => ({
           id: entry.value as string, name: text(entry.name) ?? (entry.value as string), description: text(entry.description) ?? '',
         }));
@@ -649,7 +695,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         this.effortValues = values.map((entry) => ({ value: entry.value as string, description: text(entry.name) ?? '' }));
       } else if (option.category === 'mode') {
         this.modeConfigId = id;
-        this.currentMode = text(option.currentValue) ?? this.currentMode;
+        this.currentMode = text(option.currentValue) ?? (this.roomPolicy ? null : this.currentMode);
         this.modeValues = values.map((entry) => entry.value as string);
       }
     }
@@ -657,14 +703,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
 
   private async setModel(model: string): Promise<void> {
     if (!this.modelOptions.some((option) => option.id === model)) throw new Error(`${this.spec.label} 没有提供模型 ${model}`);
-    if (this.modelConfigId) {
-      const response = object(await this.rpc.request('session/set_config_option', {
-        sessionId: this.acpSessionId, configId: this.modelConfigId, value: model,
-      }));
-      this.readConfigOptions(response.configOptions);
-    } else {
-      await this.rpc.request('session/set_model', { sessionId: this.acpSessionId, modelId: model });
-    }
+    const response = object(await (this.modelConfigId
+      ? this.rpc.request('session/set_config_option', { sessionId: this.acpSessionId, configId: this.modelConfigId, value: model })
+      : this.rpc.request('session/set_model', { sessionId: this.acpSessionId, modelId: model })));
+    if (this.roomPolicy) return this.readRoomSetting(response, 'model', model);
+    if (this.modelConfigId) this.readConfigOptions(response.configOptions);
     this.currentModel = model;
   }
 
@@ -728,20 +771,17 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }
     if (wanted && this.currentMode !== wanted) {
       try {
-        if (this.modeConfigId) {
-          const response = object(await this.rpc.request('session/set_config_option', {
-            sessionId: this.acpSessionId, configId: this.modeConfigId, value: wanted,
-          }));
-          this.readConfigOptions(response.configOptions);
-        } else {
-          await this.rpc.request('session/set_mode', { sessionId: this.acpSessionId, modeId: wanted });
-        }
+        const response = object(await (this.modeConfigId
+          ? this.rpc.request('session/set_config_option', { sessionId: this.acpSessionId, configId: this.modeConfigId, value: wanted })
+          : this.rpc.request('session/set_mode', { sessionId: this.acpSessionId, modeId: wanted })));
+        if (this.roomPolicy) this.readRoomSetting(response, 'mode', wanted);
+        else if (this.modeConfigId) this.readConfigOptions(response.configOptions);
       } catch (error) {
         // Only the agent's refusal proves the old mode held; otherwise it may still land.
         if (!(error instanceof JsonlRpcError)) this.modeUnanswered = true;
         throw error;
       }
-      this.currentMode = wanted;
+      if (!this.roomPolicy) this.currentMode = wanted;
       this.modeSetByHost = true;
     }
     this.requestedPermission = { ...state };
@@ -785,8 +825,16 @@ export class AcpSessionDriver implements AgentSessionDriver {
     // A reopened session replays its history; only the running prompt's updates are shown.
     if (params.sessionId !== this.acpSessionId) return;
     const update = object(params.update);
-    if (update.sessionUpdate === 'config_option_update') {
-      this.readConfigOptions(update.configOptions);
+    if (update.sessionUpdate === 'config_option_update' || (this.roomPolicy && (update.sessionUpdate === 'current_mode_update' || update.sessionUpdate === 'current_model_update'))) {
+      if (this.roomPolicy) {
+        try { this.readSessionOptions(update); } catch { this.roomDrift = true; }
+        if ((update.sessionUpdate === 'current_mode_update' && !update.currentModeId) ||
+            (update.sessionUpdate === 'current_model_update' && !update.currentModelId)) this.roomDrift = true;
+      } else this.readConfigOptions(update.configOptions);
+      if (this.roomPolicy && !this.opening && (this.roomDrift || this.currentMode !== 'plan' || (this.roomModel && this.currentModel !== this.roomModel))) {
+        this.roomDrift = true;
+        this.modeUnanswered = true;
+      }
       this.emitPermissionState();
       if (turn) this.sawEvidence(turn);
       return;
@@ -1057,7 +1105,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (blocked) this.timeline(turn, { type: 'notice', level: 'warning', text: `本轮被 Hook 拦截：${blocked.reason}` });
     const reason = text(result.stopReason) ?? 'end_turn';
     const finalText = turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '';
-    const replyError = !error && !blocked && reason === 'end_turn' ? this.spec.dialect.replyError?.(finalText) : undefined;
+    const replyError = this.roomDrift ? 'OpenCode 只读模式或模型已变化。' : !error && !blocked && reason === 'end_turn' ? this.spec.dialect.replyError?.(finalText) : undefined;
     // An agent that stops on its own (e.g. after a refused tool) also says `cancelled`; only our stop interrupts.
     const stopReason = error || replyError ? 'failed'
       : blocked || reason === 'end_turn' ? 'completed'

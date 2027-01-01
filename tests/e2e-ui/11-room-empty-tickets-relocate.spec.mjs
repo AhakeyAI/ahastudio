@@ -38,7 +38,7 @@ spec(
         )
         .replace(
           'reply({ thread: { id: threadId }',
-          "if(params.config?.web_search)log('ROOM_CONFIG '+JSON.stringify([params.config.web_search,params.sandbox,params.approvalPolicy]));reply({ thread: { id: threadId }",
+          "if(params.config?.web_search)log('ROOM_CONFIG '+JSON.stringify([params.config.web_search,params.sandbox,params.approvalPolicy,params.approvalsReviewer]));reply({ thread: { id: threadId }",
         )
         .replace(
           'const prompt = params.input',
@@ -46,7 +46,7 @@ spec(
         )
         .replace(
           "if (prompt.includes('P0C_DISPATCH')",
-          "if(prompt.split('当前用户请求：').at(-1).includes('R2_MASK')){log('MASK_READY');for(let i=0;i<400&&!existsSync(join(root,'release-mask'));i++)await delay(50)} if (prompt.includes('P0C_DISPATCH')",
+          "if(prompt.split('当前用户请求：').at(-1).includes('R2_MASK')){const replies=createInterface({input:process.stdin});send({id:'mask-approval',method:'item/commandExecution/requestApproval',params:{threadId,turnId:turn.id,cwd,command:'printf synthetic'}});for await(const reply of replies){const m=JSON.parse(reply);if(m.id==='mask-approval'){if(m.result?.decision!=='accept')throw Error('not approved');break}}log('MASK_READY');for(let i=0;i<400&&!existsSync(join(root,'release-mask'));i++)await delay(50)} if (prompt.includes('P0C_DISPATCH')",
         )
         .replace("name + '.txt'", "'index.html'")
         .replace(
@@ -147,13 +147,15 @@ spec(
     const native = dialogs(first);
     await native.nextOpenDialog({ filePaths: [cwd] });
     await page.getByRole('button', { name: '新建项目' }).click();
+    await page.getByRole('button', { name: '确认创建项目', exact: true }).click();
     await page.locator('[aria-label="居中讨论室"]').waitFor();
     await page.locator('#stage #chat').waitFor();
     await exclusive(page);
     assert.deepEqual(readdirSync(cwd), []);
     const checkPanel = async () => {
       assert.equal(await page.locator('#chat #ticket,#chat #engine,#chat #target,#chat #speak').count(), 0);
-      assert.equal(await page.locator('#composeBar button').count(), 5);
+      assert.equal(await page.locator('#composeBar button').count(), 6);
+      assert.equal(await page.locator('#composeBar .room-config-trigger').count(), 1);
       assert.equal(await page.locator('#composeBar button#versionMenu').count(), 1);
       assert.equal(await page.locator('select#chatVersion').count(), 0);
     };
@@ -265,7 +267,7 @@ spec(
     const original = await projectState(page);
     assert.equal(original.repo.kind, 'folder');
     await page.click('#infoToggle');
-    await page.getByRole('button', { name: '快照', exact: true }).click();
+    await page.getByRole('button', { name: '版本', exact: true }).click();
     await page.getByLabel('快照更多操作').click();
     await page.getByText('高级：初始化为 Git 仓库').click();
     assert.deepEqual(readdirSync(cwd), []);
@@ -318,7 +320,7 @@ spec(
     assert.deepEqual(await page.evaluate(() => window.roomErrors), []);
     await shot('surface');
     const events = readFileSync(join(ctx.root, 'events'), 'utf8');
-    assert.ok(events.includes('ROOM_CONFIG ["live","workspace-write","never"]'), events);
+    assert.ok(events.includes('ROOM_CONFIG ["live","workspace-write","on-request","auto_review"]'), events);
     const turn = JSON.parse(events.split('ROOM_TURN ').at(-1).split('\n')[0]);
     assert.deepEqual(turn, {
       type: 'workspaceWrite',
@@ -346,9 +348,16 @@ spec(
       first.electronApp.evaluate(
         ({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].artifactTestHost.layers.hidden,
       );
-    await page.selectOption('#approval', 'confirm');
-    await native.nextMessageBox({ match: '确认发送给', button: '发送' });
+    const tier = async name => {
+      await page.locator('#composeBar .room-config-trigger').click();
+      await page.locator('.rc-permission').click();
+      await page.locator('[data-tier="'+name+'"]').click();
+      await page.getByRole('button',{name:'应用',exact:true}).click();
+      await page.locator('#composeBar .room-config-trigger[data-permission="'+name+'"]').waitFor();
+    };
+    await tier('ask');
     await send('@林夏 R2_MASK');
+    await page.locator('.room-approval').getByText('允许',{exact:true}).click();
     await waitFor('writer waiting after confirmation', () =>
       readFileSync(join(ctx.root, 'events'), 'utf8').includes('MASK_READY'),
     );
@@ -369,7 +378,7 @@ spec(
     await page.keyboard.press('Escape');
     await waitFor('one deferred refresh verified', () => saved()[2]?.execution?.refreshed);
     assert.equal(await refreshCalls(), 1);
-    await page.selectOption('#approval', 'auto');
+    await tier('auto');
     assert.deepEqual(await page.evaluate(() => window.roomErrors), []);
     t.diagnostic(
       'First surface and one deferred refresh verified after confirmation, settings, search and same-project activation',
@@ -468,7 +477,14 @@ spec(
       { type: 'readOnly', networkAccess: false });
     await page.getByRole('button', { name: '关联信息', exact: true }).click();
     await page.locator('#infoFooter').getByRole('button',{name:'重定位文件夹'}).waitFor();
-    await page.getByRole('button', { name: '历史', exact: true }).click();
+    await page.locator('#info .room-nav strong',{hasText:'目录归档'}).waitFor();
+    assert.equal(await page.locator('#info [data-entry],#info [aria-label=更多栏目],#info [aria-label=自定义导航]').count(),0);
+    assert.deepEqual(await page.locator('#info .room-nav button').evaluateAll(bs => bs.map(b => b.ariaLabel)), ['宽屏展开','关闭关联信息']);
+    await page.locator('.room-archive').waitFor();
+    const proof = async name => {
+      if (process.env.AHA_R10_IMAGES) await page.locator('#info').screenshot({path:join(process.env.AHA_R10_IMAGES,name+'.png')});
+    };
+    await proof('offline');
     await page.locator('.room-archive').getByText('ROOM_REPLY', { exact: false }).nth(1).waitFor();
     assert.ok((await page.locator('.room-archive option').count()) > 1);
     await page.getByRole('button', { name: '关联信息', exact: true }).click();
@@ -534,8 +550,20 @@ spec(
     await page.getByRole('button', { name: '先开始讨论' }).click();
     await page.locator('.room-center #chat').waitFor();
     await page.getByRole('button', { name: '关联信息', exact: true }).click();
-    await page.getByLabel('打开面板',{exact:true}).click();
-    await page.locator('.room-launcher').getByText('画面',{exact:true}).click();
+    await page.getByLabel('更多栏目',{exact:true}).click();
+    await page.locator('.room-catalog').getByText('画面',{exact:true}).click();
+    const screenActive = async () => {
+      await page.locator('#info .room-nav [aria-label=更多栏目][aria-pressed=true]').waitFor();
+      assert.equal(await page.locator('#info .room-secondary,#info [aria-label=返回更多]').count(),0);
+      await page.locator('#info [aria-label=更多栏目]').click();
+      await page.locator('.room-catalog [data-entry=screen][aria-pressed=true]').waitFor();
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await page.locator('.room-slots button').allTextContents(), ['文件','任务','版本','协作']);
+      assert.deepEqual(await page.getByLabel('外部画面类型').locator('option').allTextContents(),
+        ['桌面窗口','iOS 模拟器','Android 模拟器']);
+    };
+    await screenActive();
+    await proof('picker');
     // NativeHost.list returns only the generic macOS launcher (window:0:0).
     // Do not click #start, invoke the system picker or enumerate any real windows.
     if (process.env.AHA_ROOM_SHOTS && process.platform === 'darwin') {
@@ -565,7 +593,7 @@ spec(
               ),
           ),
         );
-        await page.locator('#info .room-nav button[aria-pressed=true]',{hasText:'画面'}).waitFor();
+        await screenActive();
         await page.getByText(/当前来源/).waitFor();
         t.diagnostic('desktop launcher only, no source selected and no start command');
       }
@@ -616,7 +644,7 @@ spec(
       ),
     );
     t.diagnostic('visible and ready ms=' + (Date.now() - startTime));
-    await page.locator('#info .room-nav button[aria-pressed=true]',{hasText:'画面'}).waitFor();
+    await screenActive();
     await capture('document.querySelector("#start").click()');
     await waitFor('mock frame', () => capture('document.querySelector("img").naturalWidth===240'));
     await capture('document.querySelector("#freeze").click()');
@@ -626,6 +654,9 @@ spec(
     await page.getByText(/源码 · [a-f0-9]{8} · 刷新对比点/).waitFor();
     await page.locator('#info .art-tools').getByText('圈选', { exact: true }).click();
     await waitFor('ready to select', () => capture('!document.querySelector("canvas").hidden'));
+    await screenActive();
+    assert.equal(await page.locator('aside #info').isVisible(),true);
+    await proof('native-select');
     await capture(`{
        const canvas=document.querySelector('canvas'),r=canvas.getBoundingClientRect();
        canvas.setPointerCapture=()=>{};
@@ -697,7 +728,7 @@ spec(
     await page.locator('#error').waitFor();
     assert.equal(await page.inputValue('#question'), '@未知角色 窄屏发送验证');
     await page.click('#infoToggle');
-    await page.getByRole('button', { name: '画面', exact: true }).click();
+    await screenActive();
 
     await page.getByLabel('清除选区').click();
     await page.getByAltText('选区缩略图').waitFor({ state: 'hidden' });
@@ -715,6 +746,11 @@ spec(
         '!document.querySelector("#reselect").hidden && !document.querySelector("img").hasAttribute("src")',
       ),
     );
+    await page.click('#chatToggle');
+    await page.locator('#info').waitFor({state:'detached'});
+    await capture('document.querySelector("#reselect").click()');
+    await screenActive();
+    await proof('native-reselect');
     await page.locator('.roomItem').first().click();
     await page.locator('.room-primary', {hasText:'index.html'}).waitFor();
     await page.getByRole('button', { name: '开发工作台' }).click();

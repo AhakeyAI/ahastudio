@@ -3,10 +3,12 @@
 // a newer request or a changed program discards an older answer, and a changed program clears its
 // cached answers.
 import { statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalToolId } from './catalog.js';
 import { CLI_ADAPTERS, parseVersion, VERSION_TIMEOUT_MS, type AuthFinding, type CheckIssue } from './cli-adapters.js';
+import { safeCliEnvOverlay } from './cli-env.js';
 import { cleanToolEnv } from './clean-env.js';
 import { runProbe, type ProbeCommand, type ProbeOptions, type ProbeResult } from './probe.js';
 import type { LocalToolStatus } from './service.js';
@@ -41,6 +43,7 @@ export interface AuthCheck {
 
 export interface ToolChecks {
   id: LocalToolId;
+  programId?: string;
   version: VersionCheck;
   /** null for runtimes (Node.js, Git). */
   auth: AuthCheck | null;
@@ -50,12 +53,15 @@ export interface ChecksToolsSource {
   get(id: LocalToolId): LocalToolStatus;
   augmentedPath(): string;
   onChange(listener: (tools: LocalToolStatus[]) => void): () => void;
+  onCliScan?(listener: () => void): () => void;
 }
 
 export interface ToolChecksOptions {
   tools: ChecksToolsSource;
   run?: (command: ProbeCommand, options: ProbeOptions) => Promise<ProbeResult>;
   env?: () => NodeJS.ProcessEnv;
+  /** Same per-program defaults as direct dispatch. Only the opaque revision belongs in the scheduler. */
+  codexAuth?: { revision(): string | undefined; env(): Record<string, string> };
   home?: () => string;
   now?: () => number;
   concurrency?: number;
@@ -124,18 +130,22 @@ export function programKey(status: LocalToolStatus): string | null {
       return 'unreadable';
     }
   });
-  return [status.path, ...launch, ...stamps].join('\u0000');
+  // The identifier also crosses IPC and keys room reuse. Never put the actual path in room history.
+  return createHash('sha256').update([status.path, ...launch, ...stamps].join('\u0000')).digest('hex');
 }
 
 export class ToolChecksService {
   private readonly tools: ChecksToolsSource;
   private readonly run: NonNullable<ToolChecksOptions['run']>;
   private readonly env: () => NodeJS.ProcessEnv;
+  private readonly codexAuth?: ToolChecksOptions['codexAuth'];
+  private codexRevision?: string;
   private readonly home: () => string;
   private readonly now: () => number;
   private readonly concurrency: number;
   private readonly authTtlMs: number;
   private readonly entries = new Map<LocalToolId, Entry>();
+  private readonly automaticAuth = new Set<LocalToolId>();
   private readonly queue: Job[] = [];
   private running = 0;
   private readonly listeners = new Set<(checks: ToolChecks[], revision: number) => void>();
@@ -148,11 +158,22 @@ export class ToolChecksService {
     this.tools = options.tools;
     this.run = options.run ?? runProbe;
     this.env = options.env ?? (() => process.env);
+    this.codexAuth = options.codexAuth;
+    this.codexRevision = this.codexAuth?.revision();
     this.home = options.home ?? homedir;
     this.now = options.now ?? Date.now;
     this.concurrency = Math.max(1, options.concurrency ?? 2);
     this.authTtlMs = options.authTtlMs ?? AUTH_TTL_MS;
-    this.offTools = this.tools.onChange((tools) => this.onToolsChanged(tools));
+    const offChanges = this.tools.onChange((tools) => this.onToolsChanged(tools));
+    const offScan = this.tools.onCliScan?.(() => {
+      const retry: LocalToolId[] = [];
+      for (const [id, entry] of this.entries) {
+        if (isLocalCliId(id) && entry.slots.version.phase === 'done' && !entry.version.version
+            && this.tools.get(id).launch) retry.push(id);
+      }
+      if (retry.length) this.request(retry, ['version']);
+    });
+    this.offTools = () => { offChanges(); offScan?.(); };
   }
 
   private entry(id: LocalToolId): Entry {
@@ -203,6 +224,10 @@ export class ToolChecksService {
     if (key === entry.key) return false;
     const kinds = (['version', 'auth'] as const).filter(kind => entry.slots[kind].phase !== 'idle');
     this.invalidate(status.id, key);
+    // A previous miss has no active slots. Follow new programs with local versions,
+    // and only the automatic auth checks already requested by the guide or settings.
+    if (status.programId && !kinds.includes('version')) kinds.push('version');
+    if (this.automaticAuth.has(status.id) && !kinds.includes('auth')) kinds.push('auth');
     if (status.path && kinds.length) this.request([status.id], kinds);
     return true;
   }
@@ -212,16 +237,60 @@ export class ToolChecksService {
       const entry = this.entry(id);
       return {
         id,
+        ...(entry.key ? { programId: entry.key } : {}),
         version: { ...entry.version, phase: entry.slots.version.phase === 'checking' ? 'checking' : entry.version.phase },
         auth: entry.auth ? { ...entry.auth, phase: entry.slots.auth.phase === 'checking' ? 'checking' : entry.auth.phase } : null,
       };
     });
   }
 
+  /** Never transfer a cached login or a queued/running probe across effective Codex environments.
+   * Follow only a local check that the guide or settings already requested, as for program changes. */
+  syncCodexEnvironment(): void {
+    if (this.resetCodexEnvironment()) this.request(['codex'], ['auth']);
+  }
+
+  private resetCodexEnvironment(): boolean {
+    const revision = this.codexAuth?.revision();
+    if (revision === this.codexRevision || this.disposed) return false;
+    this.codexRevision = revision;
+    if (!this.automaticAuth.has('codex')) return false;
+    const entry = this.entry('codex');
+    const slot = entry.slots.auth;
+    slot.generation++;
+    slot.controller?.abort();
+    slot.controller = null;
+    slot.phase = 'idle';
+    slot.queued = false;
+    entry.auth = emptyAuth('codex');
+    return true;
+  }
+
+  // A login status tells us the method, never a stable account identifier.
+  // Advance on every actual probe (including a same-millisecond retry), not
+  // on reads, TTL hits, catalog refreshes or checks of unrelated programs.
+  codexRoomAuth(programId?: string) {
+    this.syncCodexEnvironment();
+    const { key, slots, auth } = this.entry('codex');
+    const { generation, phase } = slots.auth;
+    const state = auth?.finding?.state;
+    const checking = phase === 'checking';
+    // Normal rooms need no additional probe on cold startup. Once a check
+    // has been requested, never reuse the pre-check or indeterminate state.
+    const problem = !this.automaticAuth.has('codex') ? undefined
+      : checking ? 'Codex 正在核对登录状态，请稍后重试。'
+      : key !== programId || phase !== 'done' || (state !== 'signed-in' && state !== 'other-auth')
+        ? 'Codex 登录状态未确认或已失效，请在设置中复查后重试。' : undefined;
+    return { generation, problem, authVersion: checking ? -1 : auth?.checkedAt ?? null };
+  }
+
   /** Re-check an automatic local login before granting access to the read-only demo.
    * Never reuse a previous finding during a probe or after a program change. */
   async confirmAuth(id: LocalToolId): Promise<boolean> {
-    if (this.disposed || !this.tools.get(id).launch) return false;
+    const status = this.tools.get(id);
+    if (this.disposed || !status.launch) return false;
+    const expected = programKey(status);
+    const revision = id === 'codex' ? this.codexAuth?.revision() : undefined;
     const [first] = this.request([id], ['auth'], { force: true });
     if (first.auth?.phase !== 'checking') return false;
     return new Promise((resolve) => {
@@ -233,6 +302,7 @@ export class ToolChecksService {
       const timer = setTimeout(() => finish(false), 20_000);
       const off = this.onChange(() => {
         const entry = this.sync(id);
+        if (entry.key !== expected || (id === 'codex' && this.codexAuth?.revision() !== revision)) return finish(false);
         if (entry.slots.auth.phase === 'checking') return;
         const state = entry.auth?.finding?.state;
         finish(entry.auth?.phase === 'done' && (state === 'signed-in' || state === 'other-auth'));
@@ -247,6 +317,7 @@ export class ToolChecksService {
    */
   request(ids: readonly LocalToolId[], kinds: readonly CheckKind[], options: { force?: boolean; manual?: boolean } = {}): ToolChecks[] {
     if (this.disposed) return this.snapshot(ids);
+    if (ids.includes('codex') && kinds.includes('auth')) this.resetCodexEnvironment();
     for (const id of ids) {
       const status = this.tools.get(id);
       const entry = this.sync(id, status);
@@ -254,12 +325,21 @@ export class ToolChecksService {
         if (kind === 'auth') {
           if (!entry.auth?.supported) continue;
           if (!entry.auth.auto && !options.manual) continue;
+          if (entry.auth.auto) this.automaticAuth.add(id);
         }
         if (!status.path) continue;
         const s = entry.slots[kind];
+        // Discovery has just run the same version command before publishing this
+        // launch plan. Reuse it; authentication can never promote an invalid file.
+        if (kind === 'version' && status.verifiedVersion) {
+          entry.version = status.verifiedVersion;
+          s.phase = 'done';
+          continue;
+        }
         if (!options.force) {
           if (s.phase === 'checking') continue;
-          if (kind === 'version' && entry.version.phase === 'done') continue;
+          if (kind === 'version' && entry.version.phase === 'done'
+            && (status.kind === 'runtime' || entry.version.version)) continue;
           if (kind === 'auth' && entry.auth?.phase === 'done' && entry.auth.checkedAt !== null
             && this.now() - entry.auth.checkedAt < this.authTtlMs) continue;
         }
@@ -281,7 +361,10 @@ export class ToolChecksService {
 
   private pump(): void {
     while (!this.disposed && this.running < this.concurrency && this.queue.length) {
-      const job = this.queue.shift()!;
+      // Once the guide requests a local login check, put it ahead of queued
+      // background versions without raising the process limit or cancelling work.
+      const auth = this.queue.findIndex(job => job.kind === 'auth' && this.automaticAuth.has(job.id));
+      const [job] = this.queue.splice(Math.max(0, auth), 1);
       const s = this.entry(job.id).slots[job.kind];
       if (s.generation !== job.generation) continue;
       s.queued = false;
@@ -297,7 +380,12 @@ export class ToolChecksService {
     const entry = this.entry(job.id);
     const s = entry.slots[job.kind];
     const status = this.tools.get(job.id);
-    const current = () => s.generation === job.generation && !this.disposed;
+    const codexLogin = job.id === 'codex' && job.kind === 'auth';
+    const current = () => {
+      if (codexLogin) this.syncCodexEnvironment();
+      return s.generation === job.generation && !this.disposed;
+    };
+    if (!current()) return;
     if (this.reconcileProgram(status, entry)) return;
     const controller = new AbortController();
     s.controller = controller;
@@ -314,9 +402,10 @@ export class ToolChecksService {
         spawnError: status.problemText ?? '无法以无终端方式启动', durationMs: 0,
       };
     } else {
+      const env = codexLogin ? { ...this.env(), ...safeCliEnvOverlay(this.codexAuth?.env()) } : this.env();
       const attempt = (ms: number) => this.run({ file: base.file, args: [...base.args, ...args] }, {
         timeoutMs: ms,
-        env: cleanToolEnv(this.env(), this.tools.augmentedPath(), { NO_COLOR: '1', ...(adapter?.probeEnv ?? {}) }),
+        env: cleanToolEnv(env, this.tools.augmentedPath(), { NO_COLOR: '1', ...(adapter?.probeEnv ?? {}) }),
         cwd: this.home(),
         signal: controller.signal,
       });

@@ -5,6 +5,7 @@
 //   claude-streamed-block-identity.ts, claude-streamed-thinking.ts
 // - src/main/claude/structured/permissions/claude-structured-inbound-control.ts, claude-permission-mode-ladder.ts
 // - src/main/claude/structured/turns/claude-result-outcome.ts
+import { RoomReplies, unboundRoomReply } from '../room-reply.js';
 import { roomToolAllowed, roomToolDenial } from '../room-tools.js';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -94,6 +95,9 @@ interface StreamedMessageQueues {
 }
 
 interface ClaudeTurn {
+  roomModel?: string;
+  modelConflict?: boolean;
+  roomModelReported?: boolean;
   turnKey: string;
   turnId: string;
   userMessageUuid: string;
@@ -211,6 +215,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private readonly modeRefusals = new Map<ClaudePermissionMode, { permanent: boolean; until: number; code: string }>();
   /** The host chose Claude's mode (at launch or live), so `own` can only be restored by a relaunch. */
   private modeSetByHost: boolean;
+  private roomInteractive = false;
+  private readonly roomReplies = new RoomReplies();
+  private roomRootSeen = false;
+  private strayRoot: 'replay' | 'unlinked' | undefined;
   private roomPolicy?:'workspace-write'|'read-only';
   private roomRoot?: RoomRootBinding;
   private openCwd: string | null = null;
@@ -288,11 +296,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     network?: boolean; developerInstructions?: string;
     roomPolicy?:'workspace-write'|'read-only'; roomDemo?:boolean; roomRoot?: RoomRootBinding;
   } & DriverPermissionInput): Promise<string> {
-    if(roomDemo || (roomPolicy && roomPolicy !== policy)) throw Error('讨论室驱动或权限不匹配');
+    if(roomDemo || (roomPolicy && roomPolicy !== (policy === 'full-auto' ? 'workspace-write' : policy))) throw Error('讨论室驱动或权限不匹配');
     if (roomPolicy === 'workspace-write' && (roomRoot?.path !== cwd || !roomRoot.valid()))
       throw Error('项目目录已失效，请重新绑定项目目录');
     this.roomRoot = roomRoot;
     this.roomPolicy=roomPolicy;
+    this.roomInteractive = roomPolicy === 'workspace-write' && !!permission && !permission.readOnly;
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.openCwd = cwd;
     this.opening = true;
@@ -335,8 +344,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       }
 
       this.refreshModelOptions();
+      if (roomPolicy && this.currentModel === 'default') this.currentModel = null;
       if (!this.currentModel) {
-        this.currentModel = this.modelOptions.find((entry) => entry.isDefault)?.id ?? this.modelOptions[0]?.id ?? null;
+        this.currentModel = this.modelOptions.find((entry) => entry.isDefault)?.id ?? (roomPolicy ? null : this.modelOptions[0]?.id ?? null);
       }
 
       if (resumeSessionId) this.claudeSessionId = resumeSessionId;
@@ -467,12 +477,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }) : null;
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, permission, executionScope, attachments = [] }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, permission, executionScope, attachments = [], dispatchAllowed }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
-    return this.dispatchTurn({ turnKey, prompt, effort, model, policy, ...(permission ? { permission } : {}), attachments, command: null });
+    return this.dispatchTurn({ turnKey, prompt, dispatchAllowed, effort, model, policy, ...(permission ? { permission } : {}), attachments, command: null });
   }
 
   async compactThread(turnKey: string): Promise<TurnDelivery> {
@@ -598,6 +608,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   // --- Dispatch & Options ---
 
   private async dispatchTurn(input: {
+    dispatchAllowed?: () => boolean;
     turnKey: string;
     prompt: string;
     effort?: string | null;
@@ -610,6 +621,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (!this.alive || !this.claudeSessionId || this.active) {
       return { status: 'not_accepted', reason: 'Claude Code 会话已关闭或正忙' };
     }
+    if (this.roomPolicy && !this.roomReplies.reusable) return { status: 'not_accepted', reason: unboundRoomReply };
     const switchingModel = Boolean(input.model && input.model !== this.currentModel);
     const targetModel = input.model ?? this.currentModel;
     const preOpt = this.modelOptions.find((entry) => entry.id === targetModel || entry.model === targetModel);
@@ -647,6 +659,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       return { status: 'not_accepted', reason: this.redact(describe(error)) };
     }
 
+    if (this.roomPolicy && input.model && !this.sameRoomModel(input.model, this.currentModel))
+      return { status: 'not_accepted', reason: 'Claude Code 未确认所选模型，未发送。' };
+    if (input.dispatchAllowed && !input.dispatchAllowed()) return { status: 'not_accepted', reason: '模型或授权已变化，请重新核对。' };
     let content: Obj[];
     try {
       content = buildClaudeUserContent(input.prompt, input.attachments);
@@ -658,6 +673,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const userMessageUuid = randomUUID();
     const turn: ClaudeTurn = {
+      roomModel: this.roomPolicy ? input.model || this.currentModel || undefined : undefined,
       turnKey: input.turnKey,
       turnId: randomUUID(),
       userMessageUuid,
@@ -684,6 +700,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       idle,
       finish,
     };
+    if (this.roomPolicy && !turn.command) {
+      this.roomReplies.start();
+      this.roomRootSeen = false;
+      this.strayRoot = undefined;
+    }
     this.active = turn;
     if (this.outputTurnKey !== input.turnKey) {
       this.outputTurnKey = input.turnKey;
@@ -738,9 +759,26 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return delivery;
   }
 
+  private sameRoomModel(expected: string, reported: string | null) {
+    if (!reported) return false;
+    const resolve = (value: string) => {
+      const rows = this.rawModels.map(asObject).filter(row => row.value === value && row.disabled !== true);
+      return rows.length === 1 ? asNonEmptyText(rows[0]?.resolvedModel) ?? value : value;
+    };
+    return resolve(expected) !== 'default' && resolve(expected) === resolve(reported);
+  }
+
+  private checkRoomReply(turn: ClaudeTurn, reported: unknown) {
+    const model = asNonEmptyText(reported);
+    if (turn.roomModel && model && !this.sameRoomModel(turn.roomModel, model)) turn.modelConflict = true;
+  }
+
   private async setModel(model: string): Promise<void> {
     const res = asObject(await this.rpc.request('set_model', { model }));
-    this.currentModel = asNonEmptyText(res.model) ?? model;
+    const actual = asNonEmptyText(res.model);
+    if (this.roomPolicy && !this.sameRoomModel(model, actual ?? null))
+      throw Error('Claude Code 未确认所选模型，未发送。');
+    this.currentModel = actual ?? model;
   }
 
   private async setEffort(effort: string): Promise<void> {
@@ -749,6 +787,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       throw new Error(`Claude 当前模型不支持推理强度 ${effort}`);
     }
     await this.rpc.request('apply_flag_settings', { settings: { effortLevel: effort } });
+    if (this.roomPolicy) {
+      const actual = readClaudeSettings(await this.rpc.request('get_settings', {}, { timeoutMs: 10_000 }));
+      if (actual.effort !== effort || (actual.model && this.currentModel && !this.sameRoomModel(this.currentModel, actual.model)))
+        throw Error('Claude Code 未确认所选思考档位或模型，未发送。');
+    }
     this.currentEffort = effort;
     this.refreshModelOptions();
   }
@@ -881,6 +924,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       }
       return;
     }
+    if (this.roomPolicy && asNonEmptyText(record.session_id) && record.session_id !== this.claudeSessionId) return;
     if (type === 'conversation_reset') {
       const nextId = asNonEmptyText(record.new_conversation_id);
       if (nextId) this.claudeSessionId = nextId;
@@ -892,6 +936,51 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
 
     const turn = this.active;
+    if (this.roomPolicy && !turn?.command && (type === 'stream_event' || type === 'assistant' || type === 'result')) {
+      const message = asObject(record.message);
+      if (record.parent_tool_use_id || record.parentToolUseId || message.parent_tool_use_id || message.parentToolUseId ||
+          (message.session_id != null && message.session_id !== this.claudeSessionId)) return;
+      const id = asNonEmptyText(message.id);
+      const ids = id ? [id] : [];
+      if (!turn) {
+        if (type === 'assistant') this.roomReplies.idle(ids);
+        return;
+      }
+      // The room writes exactly one user UUID. A list also naming another
+      // request is not proof, even when it contains the current UUID.
+      const owners = [record, message].flatMap(frame => [
+        ...(frame.user_message_uuid === undefined ? [] : [frame.user_message_uuid]),
+        ...(frame.user_message_uuids === undefined ? [] :
+          Array.isArray(frame.user_message_uuids) && frame.user_message_uuids.length ? frame.user_message_uuids : [null]),
+      ]);
+      const linked = owners.length > 0 && owners.every(value => value === turn.userMessageUuid);
+      const replay = this.roomReplies.old(ids);
+      if (type === 'stream_event') return; // Provisional text cannot settle a room request.
+      if (type === 'assistant') {
+        if (!linked || replay || record.session_id !== this.claudeSessionId) {
+          this.roomReplies.idle(ids);
+          this.strayRoot = replay || (owners.length && !owners.includes(turn.userMessageUuid)) ? 'replay' : 'unlinked';
+          return;
+        }
+        this.strayRoot = undefined;
+        if (!this.roomReplies.observe(ids)) return;
+        this.roomRootSeen = true;
+      } else {
+        // Only a bound result can authorize text. In particular a delayed
+        // assistant never supplies the body for a subsequent linked result.
+        const stray = this.strayRoot;
+        this.strayRoot = undefined;
+        if (linked && record.session_id === this.claudeSessionId) {
+          this.roomReplies.confirm();
+        } else {
+          const foreign = owners.length > 0 && !owners.includes(turn.userMessageUuid);
+          const stale = stray === 'replay' || (stray === 'unlinked' && this.roomRootSeen) ||
+            (!stray && !this.roomRootSeen && this.roomReplies.hasHistory);
+          if (foreign || (!owners.length && stale)) return;
+          this.roomReplies.retire();
+        }
+      }
+    }
     if (!turn) return;
 
     if (type === 'command_lifecycle') {
@@ -925,7 +1014,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       const sid = asNonEmptyText(record.session_id);
       if (sid) this.claudeSessionId = sid;
       const model = asNonEmptyText(record.model);
-      if (model) this.currentModel = model;
+      if (turn && !record.parent_tool_use_id) this.checkRoomReply(turn, model);
+      if (model && !turn?.modelConflict) this.currentModel = model;
       const permMode = asNonEmptyText(record.permissionMode);
       if (permMode && permMode !== this.currentPermissionMode) {
         this.currentPermissionMode = permMode as ClaudePermissionMode;
@@ -993,6 +1083,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (eventType === 'message_start') {
       this.closeOpenStreams(turn);
       const message = asObject(event.message);
+      this.checkRoomReply(turn, message.model);
       turn.streamMsgId = asNonEmptyText(message.id) ?? null;
       turn.streamBlocks.clear();
       const usage = normalizeClaudeUsage(message.usage);
@@ -1207,6 +1298,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
 
     if (isClaudeSyntheticNoResponse(record)) return;
+    this.checkRoomReply(turn, message.model);
+    turn.roomModelReported = !!asNonEmptyText(message.model);
 
     const msgId = asNonEmptyText(message.id) ?? null;
     const apiError = asNonEmptyText(record.error) ?? asNonEmptyText(record.api_error);
@@ -1360,14 +1453,19 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
     const terminalReason = asNonEmptyText(record.terminal_reason);
     const aborted = Boolean(terminalReason && ABORTED_TERMINAL_REASONS.has(terminalReason));
-    const isError = record.is_error === true || (typeof record.subtype === 'string' && record.subtype.startsWith('error'));
+    this.checkRoomReply(turn, record.model);
+    if (turn.roomModel && !turn.modelConflict && !turn.roomModelReported && !asNonEmptyText(record.model))
+      this.timeline(turn, { type: 'notice', level: 'warning', text: 'Claude Code 根回复缺少模型，执行型号未验。' });
+    const unbound = this.roomPolicy && !turn.command && !this.roomReplies.confirmed;
+    const isError = unbound || turn.modelConflict || record.is_error === true || (typeof record.subtype === 'string' && record.subtype.startsWith('error'));
 
     const stopReason = aborted || turn.cancelRequested
       ? 'interrupted'
       : isError
         ? 'failed'
         : 'completed';
-    const error = stopReason === 'failed' ? describeClaudeResultError(record, turn.lastError) : null;
+    const error = unbound ? unboundRoomReply : turn.modelConflict ? 'Claude Code 根回复中的模型与选择不一致。'
+      : stopReason === 'failed' ? describeClaudeResultError(record, turn.lastError) : null;
 
     const resultText = asText(record.result) ?? '';
     let finalText = turn.lastMessage ? (turn.messages.get(turn.lastMessage) ?? '') : '';
@@ -1379,7 +1477,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         level: 'info',
         text: resultText.trim() || '上下文已压缩',
       });
-    } else if (!finalText && resultText) {
+    } else if (!unbound && !finalText && resultText) {
       finalText = resultText;
       // Show a final result string when Claude produced no assistant text block (e.g. a local command).
       if (stopReason === 'completed' && turn.command !== 'compact') {
@@ -1401,7 +1499,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.events.onTurnCompleted(turn.turnKey, {
       turnId: turn.turnId,
       stopReason,
-      finalText: this.redact(finalText),
+      finalText: turn.modelConflict || unbound ? '' : this.redact(finalText),
       diff: null,
       usage,
       error: error === null ? null : this.redact(error),
@@ -1485,7 +1583,15 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if(this.roomPolicy && req.callback_id==='aha-room-boundary'){
       const hook=asObject(req.input);
       const allowed=!!this.active&&!this.stopping&&roomToolAllowed('claude',this.roomPolicy,this.openCwd,
-        asNonEmptyText(hook.cwd)??undefined,asText(hook.tool_name)??'',asObject(hook.tool_input),this.roomRoot,this.ahaMcp?.approvedTools);
+        asNonEmptyText(hook.cwd)??undefined,asText(hook.tool_name)??'',asObject(hook.tool_input),this.roomRoot,this.ahaMcp?.approvedTools,
+        this.roomInteractive ? this.effectivePermission : undefined);
+      if (allowed && this.roomInteractive && !asText(hook.tool_name)?.startsWith('mcp__aha__')) {
+        // A hook 'allow' would bypass native default/auto review entirely.
+        if (this.effectivePermission.permissionMode === 'ask' &&
+            ['Bash', 'Write', 'Edit', 'MultiEdit'].includes(asText(hook.tool_name) ?? ''))
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } };
+        return {};
+      }
       return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',
         permissionDecisionReason:allowed?'Room workspace tool':roomToolDenial(this.roomRoot)}};
     }
@@ -1599,9 +1705,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
     this.sawEvidence(turn);
 
-    if(this.roomPolicy){
-      return roomToolAllowed('claude',this.roomPolicy,this.openCwd,asNonEmptyText(req.cwd)??undefined,toolName,input,this.roomRoot,this.ahaMcp?.approvedTools)
-        ? {behavior:'allow',updatedInput:input} : {behavior:'deny',message:roomToolDenial(this.roomRoot)};
+    if (this.roomPolicy) {
+      if (!roomToolAllowed('claude', this.roomPolicy, this.openCwd, asNonEmptyText(req.cwd) ?? undefined,
+          toolName, input, this.roomRoot, this.ahaMcp?.approvedTools, this.roomInteractive ? this.effectivePermission : undefined))
+        return { behavior: 'deny', message: roomToolDenial(this.roomRoot) };
+      if (!this.roomInteractive || toolName.startsWith('mcp__aha__')) return { behavior: 'allow', updatedInput: input };
     }
     // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.

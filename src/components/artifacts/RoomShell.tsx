@@ -1,3 +1,4 @@
+import type { RoomMemberConfig } from '../../../electron/artifacts/room-config';
 import { RoomTree, ProductDialog, type ProductChoice } from './RoomTree';
 import type { RoomProject, DirectoryCommand, DiscussionRoom } from '../../../electron/artifacts/room-directory';
 import { gitDeliveryClient } from '../../lib/git-delivery-client';
@@ -19,11 +20,11 @@ import { stageOverlayCoordinator } from '../../lib/artifacts/stage-overlay-coord
 import type { ReadingPosition } from './DocumentView';
 import { StageArtifactTab } from './StageArtifactTab';
 import { NativePicker } from './NativePicker';
-import { RoomInfoBar, RoomInfoBody, RoomFooter, type RoomSummary } from './RoomInfo';
-import { roomTabs, roomTools, type RoomTabs, type RoomTool } from '../../lib/room-info-tabs-model';
+import { RoomInfoPanel, RoomInfoBar, RoomInfoBody, RoomFooter, type RoomSummary } from './RoomInfo';
+import { roomTabs, initialTabs, switchTo, closeCatalog, readSlots, saveSlots, type RoomTabs } from '../../lib/room-info-tabs-model';
 import { inspectProjectDirectory, useWorkspaceInspect } from '../../hooks/useWorkspaceInspect';
 import { workspaceLabel } from '../../lib/quick-start-model';
-import { needsFolderChoice, roomPathRelation, roomProducts, type RoomFolder } from '../../lib/room-onboarding-model';
+import { roomPathRelation, roomProducts, type RoomFolder } from '../../lib/room-onboarding-model';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../ui';
 import { RoomFolderChoice, RoomOnboardingView, type RoomGuide } from '../onboarding/RoomOnboardingView';
 import './room-shell.css';
@@ -41,15 +42,6 @@ function sameProduct(a: Pick<ArtifactOpen, 'kind' | 'entry'> | undefined, b: Pic
 }
 function fileChoices(entries: ArtifactDescriptor[]) {
   return entries.filter((d) => !['terminal-cli', 'native-window', 'mobile-simulator'].includes(d.kind));
-}
-const panelsKey = (room: string) => 'aha.discussion.panels.v1.' + room;
-function savedPanels(room: string): RoomTabs {
-  try {
-    const raw = JSON.parse(localStorage.getItem(panelsKey(room)) ?? 'null');
-    if (Array.isArray(raw)) return { extra: Array.from(new Set(raw.filter((item): item is RoomTool =>
-      typeof item === 'string' && Object.hasOwn(roomTools, item)))) };
-  } catch { /* Keep the default panel set when storage is unavailable. */ }
-  return { extra: [] };
 }
 function RoomArchive({ workstreamId, roomId }: { workstreamId: string; roomId: string }) {
   const [snapshotId, select] = useState('');
@@ -151,15 +143,20 @@ export function RoomShell({
   };
   const [side, setSide] = useState<'chat' | 'info' | ''>('chat');
   const [wide, setWide] = useState(false);
-  const [tabs, setTabs] = useState<RoomTabs>({ extra: [] });
-  useEffect(() => {
-    if (!roomId) return;
-    try { localStorage.setItem(panelsKey(roomId), JSON.stringify(tabs.extra)); }
-    catch { /* The current panel state remains usable. */ }
-  }, [roomId, tabs.extra]);
+  const [tabs, setTabs] = useState<RoomTabs>(() => initialTabs());
+  useEffect(() => { readSlots(true); }, []);
+  function updateTabs(next: RoomTabs) {
+    if (next.saved !== tabs.saved) saveSlots(next.saved);
+    if (taskRequest && next.selected !== tabs.selected) setTaskRequest(undefined);
+    setTabs(next);
+  }
   const [summary, setSummary] = useState<RoomSummary>();
   function setInfo(next: typeof side) {
-    if (next !== 'info') setWide(false);
+    if (next !== 'info') {
+      setWide(false);
+      setTaskRequest(undefined);
+      setTabs(closeCatalog);
+    }
     setSide(next);
   }
   const info = side === 'info';
@@ -174,7 +171,7 @@ export function RoomShell({
   useEffect(() => {
     function reselect(e: Event) {
       if ((e as CustomEvent).detail === win?.instanceId) {
-        setTabs((prev) => ({ ...prev, selected: 'screen' }));
+        setTabs(prev => switchTo(prev, 'screen'));
         setInfo('info');
       }
     }
@@ -201,7 +198,7 @@ export function RoomShell({
   const centered = empty && !agents.showing;
   const chat = side === 'chat' || (centered && !info);
   const showTeam = () => {
-    setTabs(prev => ({ ...prev, extra: Array.from(new Set([...prev.extra, 'agents' as const])), selected: 'agents' }));
+    setTabs(prev => switchTo(prev, 'agents'));
     setInfo('info');
   };
   useEffect(() => {
@@ -210,7 +207,7 @@ export function RoomShell({
       if (!enabled || workstreamId !== active?.id || !taskId ||
           !workstreamClient.spaceSnapshot(workstreamId)?.tasks.some(t => t.id === taskId)) return;
       setTaskRequest({ id: workstreamId, task: taskId });
-      setTabs(prev => ({ ...prev, extra: Array.from(new Set([...prev.extra, 'tasks' as const])), selected: 'tasks' }));
+      setTabs(prev => switchTo(prev, 'list'));
       setInfo('info');
     };
     window.addEventListener(OPEN_WORKSTREAM_TASK_EVENT, open);
@@ -253,7 +250,7 @@ export function RoomShell({
   const { result: inspection, refresh: inspectAgain } = useWorkspaceInspect(
     !offline && !busy ? cwd : undefined,
   );
-  const nav = roomTabs(tabs, inspection?.ok ? inspection.gitState : undefined, !!native, offline);
+  const nav = roomTabs(tabs, { gitReady: !!inspection?.ok && inspection.gitState === 'ready', offline });
   const agentTargets = collectSessionTargets({
     sessions: sessions.filter(
       (s) =>
@@ -280,7 +277,7 @@ export function RoomShell({
     current.current = '';
     setTab('');
     setRoomId('');
-    setTabs({ extra: [] });
+    setTabs(prev => initialTabs(prev.saved));
     setSummary(undefined);
     setTaskRequest(undefined);
     setInfo('chat');
@@ -317,7 +314,6 @@ export function RoomShell({
         discard(parked.current.get(key) ?? '');
         parked.current.delete(key);
         agents.forget(key);
-        try { localStorage.removeItem(panelsKey(key)); } catch { /* Room ids are never reused. */ }
       }
       if (!command.rooms.includes(roomId)) return;
       discard(current.current);
@@ -342,13 +338,12 @@ export function RoomShell({
       const result = await api.artifacts.detect({ cwd: root });
       if (!result.ok) throw Error(result.error);
       const files = fileChoices(result.artifacts).map(({ kind, entry }) => ({ cwd: root, kind, entry }));
-      if (!files.length && !room) await load(project, 'new');
-      else if (!files.length) setError('暂未找到产物。请先开始讨论，或从关联信息中选择文件、终端或画面。');
+      if (!files.length && room) setError('暂未找到产物。请先开始讨论，或从关联信息中选择文件、终端或画面。');
       else setChoice({ project, room, files });
     } catch (e) { setError(roomError(e)); }
     finally { setBusy(false); }
   }
-  function choose(project: Workstream, room?: DiscussionRoom, input?: ArtifactOpen, sharedWith?: string[]) {
+  function choose(project: Workstream, room?: DiscussionRoom, input?: ArtifactOpen, sharedWith?: string[], initialMain?: RoomMemberConfig) {
     if (busy) return;
     const p = directory.find(p => p.id === project.id);
     if (input && !sharedWith) {
@@ -356,10 +351,10 @@ export function RoomShell({
       if (matches.length) return setChoice({ project, room, shared: { input, matches } });
     }
     setChoice(undefined);
-    void load(project, room?.id ?? 'new', input, directory, sharedWith);
+    void load(project, room?.id ?? 'new', input, directory, sharedWith, false, initialMain);
   }
   async function load(project: Workstream, requested?: string, input?: ArtifactOpen,
-    list = directory, sharedWith?: string[], guided = false) {
+    list = directory, sharedWith?: string[], guided = false, initialMain?: RoomMemberConfig) {
     const root = project.repos[0].rootPath;
     const entry = list.find(p => p.id === project.id && !p.hidden);
     const next = requested ?? entry?.selected;
@@ -394,7 +389,7 @@ export function RoomShell({
       workstreamClient.roomScope('');
       setTab('');
       setRoomId('');
-      setTabs({ extra: [] });
+      setTabs(prev => initialTabs(prev.saved));
       setSummary(undefined);
       setTaskRequest(undefined);
       setInfo('chat');
@@ -456,20 +451,20 @@ export function RoomShell({
       if (!mounted?.instanceId) throw Error('舞台已关闭');
       const room = await api.artifacts.enterRoom({ instanceId: mounted.instanceId,
         preferredCli: launcherPrefs.getSnapshot().defaultOrchestratorCli,
-        selection: { workstreamId: project.id, roomId: next, sharedWith, unavailable } });
+        disabledClis: launcherPrefs.getSnapshot().disabledClis,
+        selection: { workstreamId: project.id, roomId: next, sharedWith, unavailable, initialMain } });
       if (!room.ok) throw Error(room.error);
       if (!live()) return;
       setDirectory(room.projects);
       current.current = opened;
       opened = '';
       setRoomId(room.address.roomId);
-      const panels = savedPanels(room.address.roomId);
-      setTabs(panels);
       gitDeliveryClient.clearRoomViews();
       workstreamClient.roomScope(room.address.roomId, project.id);
       setTab(current.current);
-      if (['native-window', 'mobile-simulator'].includes(mounted.artifact!.kind)) {
-        setTabs({ ...panels, selected: 'screen' });
+      if (['native-window', 'mobile-simulator'].includes(mounted.artifact!.kind) ||
+          (unavailable && primary && ['native-window', 'mobile-simulator'].includes(primary.kind))) {
+        setTabs(prev => switchTo(prev, 'screen'));
         setInfo('info');
       }
       return mounted.instanceId;
@@ -559,6 +554,7 @@ export function RoomShell({
     setBusy(true);
     setError('');
     try {
+      if (launcherPrefs.getSnapshot().disabledClis.includes('codex')) throw Error('请先在设置中启用 Codex，再体验演示房。');
       const r = await api.artifacts.roomDemo({});
       if (!r.ok) throw Error(r.error);
       try {
@@ -613,8 +609,8 @@ export function RoomShell({
       existing, overlap: overlap?.title,
     };
   }
-  async function openFolder(folder: RoomFolder, entry?: ArtifactDescriptor) {
-    if (needsFolderChoice(folder)) {
+  async function openFolder(folder: RoomFolder, entry?: ArtifactDescriptor, initialMain?: RoomMemberConfig) {
+    {
       // A dialog can outlive the original directory or project snapshot.
       const latest = await inspectFolder(folder.root);
       if (latest.root !== folder.root || latest.kind !== folder.kind)
@@ -641,10 +637,10 @@ export function RoomShell({
       setOffline(false);
       return;
     }
-    const opened = await load(project, undefined, product && { cwd: folder.root, kind: product.kind, entry: product.entry }, list, undefined, true);
+    const opened = await load(project, undefined, product && { cwd: folder.root, kind: product.kind, entry: product.entry }, list, undefined, true, initialMain);
     if (!opened) throw Error('未能打开讨论室，请重新选择文件夹。');
   }
-  async function add(entry?: ArtifactDescriptor) {
+  async function add(entry?: ArtifactDescriptor, initialMain?: RoomMemberConfig) {
     if (busy) return;
     const release = stageOverlayCoordinator.acquireHide('create-room');
     setBusy(true);
@@ -654,13 +650,10 @@ export function RoomShell({
       if (!folder) {
         const path = await api.pickCwd();
         if (!path) return;
-        folder = await inspectFolder(path);
-        if (needsFolderChoice(folder)) {
-          setPendingFolder(folder);
-          return;
-        }
+        setPendingFolder(await inspectFolder(path));
+        return;
       }
-      setPendingFolder(await openFolder(folder, entry));
+      setPendingFolder(await openFolder(folder, entry, initialMain));
     } catch (e) {
       setPendingFolder(undefined);
       setError(roomError(e));
@@ -702,19 +695,18 @@ export function RoomShell({
         />
       )}
       {info && cwd && active && (
-        <div id="info" className="workspace-right-panel" aria-label={centered ? '关联信息栏' : undefined}>
+        <RoomInfoPanel key={JSON.stringify([active.id, roomId, cwd])}
+          cwd={nav.ctx.gitReady ? cwd : undefined} centered={centered}>
           <RoomInfoBar
             tabs={nav}
             counts={agents.counts}
-            cwd={inspection?.ok && inspection.gitState === 'ready' ? cwd : undefined}
-            select={(id) => setTabs(nav.open(id))}
-            close={(id) => setTabs(nav.close(id))}
+            update={updateTabs}
             wide={wide}
             toggle={() => setWide(!wide)}
             centered={centered}
             dismiss={() => setInfo(centered ? 'chat' : '')}
           />
-          {nav.active === 'archive' ? (
+          {nav.visibleTool === 'archive' ? (
             <div className="room-info-scroll">
               <RoomArchive key={roomId} workstreamId={active.id} roomId={roomId} />
             </div>
@@ -731,13 +723,14 @@ export function RoomShell({
               }}
               taskRequest={taskRequest?.id === active.id ? taskRequest : undefined}
               view={agents.open}
-              tool={nav.active}
+              tool={nav.visibleTool}
+              more={nav.more}
               inspection={inspection}
               inspectAgain={inspectAgain}
               open={open}
               tools={() => void tools()}
               agentTargets={agentTargets}
-              select={(id) => setTabs(nav.open(id))}
+              select={id => setTabs(prev => switchTo(prev, id === 'tasks' ? 'list' : id))}
               signal={summary?.dock.version + String(summary?.dock.busy)}
               screen={
                 <>
@@ -767,21 +760,21 @@ export function RoomShell({
             move={move}
             settings={() => onSettings('voice-input')}
           />
-        </div>
+        </RoomInfoPanel>
       )}
     </>
   );
   return (
     <main className={'room-shell art-room-scope' + (fold ? ' folded' : '')} data-layout="project-surface">
       {choice && <ProductDialog choice={choice} busy={busy} cancel={() => setChoice(undefined)}
-        choose={(input, sharedWith) => choose(choice.project, choice.room, input, sharedWith)}
+        choose={(input, sharedWith, config) => choose(choice.project, choice.room, input, sharedWith, config)}
         enter={r => enter(choice.project, r)} />}
       {pendingFolder && (
         <Dialog open onOpenChange={(open) => { if (!open && !busy) setPendingFolder(undefined); }}>
           <DialogContent busy={busy} className="room-folder-dialog" showCloseButton={false}>
             <DialogTitle>打开项目</DialogTitle>
             <DialogDescription>请确认项目目录和要预览的产物。</DialogDescription>
-            <RoomFolderChoice folder={pendingFolder} blocked={busy} enter={(entry) => void add(entry)}
+            <RoomFolderChoice folder={pendingFolder} blocked={busy} enter={(entry, config) => void add(entry, config)}
               cancel={() => setPendingFolder(undefined)} cancelLabel="取消" />
           </DialogContent>
         </Dialog>
@@ -902,7 +895,7 @@ export function RoomShell({
         {enabled && agents.pendingGit && !agents.showing && <div className="room-pending-git">
           当前预览主目录 · 子任务改动在独立工作树中，待合入
           {agents.gitApprovals > 0 && <button onClick={() => {
-            setTabs(nav.open('worktrees'));
+            setTabs(prev => switchTo(prev, 'worktrees'));
             setInfo('info');
           }}>待审批 {agents.gitApprovals}</button>}
           <button onClick={showTeam}>查看代理</button>
@@ -944,7 +937,7 @@ export function RoomShell({
               </div>;
             })}
             {agents.view}
-            {centered && <div className="room-center">
+            {centered && <div className={info && wide ? 'room-center room-wide' : 'room-center'}>
               {active && activeRoom && !info && !activeRoom.primary && <button className="choose-primary"
                 disabled={busy || summary?.dock.busy} onClick={() => void picker(active, activeRoom)}>选择主产物</button>}
               {panel}
@@ -955,7 +948,7 @@ export function RoomShell({
               className={info && wide ? 'room-wide' : undefined}
               hidden={hideRoomAside(
                 win?.artifact?.kind,
-                info && nav.active === 'screen' ? '画面' : side,
+                info && nav.visibleTool === 'screen' ? '画面' : side,
                 selecting,
               )}
               aria-label={chat ? '讨论室侧栏' : '关联信息栏'}

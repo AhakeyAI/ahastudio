@@ -177,11 +177,18 @@ function knownLocations(name: string, ctx: SearchContext): string[] {
   if (ctx.platform === 'win32') {
     const local = envValue(ctx.env, 'LOCALAPPDATA', ctx.platform);
     const appData = envValue(ctx.env, 'APPDATA', ctx.platform);
+    const roomTool = ['codex', 'claude', 'pi', 'opencode'].includes(name);
+    const programFiles = [envValue(ctx.env, 'ProgramFiles', ctx.platform) || 'C:\\Program Files',
+      envValue(ctx.env, 'ProgramFiles(x86)', ctx.platform) || 'C:\\Program Files (x86)'];
     return [
-      ...(includeSystem ? [
-        `C:\\Program Files\\${name}\\${name}.exe`,
-        `C:\\Program Files (x86)\\${name}\\${name}.exe`,
-      ] : []),
+      ...(includeSystem ? programFiles.flatMap(dir => [
+        win32.join(dir, name, name + '.exe'),
+        ...(roomTool ? [win32.join(dir, name, 'bin', name + '.exe')] : []),
+        // npm's Windows shims require a Node interpreter even with a minimal GUI PATH.
+        ...(name === 'node' ? [win32.join(dir, 'nodejs', 'node.exe')] : []),
+      ]) : []),
+      ...(roomTool && home ? [win32.join(home, '.local', 'bin', name + '.exe')] : []),
+      ...(roomTool && local ? [win32.join(local, 'Microsoft', 'WinGet', 'Links', name + '.exe')] : []),
       ...(local ? [
         `${local}\\${name}\\${name}.exe`, `${local}\\${name}\\bin\\${name}.exe`,
         `${local}\\Programs\\${name}\\${name}.exe`, `${local}\\Programs\\${name}\\bin\\${name}.exe`,
@@ -196,6 +203,11 @@ function knownLocations(name: string, ctx: SearchContext): string[] {
     ];
   }
   return [
+    ...(name === 'opencode' && home ? [posix.join(home, '.opencode/bin/opencode')] : []),
+    // The ChatGPT macOS distribution ships a launcher here. Never add its
+    // private bin directory to PATH or look up other engines beside it.
+    ...(name === 'codex' && ctx.platform === 'darwin' && includeSystem
+      ? ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'] : []),
     ...(includeSystem ? [`/usr/local/bin/${name}`, `/opt/homebrew/bin/${name}`] : []),
     ...(home ? [`${home}/.local/bin/${name}`, `${home}/.bin/${name}`, `${home}/bin/${name}`, `${home}/.grok/bin/${name}`,
       `${home}/.kimi-code/bin/${name}`, `${home}/.npm-global/bin/${name}`] : []),
@@ -216,11 +228,20 @@ function knownLocations(name: string, ctx: SearchContext): string[] {
  * extensionless Shell script beside `codex.cmd` is never picked.
  */
 export function findCommand(name: string, ctx: SearchContext = defaultSearchContext(), isLaunchable = isLaunchableFile, aliases: readonly string[] = []): FoundCommand | null {
+  for (const candidate of commandCandidates(name, ctx, aliases)) {
+    if (isLaunchable(candidate.path, ctx.platform)) return candidate;
+  }
+  return null;
+}
+
+/** Ordered candidates, including broken files so discovery can distinguish a bad install from absence. */
+export function* commandCandidates(name: string, ctx: SearchContext, aliases: readonly string[] = []): Generator<FoundCommand> {
   const commands = [name, ...aliases];
-  if (commands.some(command => !COMMAND_NAME.test(command))) return null;
+  if (commands.some(command => !COMMAND_NAME.test(command))) return;
   const path = pathFor(ctx.platform);
   const extensions = ctx.platform === 'win32' ? windowsExtensions(ctx) : [''];
   for (const dir of ctx.dirs ?? searchDirs(ctx)) {
+    if (!path.isAbsolute(dir)) continue;
     const names = ctx.listing?.(dir);
     if (names === null) continue;
     // A legacy alias in an earlier PATH folder still wins over a later installation.
@@ -229,14 +250,13 @@ export function findCommand(name: string, ctx: SearchContext = defaultSearchCont
         const file = command + ext.toLowerCase();
         if (names && !names.has(ctx.platform === 'win32' ? file.toLowerCase() : file)) continue;
         const candidate = path.join(dir, file);
-        if (isLaunchable(candidate, ctx.platform)) return { path: candidate, foundBy: 'path' };
+        yield { path: candidate, foundBy: 'path' };
       }
     }
   }
   for (const candidate of commands.flatMap(command => knownLocations(command, ctx))) {
-    if (isLaunchable(candidate, ctx.platform)) return { path: candidate, foundBy: 'known-location' };
+    if (path.isAbsolute(candidate)) yield { path: candidate, foundBy: 'known-location' };
   }
-  return null;
 }
 
 export function dirListing(dir: string, platform: NodeJS.Platform = process.platform): DirListing {

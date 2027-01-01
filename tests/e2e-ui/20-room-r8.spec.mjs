@@ -146,18 +146,20 @@ async function exercise(t, ctx, scenario, { prepare, primary = 'index.html' } = 
     }
   };
   const info = page.locator('#info');
-  const open = async (name) => {
+  const openFiles = async () => {
     if (!(await info.isVisible())) await page.click('#infoToggle');
-    const tab = info.locator('.wrp-tabs button[aria-pressed]', { hasText: name });
-    if (await tab.count()) await tab.click();
-    else {
-      await info.getByLabel('打开面板', { exact: true }).click();
-      await page.locator('.room-launcher').getByText(name, { exact: true }).click();
-    }
-    await info.locator('.wrp-tabs button[aria-pressed=true]', { hasText: name }).waitFor();
+    const slot = info.locator('.room-slots').getByRole('button', { name: '文件', exact: true });
+    await slot.click();
+    assert.equal(await slot.getAttribute('aria-pressed'), 'true');
+    assert.equal(await info.locator('.room-secondary').count(), 0);
   };
   const ask = async (text) => {
     if (!(await page.locator('#question').isVisible())) await page.click('#chatToggle');
+    // R9 can render the composer while the selected driver is still being probed.
+    await page.waitForFunction(() => {
+      const room = window.roomRuntime;
+      return room?.drivers.some(d => d.id === room.provider && d.installed);
+    });
     await page.fill('#question', text);
     await page.press('#question', 'Enter');
   };
@@ -182,9 +184,11 @@ async function exercise(t, ctx, scenario, { prepare, primary = 'index.html' } = 
           window.roomRuntime = {
             instanceId,
             busy: state.dock?.busy,
+            versionBusy: state.dock?.versionBusy,
             enabled: state.coordination?.enabled,
             readOnly: state.readOnly,
             provider: state.model.provider,
+            drivers: state.model.drivers,
           };
       });
       const key = 'aha.launcher.prefs';
@@ -227,10 +231,11 @@ async function exercise(t, ctx, scenario, { prepare, primary = 'index.html' } = 
     writeFileSync(join(cwd, 'pixel.png'), Buffer.from(png, 'base64'));
     await project();
     const main = await view();
-    await open('文件');
+    await openFiles();
+    await info.locator('.wrp-tree').waitFor();
     const stage = page.locator('.room-surface:not([hidden]) .art-stage');
     const file = async (name) => {
-      await open('文件');
+      await openFiles();
       const row = info.locator('.wrp-tree-row[title="' + name + '"]');
       await row.click();
       await until('打开 ' + name, async () =>
@@ -296,7 +301,6 @@ async function exercise(t, ctx, scenario, { prepare, primary = 'index.html' } = 
       cwd,
       page,
       native,
-      open,
       ask,
       view,
       text,
@@ -566,7 +570,8 @@ for (const cliId of ['claude', 'pi']) {
     exercise(t, ctx, async ({ stage, file, action, until, ask, events, cwd, page, drag, packet }) => {
       await file('deck.pptx');
       await stage.locator('nav button').nth(1).click();
-      const selected = await action('model', { mode: 'custom', cliId });
+      await page.waitForFunction(id => window.roomRuntime?.drivers.some(d => d.id === id && d.installed), cliId);
+      const selected = await action('model', { member: 'main', modelConfig: { mode: 'custom', cliId } });
       assert.ok(selected.ok, selected.error);
       await until('切换引擎', () => page.evaluate((id) => window.roomRuntime.provider === id, cliId));
       await drag(stage.locator('.art-region'));
@@ -583,6 +588,9 @@ for (const cliId of ['claude', 'pi']) {
         .locator('.art-slides[data-art-page="2"]')
         .getByText(cliId + 'Slide')
         .waitFor();
+      // The local edit can be visible before the room releases the reference-switch guard.
+      await until('改稿回合与刷新完成', () => page.evaluate(() =>
+        window.roomRuntime.busy === false && !window.roomRuntime.versionBusy));
       await file('draft.docx');
       await stage.getByText(cliId + 'Word').waitFor();
     }),

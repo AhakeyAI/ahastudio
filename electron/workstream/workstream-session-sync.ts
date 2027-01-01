@@ -1,4 +1,4 @@
-import { sameCeiling, snapshotRunningPermission, type AgentPermissionState, type EffectivePermissionState } from '../orchestration/agent-permissions.js';
+import { sameCeiling, snapshotRoomExecution, snapshotRunningPermission, type AgentPermissionState, type EffectivePermissionState } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -119,7 +119,13 @@ export class WorkstreamSessionSync {
   // A room dispatcher's native sandbox is read-only. It must not rewrite the person's worker ceiling.
   onRoomTurn(info: WorkstreamSessionLike) {
     const ws = info.workstreamId && this.service.store.getWorkstream(info.workstreamId);
-    if (ws && !this.service.store.isWorkstreamReadOnly(ws.id)) this.syncTurn(ws.id, ws.orchestratorAgentId, info);
+    if (!ws || this.service.store.isWorkstreamReadOnly(ws.id)) return;
+    this.syncTurn(ws.id, ws.orchestratorAgentId, info);
+    // Only a direct writer supplies the ceiling. A read-only dispatch inherits that last confirmed ceiling.
+    if (info.policy !== 'read-only' && !info.permission?.readOnly && info.status === 'running') {
+      const { permission, network } = snapshotRoomExecution(info);
+      this.syncCeiling(ws.id, { ...info, permission, network, effectivePermission: null });
+    }
   }
 
   private syncTurn(workstreamId: string, orchestratorId: string, info: WorkstreamSessionLike): void {

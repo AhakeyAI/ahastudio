@@ -205,12 +205,6 @@
   flex-direction: column;
   overflow: auto;
 }
-.room-shell .room-nav {
-  display: flex;
-  gap: 6px;
-  padding: 9px;
-  border-bottom: 1px solid var(--line);
-}
 .room-shell .room-start {
   height: 100%;
   display: flex;
@@ -316,6 +310,7 @@
   box-shadow: 0 12px 36px #19293712;
   overflow: auto;
 }
+.room-shell .room-center.room-wide > #info { width: min(100%, max(760px, 65vw)); }
 .room-shell #info .art-tools,
 .room-shell #info .art-selection {
   display: flex;
@@ -345,25 +340,133 @@
 .room-shell #info {
   min-width: 0;
 }
-.room-shell .room-nav {
+.room-shell #info .room-nav,
+.room-shell #info .room-secondary {
+  display: flex;
   flex: none;
-  white-space: nowrap;
   align-items: center;
   gap: 2px;
+  min-width: 0;
   padding: 6px;
+  white-space: nowrap;
+  color: #26302c;
+  border-bottom: 1px solid var(--line);
 }
-.room-shell .room-nav .wrp-tabs > span {
-  display: flex;
-  align-items: center;
-  flex: none;
+.room-shell #info .room-nav { background: #f4f5f1; }
+.room-shell #info .room-nav > strong { margin: 0 auto 0 8px; font-size: 14px; }
+.room-shell #info .room-nav > button { position: relative; flex: none; padding: 0; }
+.room-shell #info .room-nav > button .room-dot { position: absolute; top: 2px; right: 2px; }
+.room-shell #info .room-slots { display: flex; flex: 1; gap: 2px; min-width: 0; }
+.room-shell #info .room-slots button {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0 7px;
+  gap: 3px;
+  font-size: 14px;
 }
-.room-shell .room-nav .wrp-tabs button[aria-label] {
-  min-width: 18px;
-  padding: 0 2px;
+.room-shell #info .room-slots button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
-.room-shell #info .room-nav .wrp-tabs button[aria-pressed='true'] {
-  background: #0000000c;
+.room-shell #info .room-nav button[aria-pressed='true'] {
+  background: #e2e8e0;
   font-weight: 600;
+}
+.room-shell #info :is(.room-slots, .room-catalog) button { cursor: grab; touch-action: none; user-select: none; }
+.room-shell #info :is(.room-slots, .room-catalog) button:active { cursor: grabbing; }
+.room-shell #info .room-secondary { padding: 5px 8px; }
+.room-shell #info :is(.room-secondary, .room-catalog) button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 7px;
+  min-height: 28px;
+  font-size: 13px;
+  white-space: nowrap;
+  background: transparent;
+  color: #495953;
+}
+.room-shell #info .room-secondary button { cursor: pointer; }
+.room-shell #info :is(.room-secondary, .room-catalog) button:hover:not(:disabled) { background: #eff3f0; }
+.room-shell #info :is(.room-secondary, .room-catalog) button[aria-pressed='true'] {
+  background: #e7f4ee;
+  color: #096653;
+  font-weight: 600;
+}
+.room-shell #info .room-count {
+  flex: none;
+  padding: 0 4px;
+  text-align: center;
+  font-size: 10px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  background: #166956;
+  color: white;
+  border-radius: 10px;
+}
+.room-shell #info .room-dot { margin: 0; }
+.room-shell #info .room-catalog {
+  position: absolute;
+  z-index: 100;
+  width: min(164px, calc(100% - 12px));
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  background: #fff;
+  border: 1px solid #d5ddd8;
+  border-radius: 12px;
+  box-shadow: 0 6px 22px #23382e21, 0 1px 3px #23382e0d;
+}
+.room-shell #info .room-catalog button {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 7px 8px;
+  font-size: 14px;
+}
+.room-shell #info .room-catalog button svg:first-child { color: #96a39c; }
+.room-shell #info .room-catalog button svg:last-child { margin-left: auto; }
+.room-shell #info .room-catalog button:nth-child(5) { margin-top: 9px; position: relative; }
+.room-shell #info .room-catalog button:nth-child(5)::before {
+  content: '';
+  position: absolute;
+  inset: -5px 5px auto;
+  border-top: 1px solid #e7ebe9;
+  pointer-events: none;
+}
+.room-shell #info [data-entry].from { opacity: .43; }
+.room-shell #info :is(.room-slots, .room-catalog) button.drop {
+  outline: 2px solid #1f8a69;
+  outline-offset: -2px;
+  color: #06553b;
+  background: #e7f4ee;
+}
+.room-nav-float {
+  position: fixed;
+  transform: translate(-50%, -120%);
+  pointer-events: none;
+  z-index: 1100;
+  background: #155e4a;
+  color: white;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  box-shadow: 0 5px 15px #193f3425;
+}
+@container wrp (max-width: 390px) {
+  .room-shell #info .room-nav > button { min-width: 27px; }
+  .room-shell #info .room-slots button { font-size: 13px; padding: 0 4px; gap: 2px; }
+  .room-shell #info .room-secondary button { padding-inline: 5px; gap: 2px; }
+}
+@container wrp (max-width: 319px) {
+  .room-shell #info .room-nav .room-widen { display: none; }
+  .room-shell #info .room-slots button { padding-inline: 2px; }
 }
 .room-layout {
   display: flex;
@@ -407,32 +510,12 @@
   max-height: 60vh;
   overflow: auto;
 }
-.room-launcher [role='menuitem'] {
-  display: grid;
-  gap: 2px;
-  padding: 7px 12px;
-}
-.room-launcher em {
-  margin-left: 8px;
-  color: #237361;
-  font-style: normal;
-  font-size: 11px;
-}
-.room-launcher small {
-  font-size: 12px;
-  opacity: 0.76;
-}
 .room-shell .wrp-files > details {
   padding: 6px 10px;
   font-size: 12px;
   border-bottom: 1px solid var(--line);
 }
 .room-shell .wrp-files > details summary { cursor: pointer; }
-.room-launcher {
-  min-width: 216px;
-  max-height: min(460px, 68vh);
-  overflow: auto;
-}
 .room-shell #infoFooter {
   flex: none;
   padding: 6px 8px;
@@ -590,10 +673,8 @@
 .room-shell .room-surface > .art-stage { flex: 1; }
 .room-shell #stage > .stage-agent-view { position: absolute; inset: 0; background: white; margin: 0; overflow: hidden; }
 .room-shell .room-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #cc423b; flex: none; margin-left: 3px; }
-.room-launcher .room-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #cc423b; }
 .room-shell #infoToggle { position: relative; }
 .room-shell #infoToggle .room-dot { position: absolute; top: 2px; right: 2px; }
-.room-count { font-size: 11px; color: #24745b; padding: 0 3px; font-variant-numeric: tabular-nums; }
 .room-shell .room-workflow { padding: 14px; color: #444b4b; font-size: 13px; line-height: 1.5; }
 .room-workflow select { padding: 6px; border-radius: 6px; border: 1px solid #c6d4cc; background: white; }
 .room-shell .room-pending-git,

@@ -75,7 +75,7 @@ export interface CodexAccount {
   requiresOpenaiAuth: boolean;
 }
 
-const MODEL_TTL_MS = 10 * 60_000;
+export const MODEL_TTL_MS = 10 * 60_000;
 const LIST_TTL_MS = 60_000;
 const MAX_MODEL_PAGES = 5;
 const MAX_FILE_MATCHES = 30;
@@ -125,13 +125,15 @@ export class CodexCatalog {
     private readonly now: () => number = Date.now,
   ) {}
 
+  truncated = false;
+
   cachedModelIds(): string[] {
     if (!this.models || this.now() - this.models.at >= MODEL_TTL_MS) return [];
     return this.models.value.map(option => option.model);
   }
 
-  async listModels(): Promise<CodexModelOption[]> {
-    if (this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
+  async listModels(force = false): Promise<CodexModelOption[]> {
+    if (!force && this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
     const models: CodexModelOption[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < MAX_MODEL_PAGES; page++) {
@@ -154,6 +156,7 @@ export class CodexCatalog {
       cursor = textOrNull(result.nextCursor);
       if (!cursor) break;
     }
+    this.truncated = !!cursor;
     this.models = { value: models, at: this.now() };
     return models;
   }

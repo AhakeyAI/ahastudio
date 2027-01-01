@@ -311,7 +311,7 @@ function CliRow({
           {tool.path && <UsageChips usage={row.usage} />}
         </div>
         <div className="cli-mgr-row-actions">
-          {tool.problem === 'chosen-missing' && (
+          {tool.source === 'chosen' && install.detail && (
             <button type="button" className="settings-button is-primary" disabled={busy} onClick={() => void localToolsStore.choose(tool.id)}>
               重新选择
             </button>
@@ -373,8 +373,8 @@ export function LocalToolsPage({ focusTool }: { focusTool?: string } = {}) {
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
 
   const rows = useMemo(
-    () => state.tools.filter((tool) => tool.kind === 'cli').map((tool) => cliRow(tool, state.checks[tool.id])),
-    [state.tools, state.checks],
+    () => state.tools.filter((tool) => tool.kind === 'cli').map((tool) => cliRow(tool, state.checks[tool.id], defaults.prefs.disabledClis)),
+    [state.tools, state.checks, defaults.prefs.disabledClis],
   );
   const groups = useMemo(() => {
     const out: Record<CliGroup, CliRowModel[]> = { ready: [], attention: [], missing: [] };
@@ -389,7 +389,8 @@ export function LocalToolsPage({ focusTool }: { focusTool?: string } = {}) {
   };
 
   const renderRow = (row: CliRowModel) => {
-    const check = state.checks[row.tool.id] ?? null;
+    const current = state.checks[row.tool.id];
+    const check = row.tool.programId && current?.programId !== row.tool.programId ? null : current ?? null;
     const rawUpdate = state.updates[row.tool.id] ?? null;
     // Re-evaluate status against the latest locally detected version so an upgrade clears outdated immediately.
     const liveUpdate: CliUpdateCheck | null = rawUpdate
@@ -451,7 +452,7 @@ export function LocalToolsPage({ focusTool }: { focusTool?: string } = {}) {
             <h3 id="cli-mgr-cli-title">本机 CLI</h3>
             <p>
               {state.loaded
-                ? `已安装 ${groups.ready.length} 个 · 需要处理 ${groups.attention.length} 个 · 未安装 ${groups.missing.length} 个。只读检查更新不会自动下载或修改 PATH。`
+                ? `已检测到 ${groups.ready.length} 个 · 需要处理 ${groups.attention.length} 个 · 未检测到 ${groups.missing.length} 个。只读检查更新不会自动下载或修改 PATH。`
                 : '正在查找本机 CLI…'}
             </p>
           </div>

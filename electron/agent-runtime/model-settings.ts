@@ -227,7 +227,7 @@ export function effectiveAgentModel(
 export function effortLevels(cliId: string, model: string | null, models: readonly CodexModelOption[]): string[] {
   if (!(AGENT_DRIVER_IDS as readonly string[]).includes(cliId) || !driverCapabilities(cliId as AgentDriverId).efforts) return [];
   const listed = model
-    ? models.find((entry) => entry.model === model || entry.id === model)
+    ? models.find((entry) => entry.model === model) ?? models.find((entry) => entry.id === model)
     : models.find((entry) => entry.isDefault);
   if (listed) return listed.efforts.map((entry) => entry.value);
   const catalog = (WORKER_LAUNCH_OPTION_CATALOG as Partial<Record<string, { effortLevels: readonly string[] }>>)[cliId];

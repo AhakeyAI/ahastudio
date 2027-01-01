@@ -15,7 +15,7 @@
   line-height: 1.6;
 }
 .ro-top, .ro-progress, .ro-footer, .ro-actions, .ro-model, .ro-status,
-.ro-summary, .ro-summary > span, .ro-engine, .ro-engine label {
+.ro-summary, .ro-summary > span, .ro-engine, .ro-repair, .ro-engine label, .ro-other {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -89,7 +89,7 @@
 .ro-summary[data-ready="false"] > span {
   color: var(--ink-secondary);
 }
-.ro-summary button[aria-expanded="true"] svg {
+.ro-summary button[aria-expanded="true"] svg, .ro-more[aria-expanded="true"] svg {
   transform: rotate(180deg);
 }
 .ro-engines {
@@ -97,23 +97,23 @@
   border: 1px solid var(--border-subtle);
   overflow: hidden;
 }
-.ro-engine {
+.ro-engine, .ro-repair {
   padding: 9px 10px 9px 13px;
   min-height: 51px;
 }
-.ro-engine + .ro-engine {
+.ro-engine + .ro-engine, .ro-repair + .ro-repair, .ro-more {
   border-top: 1px solid var(--border-subtle);
 }
 .ro-engine[data-active="true"] {
   background: var(--bg-hover-subtle);
 }
-.ro-engine label {
+.ro-engine label, .ro-other {
   flex: 1;
   gap: 10px;
   min-width: 0;
   font-size: var(--fs-dense);
-  cursor: pointer;
 }
+.ro-engine label, .ro-repairs summary { cursor: pointer; }
 .ro-engine label:has(input:disabled) {
   cursor: default;
 }
@@ -122,15 +122,35 @@
   margin: 0;
   accent-color: var(--accent);
 }
-.ro-engine label > span {
+.ro-info {
+  flex: 1;
   min-width: 0;
 }
-.ro-engine b {
+.ro-other { padding-left: 23px; }
+.ro-scope {
+  display: block;
+  color: var(--ink-secondary);
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.ro-enabled {
+  margin-left: 8px;
+  font-size: var(--fs-meta);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.ro-enabled[data-enabled="false"] { font-weight: 600; color: var(--ink-secondary); }
+.ro-more { width: 100%; }
+.ro-repairs { font-size: var(--fs-dense); }
+.ro-repairs summary { color: var(--ink-secondary); }
+.ro-repairs[open] summary { margin-bottom: 6px; }
+.ro-info b {
   color: var(--ink-strong);
   font-weight: 600;
   margin-right: 4px;
 }
-.ro-engine small {
+.ro-info small {
   display: block;
   direction: rtl;
   text-align: left;
@@ -142,6 +162,13 @@
   color: var(--ink-muted);
 }
 .ro-actions { flex: none; gap: 4px; }
+.ro-problem {
+  display: block;
+  font-size: var(--fs-meta);
+  color: var(--ink-secondary);
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
 .ro-model { font-size: var(--fs-dense); gap: 14px; }
 .ro-model input { flex: 1; min-width: 0; }
 .ro-limits {
@@ -198,7 +225,7 @@
 }
 @media (max-width: 590px) {
   .ro-footer .ro-restore { flex-basis: 100%; justify-content: flex-start; padding-inline: 0; }
-  .ro-engine, .ro-summary { flex-wrap: wrap; }
-  .ro-engine label { flex-basis: 100%; }
+  .ro-engine, .ro-repair, .ro-summary { flex-wrap: wrap; }
+  .ro-engine label, .ro-repair .ro-info { flex-basis: 100%; }
   .ro-actions { margin-left: 16px; }
 }

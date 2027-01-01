@@ -245,7 +245,7 @@ export function parseClaudeModels(
     const value = asNonEmptyText(row.value)!;
     const resolved = asNonEmptyText(row.resolvedModel);
     const id = resolved ?? value;
-    if (id === 'default' && rows.length > 1) continue;
+    if (id === 'default') continue;
     if (seen.has(id)) continue;
     seen.add(id);
     const named = value === 'default' ? namedById.get(id) : undefined;
@@ -279,7 +279,7 @@ export function parseClaudeModels(
       images: true,
     });
   }
-  if (models.length > 0 && !models.some((entry) => entry.isDefault)) {
+  if (!defaultRow && models.length > 0 && !models.some((entry) => entry.isDefault)) {
     models[0] = { ...models[0]!, isDefault: true };
   }
   return models;

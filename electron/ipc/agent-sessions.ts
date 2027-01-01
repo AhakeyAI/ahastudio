@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
+import { LOCAL_CLI_IDS, type LocalCliId } from '../local-tools/catalog.js';
 import { AGENT_DRIVER_IDS, type AgentDriverCapabilities, type AgentDriverId } from '../agent-drivers/driver-capabilities.js';
 import { collectAttachments, type AttachmentClaimPort } from '../agent-runtime/attachment-gc.js';
 import type { TimelineHistoryReader } from '../agent-runtime/timeline-journal.js';
@@ -133,6 +134,13 @@ const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'close', 'rename', 'unqueue', 'resume-queue', 'respond', 'answer', 'reclaim', 'set-permission', 'approve-auto-review-denial',
 ]);
 
+const catalogScope = z.union([
+    z.strictObject({ onboarding: z.literal(true) }),
+    z.strictObject({ instanceId: z.uuid() }),
+    z.strictObject({ workstreamId: z.string().min(1).max(128) }),
+    z.strictObject({ pickedFolder: z.string().min(1).max(4096) }),
+  ]);
+
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
   manager: AgentSessionManager,
@@ -167,7 +175,7 @@ export function registerAgentSessionsIpc(
     /** What the model settings can offer: which CLIs each role may use, and a CLI's models. */
     modelSettings?: {
       harnesses: () => AgentHarness[];
-      models: (provider: AgentDriverId) => Promise<{ models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
+      models: (provider: LocalCliId, refresh?: boolean, scope?: z.infer<typeof catalogScope>, waitForRefresh?: boolean, discover?: boolean) => Promise<{ notice?: string; models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
     };
   } = {},
 ): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
@@ -263,8 +271,11 @@ export function registerAgentSessionsIpc(
   secure('drivers', z.object({}).strict(), () => ({ drivers: options.drivers?.list() ?? [] }));
   // Read by the settings window (global defaults) and the Workstream settings tab.
   secure('harnesses', z.object({}).strict(), () => ({ harnesses: options.modelSettings?.harnesses() ?? [] }), true);
-  secure('provider-models', z.object({ provider: z.enum(AGENT_DRIVER_IDS) }).strict(), async (input) => (
-    options.modelSettings ? { ...await options.modelSettings.models(input.provider) } : { models: [], suggestions: [], efforts: [] }
+  secure('provider-models', z.strictObject({
+    provider: z.enum(LOCAL_CLI_IDS), discover: z.boolean().optional(), refresh: z.boolean().optional(), scope: catalogScope.optional(), waitForRefresh: z.boolean().optional(),
+  }).refine(input => (input.scope || (!input.discover && AGENT_DRIVER_IDS.some(id => id === input.provider))) &&
+    !(input.waitForRefresh && (input.refresh || input.discover))), async (input) => (
+    options.modelSettings ? { ...await options.modelSettings.models(input.provider, input.refresh, input.scope, input.waitForRefresh, input.discover) } : { models: [], suggestions: [], efforts: [] }
   ), true);
   let inspecting = false;
   secure('runtime', z.object({ id: id.optional(), probe: z.boolean().optional() }).strict(), async (input) => {

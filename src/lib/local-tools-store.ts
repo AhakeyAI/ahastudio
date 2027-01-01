@@ -58,6 +58,16 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     for (const listener of [...listeners]) listener();
   };
 
+  // IPC replies carry whole lists. A late list/refresh must not replace a more
+  // recent discovery broadcast (including a pending probe) or a new choice.
+  let requestId = 0;
+  let appliedId = 0;
+  const applyTools = (tools: LocalToolSummary[], id = ++requestId) => {
+    if (id < appliedId) return;
+    appliedId = id;
+    set({ tools, loaded: true });
+  };
+
   const applyChecks = (list: readonly LocalToolChecks[], revision: number | undefined, environment?: EnvironmentItem[]) => {
     if (revision !== undefined && revision < state.checksRevision) return;
     const checks: Record<string, LocalToolChecks> = { ...state.checks };
@@ -105,9 +115,12 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     loading = (async () => {
       try {
         // The discovery result is cheap and already cached in the host: show it before any check.
+        const request = ++requestId;
         const listed = await bridge.list();
-        if (listed.ok) set({ tools: listed.tools, loaded: true, error: null });
-        else set({ loaded: true, error: listed.error });
+        if (listed.ok) {
+          applyTools(listed.tools, request);
+          set({ error: null });
+        } else set({ loaded: true, error: listed.error });
         const meta = bridge.meta ? await bridge.meta() : null;
         if (meta?.ok) set({ meta: { platform: meta.platform, clis: meta.clis, runtimes: meta.runtimes } });
         const cachedUpdates = bridge.updates ? await bridge.updates().catch(() => null) : null;
@@ -134,9 +147,10 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     if (!bridge) return fail('当前环境无法管理本机工具。');
     set({ busy: { ...state.busy, [id]: true }, error: null });
     try {
+      const request = ++requestId;
       const result = await run(bridge);
       if (!result.ok) return fail(result.error);
-      set({ tools: result.tools });
+      applyTools(result.tools, request);
       await requestChecks({ ids: [id] });
       return { ok: true };
     } catch (cause) {
@@ -154,7 +168,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     started = true;
     if (bridge) {
       offs = [
-        bridge.onChanged((tools) => set({ tools, loaded: true })),
+        bridge.onChanged((tools) => applyTools(tools)),
         bridge.onChecksChanged?.((payload) => applyChecks(payload.checks, payload.revision, payload.environment)),
         bridge.onTerminal?.((event) => {
           const terminals = { ...state.terminals };
@@ -190,9 +204,11 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       const bridge = api();
       if (!bridge?.checks) return fail('当前环境无法检测本机工具。');
       try {
+        const request = ++requestId;
         const result = await bridge.list();
         if (!result.ok) return fail(result.error);
-        set({ tools: result.tools, loaded: true, error: null });
+        applyTools(result.tools, request);
+        set({ error: null });
         await requestChecks({ ids: [...ids], force: true });
         return { ok: true };
       } catch (cause) {
@@ -206,9 +222,10 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       if (!bridge) return fail('当前环境无法管理本机工具。');
       set({ refreshing: true, error: null });
       try {
+        const request = ++requestId;
         const result = await bridge.refresh();
         if (!result.ok) return fail(result.error);
-        set({ tools: result.tools });
+        applyTools(result.tools, request);
         await Promise.all([requestChecks({ force: true }), loadEnvironment(true)]);
         return { ok: true };
       } catch (cause) {
@@ -223,13 +240,19 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       const bridge = api();
       if (!bridge) return fail('当前环境无法管理本机工具。');
       try {
+        let force = true;
         if (!kinds || kinds.includes('version')) {
+          const previous = state.tools.find(tool => tool.id === id)?.programId;
+          const request = ++requestId;
           const result = await bridge.refresh([id]);
           if (!result.ok) return fail(result.error);
-          set({ tools: result.tools });
+          applyTools(result.tools, request);
+          // Discovery already starts the automatic checks for a newly found program.
+          const current = state.tools.find(tool => tool.id === id)?.programId;
+          if (!kinds && current && current !== previous) force = false;
         }
         const manual = kinds?.length === 1 && kinds[0] === 'auth';
-        await requestChecks({ ids: [id], force: true, manual, ...(kinds ? { kinds } : {}) });
+        await requestChecks({ ids: [id], force, manual, ...(kinds ? { kinds } : {}) });
         if (manual || !kinds) {
           const manualTerminals = { ...state.manualTerminals };
           delete manualTerminals[id];

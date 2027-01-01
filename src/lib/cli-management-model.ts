@@ -12,6 +12,7 @@ import type {
   LocalToolSummary,
 } from '../types';
 import { canLaunchAgent, launchUnavailableReason, type LauncherAgent, type LauncherMode, type LauncherPrefs } from './launcher-catalog';
+import { ROOM_ENGINES, roomEngineChoices } from './room-onboarding-model';
 
 /** Pure view model for the CLI management page (B2); shared with onboarding (B3). */
 
@@ -21,7 +22,7 @@ export type Tone = 'ok' | 'info' | 'warn' | 'bad' | 'muted';
 export const GROUP_LABELS: Record<CliGroup, string> = {
   ready: '已安装',
   attention: '需要处理',
-  missing: '未安装',
+  missing: '未检测到',
 };
 
 /** Found and startable → installed; found but broken (or the chosen file is gone) → needs attention. */
@@ -48,12 +49,16 @@ export function installStatus(tool: LocalToolSummary): StatusText {
       return { label: '已安装', tone: 'ok', detail: null };
     case 'chosen-missing':
       return { label: '所选程序不存在 · 需要修复', tone: 'bad', detail: tool.problemText ?? '你选择的程序已不存在。重新选择，或恢复自动查找。' };
+    case 'program-invalid':
+      return { label: '程序异常', tone: 'bad', detail: tool.problemText ?? '程序校验失败，请重新选择或复检。' };
+    case 'checking':
+      return { label: '正在检测…', tone: 'info', detail: null };
     case 'node-missing':
       return { label: '缺少 Node.js', tone: 'warn', detail: tool.problemText ?? '这个 CLI 需要 Node.js 才能启动。' };
     case 'launcher-unsupported':
       return { label: '无法启动', tone: 'bad', detail: tool.problemText ?? 'AhaStudio 无法直接启动这个程序。' };
     default:
-      return { label: '未安装', tone: 'muted', detail: null };
+      return { label: '未检测到', tone: 'muted', detail: null };
   }
 }
 
@@ -193,7 +198,7 @@ const AUTH_LABELS: Record<CliAuthState, { label: string; tone: Tone }> = {
 
 export function authView(tool: LocalToolSummary, auth: CliAuthCheck | null | undefined): AuthView {
   const base = { method: null, account: null, plan: null, providers: null, canCheck: false, manualNote: null };
-  if (!tool.path) return { ...base, state: 'not-installed', label: '未安装', tone: 'muted', detail: null };
+  if (!tool.path) return { ...base, state: 'not-installed', label: '未检测', tone: 'muted', detail: null };
   if (!auth || !auth.supported) {
     return { ...base, state: 'unsupported', label: '不支持检测', tone: 'muted', detail: auth?.unsupportedReason ?? null };
   }
@@ -390,7 +395,7 @@ export const FOUND_BY_LABELS: Record<string, string> = {
 };
 
 export function sourceText(tool: LocalToolSummary): string {
-  if (tool.source === 'chosen') return tool.path ? '你选择的程序' : '你选择的程序（文件已不存在）';
+  if (tool.source === 'chosen') return tool.problem === 'chosen-missing' ? '你选择的程序（文件已不存在）' : '你选择的程序';
   return tool.foundBy ? FOUND_BY_LABELS[tool.foundBy] ?? '自动找到' : '未找到';
 }
 
@@ -425,11 +430,21 @@ export interface CliRowModel {
   usage: UsageMode[];
 }
 
-export function cliRow(tool: LocalToolSummary, checks: LocalToolChecks | null | undefined): CliRowModel {
+export function cliRow(tool: LocalToolSummary, checks: LocalToolChecks | null | undefined, disabled: readonly string[] = []): CliRowModel {
+  if (tool.programId && tool.programId !== checks?.programId) checks = null;
+  const engine = ROOM_ENGINES.some(id => id === tool.id)
+    ? roomEngineChoices([tool], checks ? { [tool.id]: checks } : {}, disabled).engines.find(row => row.id === tool.id)
+    : undefined;
+  // The row renders the disabled badge separately, including for a broken selection.
+  const install: StatusText = engine && (engine.enabled || engine.reason) ? {
+    label: engine.reason ? '程序异常' : engine.ready ? '已就绪' : engine.status,
+    tone: engine.ready ? 'ok' : engine.reason ? 'bad' : engine.installed ? 'warn' : 'muted',
+    detail: engine.reason,
+  } : installStatus(tool);
   return {
     tool,
-    group: cliGroup(tool),
-    install: installStatus(tool),
+    group: engine?.reason ? 'attention' : cliGroup(tool),
+    install,
     version: versionText(tool, checks?.version),
     auth: authView(tool, checks?.auth),
     usage: usageModes(tool),

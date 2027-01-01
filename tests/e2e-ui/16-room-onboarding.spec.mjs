@@ -117,8 +117,8 @@ spec('16-room-setup', 'R3 fresh Profile, local login, live model, empty folder, 
   const native = dialogs(app);
   const empty = join(ctx.root, 'empty');
   mkdirSync(empty);
-  await page.locator('.ro-engines').waitFor();
-  assert.deepEqual(await page.locator('.ro-engine b').allTextContents(), ['Codex', 'Claude Code', 'Pi', 'OpenCode']);
+  await setup(page).getByText(/未检测到引擎/).waitFor();
+  assert.deepEqual(await page.locator('.ro-repair b').allTextContents(), ['Codex', 'Claude Code', 'Pi', 'OpenCode']);
   assert.equal(await button(page, '下一步').isEnabled(), false);
   await shot(page, 'unavailable');
   await resize(app, 540, 520);
@@ -173,6 +173,7 @@ spec('16-room-setup', 'R3 fresh Profile, local login, live model, empty folder, 
   await status(page, 'pending');
   const callsBeforePick = (await native.calls()).length;
   await pick(app, empty);
+  await button(page, '确认创建项目').click();
   const chat = page.locator('.room-center #chat');
   await chat.waitFor();
   await status(page, 'completed');
@@ -228,7 +229,8 @@ spec('16-room-ready', 'R3 ready shortcut, expired demo, skip and manual reentry,
   const first = await launch(ctx);
   const start = first.page;
   await start.locator('.ro-summary').getByText(/已就绪：Codex/).waitFor();
-  assert.equal(await start.locator('.ro-engines').count(), 0);
+  await start.locator('.ro-body .ro-status').waitFor({ state: 'detached' });
+  assert.deepEqual(await start.locator('.ro-engine b').allTextContents(), ['Codex', 'Claude Code', 'OpenCode', 'Pi']);
   await shot(start, 'ready');
   await next(start);
   await demo(start).waitFor();
@@ -269,6 +271,7 @@ spec('16-room-ready', 'R3 ready shortcut, expired demo, skip and manual reentry,
   assert.equal(refused.ok, false);
   assert.match(refused.error, /登录 Codex/);
   await pick(app, web);
+  await button(page, '确认创建项目').click();
   await page.locator('aside #chat #empty').waitFor();
   await waitFor('live web product', () => webVisible(app));
   await page.click('#options');
@@ -405,6 +408,7 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   await reopen(page);
   await next(page);
   await pick(app, unborn);
+  await button(page, '确认创建项目').click();
   await page.locator('.room-center #chat').waitFor();
   assert.deepEqual(readdirSync(unborn), ['.git']);
   const last = await snapshot(page);

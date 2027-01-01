@@ -3,8 +3,9 @@ import {
   roomDrivers,
   roomModelConfig,
   type RoomModel,
-  type RoomModelConfig,
 } from './room-models.js';
+import { roomMemberConfigs, type RoomMemberConfig, type RoomPermissionTier } from '../artifacts/room-config.js';
+import { roomPermission, snapshotRoomExecution, toLegacySessionPolicy, type AgentPermissionState } from '../orchestration/agent-permissions.js';
 import { engineFailure, requireRoomModel } from './room-engine-error.js';
 import { temporaryMaterials, type Material } from './room-materials.js';
 import { writeScopeKey, type WorkspaceWriteMutex } from '../agent-runtime/workspace-write-mutex.js';
@@ -35,7 +36,19 @@ export function acquireWriter(mutex: WorkspaceWriteMutex, root: string, id: stri
 }
 import { members, type Member } from './room-members.js';
 export { members };
+export function executionKey(model: RoomModel, permission: AgentPermissionState) {
+  return JSON.stringify([model.provider, model.model, model.effort, permission.permissionMode,
+    model.network && !permission.readOnly, permission.readOnly]);
+}
+export class RoomReplyUnconfirmed extends Error {
+  constructor(uncertain = false) {
+    super((uncertain ? '请求可能已写出' : '请求已写出') + '，本轮未完成，无法确认答复归属或内容。请先核对，勿重复发送。');
+  }
+}
+
 export type Thread = {
+  codexTurnKeys?: string[];
+  execution?: ReturnType<typeof snapshotRoomExecution> & { selection: string };
   id: string;
   scope: string;
   usage?: number;
@@ -45,13 +58,12 @@ export type Thread = {
   summary?: string;
 };
 export type RoomMeta = {
-  modelConfig?: RoomModelConfig;
+  memberConfigs: Record<string, RoomMemberConfig>;
   runMode?: 'auto' | 'confirm';
   guests: Member[];
   engine: string;
   speak: boolean;
   associate: boolean;
-  approval: 'auto' | 'confirm';
   threads: Record<string, Thread>;
 };
 export type Assignment = { member: string; question: string };
@@ -277,7 +289,7 @@ export class RoomHistory {
       engine: 'text',
       speak: false,
       associate: true,
-      approval: 'auto',
+      memberConfigs: { main: { permission: 'auto' } },
       threads: {},
     };
     try {
@@ -286,12 +298,26 @@ export class RoomHistory {
       const data = { ...defaults, ...raw };
       if (!Array.isArray(data.guests) || !data.threads || typeof data.threads !== 'object' || Array.isArray(data.threads))
         throw Error('讨论设置格式异常');
-      if (data.modelConfig !== undefined) data.modelConfig = roomModelConfig.parse(data.modelConfig);
+      const configs = roomMemberConfigs.parse(data.memberConfigs);
+      const main = configs.main ?? {};
+      if (!main.modelConfig && data.modelConfig !== undefined) main.modelConfig = roomModelConfig.parse(data.modelConfig);
+      main.permission ??= 'auto';
+      configs.main = main;
+      for (const [id, config] of Object.entries(configs)) if (id !== 'main') delete config.permission;
+      data.memberConfigs = configs;
+      delete data.modelConfig;
+      delete data.approval;
       return data;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return defaults;
       throw Error('讨论设置读取失败');
     }
+  }
+  async initializeMain(config: RoomMemberConfig) {
+    if (await this.exists()) return;
+    const meta = await this.metadata();
+    meta.memberConfigs.main = { permission: 'auto', ...config };
+    await this.persist(meta);
   }
   persist(meta: RoomMeta) {
     const json = JSON.stringify(meta);
@@ -317,7 +343,7 @@ export class RoomHistory {
 export async function roomTurn(
   agents: Pick<
     AgentSessionManager,
-    'createReady' | 'send' | 'getTimeline' | 'close' | 'interrupt' | 'sessionBusy' | 'roomNeedsInput'
+    'createReady' | 'send' | 'getTimeline' | 'roomAnswer' | 'close' | 'interrupt' | 'sessionBusy' | 'roomNeedsInput' | 'roomExecution'
   >,
   root: string,
   target: string,
@@ -334,8 +360,10 @@ export async function roomTurn(
     coordinator?: { id: string; dispatch?: boolean; system?: boolean };
     delivery?: (result: import('../orchestration/agent-session-driver.js').TurnDelivery) => void;
     snapshot?: (key: string, version: string) => void;
-    model?: RoomModel;
+    model?: RoomModel & { contextId?: string };
+    permission?: RoomPermissionTier;
     modelCurrent?: () => boolean;
+    history?: (rows: Message[]) => Message[];
     demo?: boolean;
     unknown?: () => void;
     accepted?: () => void;
@@ -361,24 +389,36 @@ export async function roomTurn(
   requireRoomModel(selected, options.demo);
   roomModelConfig.parse({ mode: 'custom', cliId: provider, model, effort });
   if (options.demo && provider !== 'codex') throw Error('演示房仅允许 Codex 离线只读沙箱');
-  const writable = target === 'main' && !options.demo && provider !== 'opencode' && !readOnly();
+  const writable = target === 'main' && !options.demo && provider !== 'opencode' && !selected.readOnly && !readOnly();
   const coordinator = options.coordinator;
   if (coordinator && !writable) throw Error('当前讨论室只读，无法派发。');
   const policy =
     writable && !coordinator?.dispatch
       ? 'workspace-write'
       : 'read-only';
+  const permission = roomPermission(provider, target, options.permission, policy === 'read-only');
+  const sessionPolicy = toLegacySessionPolicy(permission.permissionMode, permission.readOnly);
+  const network = selected.network && !permission.readOnly;
   let materialFiles: Awaited<ReturnType<typeof temporaryMaterials>> | undefined;
   let imageFile: Awaited<ReturnType<typeof temporaryCrop>> | undefined;
-  const lease = options.pool?.lease(
-    target,
-    JSON.stringify([root, coordinator ? 'coordinator' : policy, options.scope, options.associate, provider, model ?? '', effort ?? '']),
-  );
+  // Older scope strings encoded intent alone. Never rejoin an unverified legacy thread.
+  const scopeFor = (access: AgentPermissionState, online: boolean) =>
+    JSON.stringify([root, coordinator ? 'coordinator' : policy, options.scope, options.associate, provider,
+      model ?? '', effort ?? '', 'confirmed-v1', access.permissionMode, online, access.readOnly]);
+  const scope = scopeFor(permission, network);
+  const lease = options.pool?.lease(target, scope);
   let retained = false;
-  const session =
-    lease?.session ??
-    (await agents.createReady({
-      roomThread: lease?.prior?.id || undefined,
+  // A legacy thread without its receipt history cannot disambiguate a
+  // replay after resume. Keep the local conversation but use a new thread.
+  const priorKeys = lease?.prior?.codexTurnKeys;
+  if (provider === 'codex' && lease?.prior?.id &&
+      (!Array.isArray(priorKeys) || !priorKeys.length || priorKeys.length >= 4096 ||
+        !priorKeys.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)))) lease.discard();
+  let roomTurnKeys = provider === 'codex' ? lease?.prior?.codexTurnKeys ?? [] : undefined;
+  const create = (roomThread?: string) => agents.createReady({
+      roomTurnKeys,
+      roomThread,
+      roomContextId: selected.contextId,
       ...(coordinator ? {
         workstreamId: coordinator.id, sessionRole: 'orchestrator' as const,
         roomCoordinator: coordinator.dispatch ? 'dispatch' as const : 'direct' as const,
@@ -387,14 +427,33 @@ export async function roomTurn(
       provider,
       model,
       effort,
-      policy,
+      policy: sessionPolicy,
+      permission,
+      roomMember: target,
       roomPolicy: policy,
       roomRoot: guard.roomRoot,
       roomDemo: options.demo,
       roomSnapshot: options.snapshot,
-      network: selected.network && policy === 'workspace-write',
+      network,
       title: '产物讨论 · ' + role.name,
-    }).catch((e) => { throw engineFailure(provider, e, true) ?? e; }));
+    }).catch((e) => { throw engineFailure(provider, e, true) ?? e; });
+  let session = lease?.session ?? await create(lease?.prior?.id || undefined);
+  const actual = () => agents.roomExecution
+    ? agents.roomExecution(session.id) ?? snapshotRoomExecution({ ...session, effectivePermission: null })
+    : snapshotRoomExecution(session);
+  let opened = actual();
+  // Claude can reject a previously accepted mode during the new handshake. Do not
+  // submit a prompt into that resumed context, even if the original selection matches.
+  if ((lease?.session || lease?.prior?.id) && (!opened.confirmed || scopeFor(opened.permission, opened.network) !== scope)) {
+    lease.discard();
+    await options.pool!.retire(session);
+    signal.throwIfAborted();
+    await guard();
+    if (!owns() || !modelCurrent()) throw Error('会话权限已变化，请重新发送');
+    if (roomTurnKeys) roomTurnKeys = [];
+    session = await create();
+    opened = actual();
+  }
   if (policy === 'workspace-write') writers.add(session.id);
   options.started?.(session.id);
   let dispatched = false;
@@ -411,12 +470,14 @@ export async function roomTurn(
     signal.throwIfAborted();
     if (
       (session.provider && session.provider !== provider) ||
-      session.policy !== policy ||
+      session.policy !== sessionPolicy ||
+      (session.permission.permissionMode && session.permission.permissionMode !== permission.permissionMode) ||
       session.permission.readOnly !== (policy === 'read-only')
     )
       throw Error('会话权限不匹配');
     const latest = rows.at(-1)!;
-    const context = rows.slice(-9, -1).map((r) => [r.name, r.text.slice(0, 1600)]);
+    const prior = options.history?.(rows.slice(-9, -1)) ?? [];
+    const context = prior.map((r) => [r.name, r.text.slice(0, 1600)]);
     const evidence =
       options.associate === false && latest.packet ? { ...latest.packet, excerpts: [] } : latest.packet;
     const crop = storedCrop(evidence);
@@ -488,8 +549,9 @@ export async function roomTurn(
         : text + attachments.map((a) => '\n[Attached image saved at: ' + a.path + ']').join(''),
       model,
       effort,
-      policy,
-      network: selected.network && policy === 'workspace-write',
+      policy: sessionPolicy,
+      permission,
+      network,
       attachments: selected.images ? attachments : [],
       // This last permission check must return false to let the session manager
       // settle the write lease. Report a lost program only after that refusal.
@@ -514,6 +576,8 @@ export async function roomTurn(
     if (res.status === 'not_accepted') dispatched = false;
     if (res.status !== 'accepted') {
       const reason = 'reason' in res ? res.reason : '';
+      if (provider === 'codex' && res.status === 'unknown_acceptance' && !engineFailure(provider, reason))
+        throw new RoomReplyUnconfirmed(!reason.includes('请求已写出'));
       throw dispatchError ?? engineFailure(provider, reason) ?? Error('讨论请求未被接受' + (reason ? ' · ' + reason : ''));
     }
     do {
@@ -522,10 +586,14 @@ export async function roomTurn(
       if (agents.roomNeedsInput?.(session.id)) throw Error(ROOM_INPUT_REQUIRED);
     } while (agents.sessionBusy(session.id));
     const turn = agents.getTimeline(session.id)?.turns.at(-1);
-    const answer = turn?.items
+    // The driver resolves withdrawals and message phases. Never reconstruct
+    // a final response from progress updates in a confirmed Codex room.
+    const answer = provider === 'codex' && agents.roomAnswer
+      ? turn?.dispatchId && agents.roomAnswer(session.id, turn.dispatchId)
+      : turn?.items
       .flatMap((i) => (i.kind === 'message' && i.role === 'assistant' ? [i.text] : []))
       .join('\n');
-    if (!answer || turn?.status !== 'completed') {
+    if (!answer?.trim() || turn?.status !== 'completed') {
       if (turn?.status === 'failed') {
         const failure = engineFailure(provider, turn.error) ?? engineFailure(provider, turn.stopReason);
         if (failure) throw failure;
@@ -535,15 +603,25 @@ export async function roomTurn(
           if (issue) throw issue;
         }
       }
+      if (provider === 'codex') throw new RoomReplyUnconfirmed();
       throw Error('本轮未完成，请检查会话授权或重试');
     }
-    if (lease)
+    if (lease) {
+      const landed = actual();
+      const landedScope = scopeFor(landed.permission, landed.network);
+      const stable = opened.confirmed && landed.confirmed &&
+        scopeFor(opened.permission, opened.network) === landedScope;
       retained = await lease.finish(session, turn.usage, answer, signal, [
-        ...rows.slice(-4).map((r) => r.name + ' · ' + r.text.slice(0, 400)),
+        ...[...prior.slice(-3), latest].map((r) => r.name + ' · ' + r.text.slice(0, 400)),
         ...(latest.packet ? [latest.packet.label + ' · ' + latest.packet.snapshotId] : []),
-      ]);
+      ], {
+        scope: landedScope, stable, codexTurnKeys: roomTurnKeys,
+        execution: { ...landed, selection: executionKey(selected, permission) },
+      });
+    }
     return answer.slice(0, 16000);
   } catch (e) {
+    if (provider === 'codex' && dispatched) lease?.discard();
     markUnknown();
     guard.roomRoot?.invalidated.throwIfAborted();
     throw e;

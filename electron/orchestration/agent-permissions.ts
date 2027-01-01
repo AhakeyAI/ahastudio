@@ -34,6 +34,15 @@ export interface AgentPermissionState {
   readOnly: boolean;
 }
 
+/** A room may narrow a person's choice. A provider without native review must never gain auto-approval for commands. */
+export function roomPermission(
+  provider: string, member: string, tier: 'ask' | 'auto' | 'full-access' = 'auto', restricted = false,
+): AgentPermissionState {
+  if (restricted || member !== 'main' || !['codex', 'claude', 'pi'].includes(provider))
+    return { permissionMode: 'ask', readOnly: true };
+  return { permissionMode: provider === 'pi' && tier === 'auto' ? 'accept-edits' : tier, readOnly: false };
+}
+
 export interface EffectivePermissionState {
   /** What the person (or the stored session) asked for. */
   requested: AgentPermissionState;
@@ -1007,6 +1016,20 @@ export function snapshotRunningPermission(input: {
   }
   const tier = tierForState(permission);
   return { policy: legacyPolicyForTier(tier), network: input.network === true && !permission.readOnly, permission };
+}
+
+// Room threads are resumable only after a driver has acknowledged this selection.
+// A preference, a pending transition and a missing report are not execution evidence.
+export function snapshotRoomExecution(info: Parameters<typeof snapshotRunningPermission>[0]) {
+  const report = info.effectivePermission;
+  const requested = permissionStateFrom(info);
+  const confirmed = !!report && !report.pendingNextTurn && samePermissionState(report.requested, requested)
+    && typeof info.network === 'boolean';
+  const { permission, network } = confirmed ? snapshotRunningPermission(info) : {
+    permission: { permissionMode: 'ask' as const, readOnly: requested.readOnly || !!report?.effective.readOnly },
+    network: false,
+  };
+  return { permission, network, confirmed };
 }
 
 export function sameCeiling(a: PermissionCeiling | null | undefined, b: PermissionCeiling | null | undefined): boolean {

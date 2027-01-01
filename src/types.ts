@@ -194,7 +194,7 @@ export interface LocalCliInfo {
 
 // Mirrors LocalToolSummary in electron/ipc/local-tools.ts.
 export type LocalToolSource = 'auto' | 'chosen';
-export type LocalToolProblem = 'not-found' | 'chosen-missing' | 'node-missing' | 'launcher-unsupported';
+export type LocalToolProblem = 'not-found' | 'chosen-missing' | 'node-missing' | 'launcher-unsupported' | 'program-invalid' | 'checking';
 
 export interface LocalToolUse {
   ok: boolean;
@@ -207,6 +207,8 @@ export interface LocalToolSummary {
   label: string;
   command: string;
   path: string | null;
+  attemptedPath?: string;
+  programId?: string;
   source: LocalToolSource;
   chosenPath: string | null;
   foundBy: 'path' | 'known-location' | 'chosen' | null;
@@ -263,6 +265,7 @@ export interface CliAuthCheck {
 
 export interface LocalToolChecks {
   id: string;
+  programId?: string;
   version: CliVersionCheck;
   auth: CliAuthCheck | null;
 }
@@ -648,7 +651,8 @@ export interface AgentSessionsApi {
   /** Which CLIs each role of the model settings may use. */
   harnesses?: () => AgentSessionResult<{ harnesses: AgentHarness[] }>;
   /** A CLI's models without opening a conversation. */
-  providerModels?: (opts: { provider: AgentDriverId }) => AgentSessionResult<ProviderModels>;
+  onRoomCatalogInvalidated?: (cb: () => void) => () => void;
+  providerModels?: (opts: { provider: CatalogSource; discover?: boolean; refresh?: boolean; scope?: ModelCatalogScope; waitForRefresh?: boolean }) => AgentSessionResult<ProviderModels>;
   /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
   handoff?: (opts: { id: string }) => AgentSessionResult<{ ptyId: string; cliId: AgentDriverId; cwd: string }>;
   /** Takes a handed-off session back once its terminal has exited. */
@@ -998,7 +1002,8 @@ export interface VibeMeetApi {
     sources(input:{cwd:string;platform:'desktop'|'ios'|'android'}):ArtReply<{sources:{entry:string;name:string}[]}>;
     roomDirectory(input: DirectoryCommand): ArtReply<{projects: RoomProject[]}>;
     parkRoom(input: {instanceId: string}): ArtReply<{keep: boolean}>;
-    enterRoom(input: {instanceId: string; preferredCli: string|null; selection: RoomSelection}): ArtReply<{projects: RoomProject[]; address: RoomAddress}>;
+    roomDefaults(input: {preferredCli: string|null; disabledClis: string[]}): ArtReply<{model: import('../electron/artifacts/room-model-state').RoomModel; checking: boolean; locked: string[]}>;
+    enterRoom(input: {instanceId: string; disabledClis?: string[]; preferredCli: string|null; selection: RoomSelection}): ArtReply<{projects: RoomProject[]; address: RoomAddress}>;
     leaveRooms():ArtReply;
     closeRooms():ArtReply<{}>;
     roomDemo(input:{}):ArtReply<ArtifactResult>;
@@ -1006,7 +1011,7 @@ export interface VibeMeetApi {
     roomArchive(input:{workstreamId:string;roomId:string;snapshotId?:string;path?:string}):ArtReply<{versions:{id:string;label:string}[];rows:{name:string;text:string}[];files:string[];content?:string;truncated?:boolean}>;
     roomRelocate(input:{workstreamId:string}):ArtReply<{workstream?:Workstream}>;
     roomCrop(input:{instanceId:string;preferredCli:string|null;token:string;role?:'设计'|'开发'}):ArtReply<{}>;
-    roomAction(input:{instanceId:string;op:string;value?:unknown}|{op:'preferredCli';value:string|null}):ArtReply<{unchanged?:boolean}>;
+    roomAction(input:{instanceId:string;op:string;value?:unknown}|{op:'preferredCli';value:string|null;disabledClis?:string[]}):ArtReply<{unchanged?:boolean}>;
     roomSide(input:{instanceId:string;side:string;selecting:boolean}):ArtReply<{}>;
     onRoom(cb:(event:{instanceId:string;state:import('./components/artifacts/room-model').RoomEvent})=>void):()=>void;
     centered(input:{cwd:string}):ArtReply<ArtifactResult>;
@@ -1077,6 +1082,7 @@ export interface VibeMeetApi {
 
   /** Where each local CLI / runtime is and what it can be used for; the person may choose a program. */
   localTools?: {
+    scanClis: () => Promise<{ ok: true } | LocalToolsFail>;
     list: () => Promise<LocalToolsResult>;
     refresh: (ids?: string[]) => Promise<LocalToolsResult>;
     choose: (id: string) => Promise<({ ok: true; canceled: boolean; tools: LocalToolSummary[] }) | { ok: false; error: string }>;
@@ -1623,7 +1629,17 @@ export interface AgentHarness {
   readOnly: boolean;
 }
 
+export type CatalogSource = AgentDriverId | 'qoder' | 'kimi' | 'gemini' | 'qwen';
+export type ModelCatalogScope = { onboarding: true } | { instanceId: string } | { workstreamId: string } | { pickedFolder: string };
 export interface ProviderModels {
+  scopeKey?: string;
+  programId?: string;
+  authVersion?: number | null;
+  available?: boolean;
+  fetchedAt?: number;
+  pending?: boolean;
+  stale?: boolean;
+  notice?: string;
   models: CodexModelOption[];
   /** Known model ids while the CLI has not reported its own list. */
   suggestions: string[];

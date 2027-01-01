@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { openRoomInfo } from './support/room-info.mjs';
 import { initProfile } from './support/profile.mjs';
 
 // Inject only the provider side. Admissions, MCP requests, locks, snapshots,
@@ -144,19 +145,14 @@ async function exercise(t, ctx, scenario) {
   const events = () => existsSync(join(ctx.root,'events')) ? readFileSync(join(ctx.root,'events'),'utf8') : '';
   const until = (text, fn) => waitFor(text, fn, {timeoutMs: 16000});
   const shot = async name => {
-    const dir = process.env.AHA_ROOM_SHOTS;
+    const dir = process.env.AHA_ROOM_SHOTS ||
+      (['permission', 'ask-rollup', 'agent-task', 'git-approval'].includes(name) && process.env.AHA_R10_IMAGES);
     if (dir) {mkdirSync(dir,{recursive:true});await page.screenshot({path:join(dir,'17-'+name+'.png')});}
   };
   const info=page.locator('#info');
   const open=async name=>{
     if (!await info.isVisible()) await page.click('#infoToggle');
-    const tab=info.locator('.wrp-tabs button[aria-pressed]',{hasText:name});
-    if (await tab.count()) await tab.click();
-    else {
-      await info.getByLabel('打开面板',{exact:true}).click();
-      await page.locator('.room-launcher').getByText(name,{exact:true}).click();
-    }
-    await info.locator('.wrp-tabs button[aria-pressed=true]',{hasText:name}).waitFor();
+    await openRoomInfo(info, name);
   };
   const ask=async text=>{
     if (!await page.locator('#question').isVisible()) await page.click('#chatToggle');
@@ -180,7 +176,14 @@ async function exercise(t, ctx, scenario) {
     });
     await native.nextOpenDialog({filePaths:[cwd]});
     await page.getByRole('button',{name:'新建项目'}).click();
+    // Request human review explicitly. The R9 default auto-reviews this synthetic command.
+    await page.locator('.rc-initial .room-config-trigger[data-provider=codex]').click();
+    await page.locator('.rc-permission').click();
+    await page.locator('[data-tier=ask]').click();
+    await page.getByRole('button',{name:'应用',exact:true}).click();
+    await page.getByRole('button', { name: '确认创建项目', exact: true }).click();
     await page.locator('#chat #empty').waitFor();
+    await page.locator('#composeBar .room-config-trigger[data-permission=ask]').waitFor();
     await electronApp.evaluate(({BrowserWindow})=>{
       const host=BrowserWindow.getAllWindows()[0].artifactTestHost;
       host.captures=[];
@@ -220,11 +223,16 @@ spec('17-room-coordination','R6a plans, serial shared writers, empty room, nativ
     await until('first starts',()=>events().includes('begin first'));
     await until('two admissions',()=>events().match(/SpawnAgent 200/g)?.length===2);
     assert.doesNotMatch(events(), /begin second/);
-    await open('代理');
-    await info.locator('.wrp-tabs .room-dot').waitFor();
+    await open('助理');
+    await info.locator('.room-secondary [data-entry=agents] .room-dot').waitFor();
+    await info.locator('.room-slots [data-entry=tasks] .room-dot').waitFor();
+    assert.equal(await info.locator('.room-slots [data-entry=tasks] .room-count').innerText(), '2');
+    assert.equal(await info.locator('.room-secondary [data-entry=list] .room-count').innerText(), '2');
+    assert.equal(await info.locator('.room-secondary [data-entry=list] .room-dot').count(), 0);
     await shot('permission');
     await info.locator('.ws-agent-actions .is-approve').first().click();
     await until('permission accepted',()=>events().includes('permission accept'));
+    await info.locator('.room-secondary [data-entry=agents] .room-count',{hasText:/^1$/}).waitFor();
     const first=info.locator('.ws-agent-title',{hasText:'first'});
     await first.click();
     await page.locator('aside #info').waitFor();
@@ -234,16 +242,17 @@ spec('17-room-coordination','R6a plans, serial shared writers, empty room, nativ
     await page.locator('#stage .ws-board-ref-btn',{hasText:'TASK-1'}).first().click();
     await info.locator('.ws-task-detail').waitFor();
     await shot('agent-task');
-    await open('代理');
+    await open('助理');
     await page.getByLabel('关闭 @first',{exact:true}).click();
     await page.locator('.room-center #info').waitFor();
     writeFileSync(join(ctx.root,'release'),'');
     await until('second starts',()=>events().includes('begin second'));
     assert.ok(events().indexOf('end first') < events().indexOf('begin second'));
     await text('交付 first');
+    await until('dock attached after promotion', async () => (await view())?.dock);
     const before=await view();
     assert.equal(before.visible,true);
-    await open('代理');
+    await open('助理');
     await info.locator('.ws-agent-title',{hasText:'second'}).click();
     await until('native view hidden',async()=> (await view())?.visible===false);
     const hidden=await view();
@@ -278,6 +287,19 @@ spec('17-room-coordination','R6a plans, serial shared writers, empty room, nativ
     await ask('R6_ASK');
     await page.locator('.ws-ask').waitFor();
     await page.locator('#infoToggle .room-dot').waitFor();
+    await open('清单');
+    await info.locator('[data-entry=list] .room-dot').waitFor();
+    await info.locator('[data-entry=tasks] .room-dot').waitFor();
+    const more = info.getByLabel('更多栏目');
+    await more.click();
+    await info.locator('.room-catalog [data-entry=settings]').press('Alt+2');
+    await info.locator('.room-slots [data-entry=settings]').waitFor();
+    await info.locator('[aria-label=更多栏目] .room-dot').waitFor();
+    await shot('ask-rollup');
+    await more.press('Alt+Backspace');
+    await info.locator('.room-slots [data-entry=tasks]').waitFor();
+    assert.equal(await info.locator('[aria-label=更多栏目] .room-dot').count(),0);
+    await page.click('#chatToggle');
     await page.locator('.answer',{hasText:'继续独立工作'}).waitFor();
     await shot('ask');
     await page.locator('.ws-ask').getByText('蓝色').click();
@@ -294,8 +316,9 @@ spec('17-room-coordination','R6a plans, serial shared writers, empty room, nativ
     await shot('completed');
   }));
 
-spec('17-room-git','R6a Git worktrees stay independent until person-approved delivery and clean finalize',
-  (t,ctx)=>exercise(t,ctx,async({cwd,page,open,ask,view,text,until,events,shot,info,project,native})=>{
+for (const unconfirmed of [false, true]) spec('17-room-git' + (unconfirmed ? '-offline' : ''),
+  'R6a Git worktrees stay independent until person-approved delivery and clean finalize ' + (unconfirmed ? '(offline)' : '(confirmed)'),
+  (t,ctx)=>exercise(t,ctx,async({cwd,page,open,ask,view,text,until,events,shot,info,project,native,electronApp})=>{
     await git(ctx,['init','-q','-b','preview'],cwd);
     await git(ctx,['config','user.name','Fixture'],cwd);
     await git(ctx,['config','user.email','fixture@example.invalid'],cwd);
@@ -303,8 +326,17 @@ spec('17-room-git','R6a Git worktrees stay independent until person-approved del
     await git(ctx,['add','index.html'],cwd);
     await git(ctx,['commit','-qm','fixture'],cwd);
     const start=await git(ctx,['rev-parse','HEAD'],cwd);
+    // R9 confirmed writers supply the real ceiling. Also exercise the original
+    // offline denial with an unconfirmed driver report, without changing Git or policy code.
+    if (unconfirmed) await electronApp.evaluate(() => {
+      const load = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json');
+      const proto = load('./dist-electron/workstream/workstream-session-sync.js').WorkstreamSessionSync.prototype;
+      const report = proto.onRoomTurn;
+      proto.onRoomTurn = function (info) { return report.call(this, { ...info, effectivePermission: null }); };
+    });
     await project();
     await text('主目录原文');
+    await page.waitForFunction(() => window.roomRuntime?.enabled);
     const before=await view();
     const policy=await page.evaluate(async()=>{
       const api=window.vibeMeet.workstream;
@@ -322,17 +354,23 @@ spec('17-room-git','R6a Git worktrees stay independent until person-approved del
     t.diagnostic('before '+ JSON.stringify(before) + ' and both workers active ' + JSON.stringify(await view()));
     writeFileSync(join(ctx.root,'parallel'),'');
     await until('review two isolated commits',()=>events().match(/GitCommit 200/g)?.length===2);
-    await open('任务');
+    await page.locator('.room-pending-git button',{hasText:'查看代理'}).click();
+    await info.locator('.room-secondary [data-entry=agents][aria-pressed=true]').waitFor();
+    await open('清单');
     await info.getByText('交付 alpha',{exact:true}).first().click();
     await info.locator('.ws-task-detail .ws-wt-actions button',{hasText:'查看变更'}).first().click();
     const selected=await info.locator('.wrp-git-target-label').getAttribute('title');
     assert.equal(selected,events().match(/begin alpha (.+)/)[1]);
+    if (!unconfirmed) await checkWorktreeRefresh(t, ctx, page, info, cwd, selected);
     await info.getByText('index.html',{exact:true}).first().click();
     await info.getByText(/交付 alpha/).first().waitFor();
     await shot('git-diff');
     t.diagnostic('worktree review ' + selected);
     await info.locator('.wrp-git-target-back').click();
-    await open('工作树');
+    await info.locator('.wrp-change-list').getByText(/工作区干净/).waitFor();
+    assert.equal(await info.locator('.wrp-git-target-label').count(), 0);
+    await page.locator('.room-pending-git button',{hasText:'待审批'}).click();
+    await info.locator('.room-secondary [data-entry=worktrees][aria-pressed=true]').waitFor();
     const approve=info.locator('.gdb-approval-card .is-primary');
     await approve.first().waitFor();
     await shot('git-approval');
@@ -359,7 +397,10 @@ spec('17-room-git','R6a Git worktrees stay independent until person-approved del
     writeFileSync(join(ctx.root,'finalize'),'');
     await text('交付 alpha');
     await until('finalized',()=>events().includes('FINAL true'));
-    assert.match(events(),/GitPush 403 .*network permission is off/);
+    if (unconfirmed) assert.match(events(),/GitPush 403 .*network permission is off/);
+    else assert.match(events(),/GitPush 409 .*remote_unconfirmed/);
+    assert.equal(await git(ctx,['remote'],cwd),'');
+    assert.doesNotMatch(events(), /GitPush 200/);
     const tip=await git(ctx,['rev-parse','HEAD'],cwd);
     assert.notEqual(start,tip);
     assert.ok(events().includes('FINAL true '+tip));
@@ -373,7 +414,8 @@ spec('17-room-git','R6a Git worktrees stay independent until person-approved del
       const snapshot=(await window.vibeMeet.workstream.snapshot()).snapshot;
       return snapshot.workstreams.find(w=>w.id===snapshot.activeWorkstreamId).autonomy.memberCeiling;
     });
-    assert.equal(ceiling.network,false);
+    assert.equal(ceiling.network,!unconfirmed);
+    assert.deepEqual(ceiling.permission,{permissionMode:'ask',readOnly:false});
     t.diagnostic(JSON.stringify({dialogs,ceiling}));
     await native.assertClean();
     await page.getByText(/主目录有未提交/).first().waitFor({state:'detached'});
@@ -398,6 +440,7 @@ spec('17-room-handover','R6a historical preview holds queued worker, active work
     assert.deepEqual(direct.map(row=>[row[1], row[4]]),[['pre-turn','workspace_write_locked'],['post-turn','workspace_write_locked']]);
     assert.notEqual(direct[0][3],direct[1][3]);
     const frozen=direct[0][3];
+    await until('version synchronized after write', async () => await version.getAttribute('data-version') === direct[1][3]);
     assert.equal(await version.getAttribute('data-version'),direct[1][3]);
     assert.match(frozen,/^[0-9a-f]{64}$/);
     const ensure=()=>page.evaluate(async()=>{
@@ -419,7 +462,7 @@ spec('17-room-handover','R6a historical preview holds queued worker, active work
     await picker.waitFor({state:'hidden'});
     await page.getByText('确认并启动').click();
     await until('waiting on user',()=>events().includes('begin first'));
-    await open('代理');
+    await open('助理');
     await info.locator('.ws-agent-actions .is-approve').first().click();
     await until('permission',()=>events().includes('permission accept'));
     await page.click('#chatToggle');
@@ -466,18 +509,17 @@ spec('17-room-opencode','R6a OpenCode blocks mutations and retains reports until
     await project();
     await ask('R6_PLAN');
     await page.getByText('确认并启动').click();
-    await open('代理');
+    await open('助理');
     await info.locator('.ws-agent-actions .is-approve').first().click();
     await until('permission',()=>events().includes('permission accept'));
     await page.click('#chatToggle');
     const select = async cli => {
       await page.waitForFunction(()=>window.roomRuntime?.busy===false);
-      await page.click('#options');
-      await page.getByLabel('模型配置').selectOption('custom');
-      await page.getByLabel('讨论室 CLI',{exact:true}).selectOption(cli);
-      await page.getByRole('button',{name:'应用模型设置'}).click();
+      await page.locator('#composeBar .room-config-trigger').click();
+      await page.locator('.rc-engines [data-engine="'+cli+'"]').click();
+      await page.getByRole('button',{name:'应用',exact:true}).click();
+      await page.locator('.room-config-menu').waitFor({state:'hidden'});
       await page.waitForFunction(id=>window.roomRuntime?.provider===id,cli);
-      await page.keyboard.press('Escape');
     };
     await select('opencode');
     const current=await page.evaluate(async()=>{
@@ -509,7 +551,7 @@ spec('17-room-detached','R6a directory loss stops live writer and fences queue u
     await ask('R6_PLAN');
     await page.getByText('确认并启动').click();
     await until('two admissions',()=>events().match(/SpawnAgent 200/g)?.length===2);
-    await open('代理');
+    await open('助理');
     await info.locator('.ws-agent-actions .is-approve').first().click();
     await until('permission',()=>events().includes('permission accept'));
     await page.click('#chatToggle');
@@ -541,7 +583,7 @@ spec('17-room-detached','R6a directory loss stops live writer and fences queue u
     await resume.click();
     await page.waitForFunction(()=>window.roomRuntime?.enabled);
     t.diagnostic('rebound '+JSON.stringify(await workers()));
-    await open('代理');
+    await open('助理');
     await shot('review-unknown');
     assert.doesNotMatch(events(),/end first|begin second/);
     await info.getByText('Acknowledge',{exact:true}).click();
@@ -552,6 +594,7 @@ spec('17-room-detached','R6a directory loss stops live writer and fences queue u
     await page.getByRole('button',{name:'体验只读演示房'}).click();
     await page.getByText('只读演示房 · 潮汐音乐节 · 选票',{exact:true}).waitFor();
     await page.locator('#chat #empty').waitFor();
+    await page.locator('#composeBar .room-config-trigger[data-permission=read-only]').waitFor();
     await ask('核对演示只读');
     await until('demo no mcp',()=>events().includes('readOnly mcp=false 核对演示只读'));
     await page.locator('.answer',{hasText:'参谋意见'}).first().waitFor();
@@ -576,7 +619,7 @@ for (const owner of ['child', 'external']) {
         await ask('R6_PLAN');
         await page.getByText('确认并启动').click();
         await until('first started', () => events().includes('begin first'));
-        await open('代理');
+        await open('助理');
         await info.locator('.ws-agent-actions .is-approve').first().click();
         await until('first approved', () => events().includes('permission accept'));
         await page.click('#chatToggle');
@@ -716,7 +759,7 @@ spec('17-room-owner', 'R7 same file task approvals, independent discussion, dela
       await ask('R6_PLAN');
       await page.getByText('确认并启动').click();
       await until('both workers admitted', () => events().match(/SpawnAgent 200/g)?.length === 2);
-      await open('代理');
+      await open('助理');
       await info.locator('.ws-agent-actions .is-approve').first().waitFor();
       await pick("宽屏展开");
       const a = await snapshot(), permission = a.permissionRequests[0];
@@ -752,7 +795,7 @@ spec('17-room-owner', 'R7 same file task approvals, independent discussion, dela
       await enter('项目讨论室');
       await page.locator('.room-agent-tab[data-active=true]').waitFor();
       await pick('关闭 @first');
-      await open('代理');
+      await open('助理');
       await info.locator('.ws-agent-actions .is-approve').first().click();
       await until('first still accepts permission after tab close', () => events().includes('permission accept'));
       await show();
@@ -804,7 +847,7 @@ spec('17-room-deleted-owner', 'R7 deleting the author room preserves pending wor
     await ask('R6_PLAN');
     await page.getByText('确认并启动').click();
     await until('both jobs admitted', () => events().match(/SpawnAgent 200/g)?.length === 2);
-    await open('代理');
+    await open('助理');
     await info.locator('.ws-agent-actions .is-approve').first().waitFor();
     const snapshot = () => page.evaluate(async () => (await window.vibeMeet.workstream.snapshot()).snapshot);
     const {roomId, permissionRequests:[{workstreamId, agentId, id}]} = await snapshot();
@@ -822,6 +865,7 @@ spec('17-room-deleted-owner', 'R7 deleting the author room preserves pending wor
     await page.locator('.roomItem', {hasText:'项目讨论室'}).waitFor({state:'detached'});
     await ask('删除后另室独立讨论');
     await page.locator('.answer',{hasText:'参谋意见'}).waitFor();
+    await page.waitForFunction(() => window.roomRuntime?.busy === false && !document.querySelector('.job .receipt'));
     assert.deepEqual((await snapshot()).permissionRequests, []);
     assert.doesNotMatch(events(), /permission accept|begin second|WORKBENCH WAKE/);
     await shot('deleted-owner');
@@ -855,3 +899,46 @@ spec('17-room-deleted-owner', 'R7 deleting the author room preserves pending wor
     assert.ok(!existsSync(history));
     await shot('deleted-owner-back');
   }));
+
+// A pending task targets its own worktree. The two navigation counts still describe the project root.
+async function checkWorktreeRefresh(t, ctx, page, info, cwd, selected) {
+  const list = info.locator('.wrp-change-list');
+  await list.getByText('index.html', { exact: true }).waitFor();
+  const original = await list.elementHandle();
+  const extra = join(selected, 'background.txt');
+  await page.evaluate(() => {
+    window.worktreeFocusEvents = [];
+    for (const type of ['blur', 'focus']) window.addEventListener(type, () => window.worktreeFocusEvents.push(type));
+  });
+  for (const step of ['add', 'remove']) {
+    await info.getByLabel('更多栏目').click();
+    const menu = info.locator('.room-catalog');
+    await menu.waitFor();
+    if (step === 'add') writeFileSync(extra, 'temporary file');
+    else renameSync(extra, join(ctx.root, 'removed.txt'));
+    await info.locator('.room-slots [data-entry=version]').click();
+    await menu.waitFor({ state: 'detached' });
+    await list.getByText('background.txt', { exact: true }).waitFor({ state: step === 'add' ? 'visible' : 'detached' });
+    const child = await git(ctx, ['status', '--porcelain'], selected);
+    const root = await git(ctx, ['status', '--porcelain'], cwd);
+    const snapshot = await original.evaluate(el => ({
+      same: el === document.querySelector('#info .wrp-change-list'),
+      focus: document.hasFocus(),
+      events: window.worktreeFocusEvents,
+      files: [...el.querySelectorAll('.wrp-file-name')].map(node => node.textContent).sort(),
+      badges: ['.room-slots [data-entry=version]', '.room-secondary [data-entry=changes]']
+        .map(selector => document.querySelector('#info ' + selector + ' .room-count')?.textContent ?? null),
+    }));
+    t.diagnostic(JSON.stringify({ worktree: step, root, child, ...snapshot }));
+    assert.equal(await info.locator('.wrp-git-target-label').getAttribute('title'), selected);
+    assert.equal(root, '');
+    assert.equal(child, step === 'add' ? 'M index.html\n?? background.txt' : 'M index.html');
+    assert.deepEqual(snapshot.files, child.split('\n').map(line => line.replace(/^(M |\?\? )/, '')).sort());
+    assert.ok(snapshot.same && snapshot.focus);
+    assert.deepEqual(snapshot.events, []);
+    assert.deepEqual(snapshot.badges, [null, null]);
+    if (process.env.AHA_R10_IMAGES) {
+      await info.screenshot({ path: join(process.env.AHA_R10_IMAGES, 'worktree-' + step + '.png'), scale: 'css' });
+    }
+  }
+}

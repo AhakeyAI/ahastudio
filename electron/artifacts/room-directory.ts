@@ -1,3 +1,4 @@
+import { roomMemberConfig } from './room-config.js';
 import { z } from 'zod';
 
 export const roomProduct = z.strictObject({
@@ -20,6 +21,7 @@ export const directoryCommand = z.discriminatedUnion('op', [
 ]);
 export const roomAddress = project.extend({ roomId: z.uuid() });
 export const roomSelection = project.extend({
+  initialMain: roomMemberConfig.optional(),
   roomId: z.union([z.uuid(), z.literal('new')]), unavailable: z.literal(true).optional(), sharedWith: z.array(z.uuid()).optional(),
 });
 export type RoomSelection = z.infer<typeof roomSelection>;

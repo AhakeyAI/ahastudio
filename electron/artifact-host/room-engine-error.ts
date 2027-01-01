@@ -17,7 +17,10 @@ export class RoomEngineError extends Error {
 }
 
 export function requireRoomModel(model: RoomModel, demo = false) {
+  if (model.blockedSource) throw Error(model.error || '讨论室暂不支持 Antigravity');
+  if (model.disabled) throw Error(names[model.provider] + ' 已停用，请重新启用或更换引擎后重发。');
   if (!model.error) return;
+  if (model.checking) throw Error(model.error);
   if (model.drivers.some((driver) => driver.id === model.provider && !driver.installed))
     throw new RoomEngineError(model.provider, 'engine-missing', demo);
   throw Error(model.error);

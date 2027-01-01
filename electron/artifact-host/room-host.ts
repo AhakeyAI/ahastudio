@@ -1,6 +1,8 @@
 import type { RoomDirectory } from './room-directory.js';
 import type { RoomAddress, RoomSelection } from '../artifacts/room-directory.js';
-import { resolveRoomModel, roomModelConfig, type RoomEnvironment } from './room-models.js';
+import { memberUpdate } from '../artifacts/room-config.js';
+import { roomPermission } from '../orchestration/agent-permissions.js';
+import { roomModelConfig, resolveRoomModel, roomPreference, type RoomEnvironment, type RoomGlobalEngine } from './room-models.js';
 import { parseReply, roomStream } from './room-stream.js';
 import { actionError, engineFailure, requireRoomModel, RoomEngineError } from './room-engine-error.js';
 import { readRoomPlan, type RoomCoordination, type RoomPlan } from './room-coordination.js';
@@ -9,6 +11,7 @@ import { RoomThreadPool } from './room-thread-pool.js';
 import type { Job, Assignment } from './room-turn.js';
 import type { Member } from './room-members.js';
 type MemberRun = {
+  selected: ReturnType<typeof resolveRoomModel>;
   job: Job;
   readOnly: boolean;
   controller: AbortController;
@@ -29,7 +32,7 @@ import { RoomFileMonitor } from './room-file-monitor.js';
 import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import type { ArtifactViewHost } from './artifact-view-host.js';
 import { invite, members as defaultMembers } from './room-members.js';
-import { type Message, trimHistory, storedCrop, RoomHistory, directoryGuard, roomTurn } from './room-turn.js';
+import { type Message, trimHistory, storedCrop, RoomHistory, directoryGuard, executionKey, roomTurn, RoomReplyUnconfirmed } from './room-turn.js';
 import type { VoiceOperation, VoiceStatus, WindowsModel } from '../asr/windows-model.js';
 import { openVoice } from './room-voice.js';
 import { captureFailure, microphoneErrors } from './room-microphone.js';
@@ -132,6 +135,7 @@ export class RoomHost {
     return { keep };
   }
   removed(ids: string[]) {
+    for (const id of ids) this.globalEngines.delete(id);
     for (const [id, entry] of this.managed) {
       if (!ids.includes(entry.address.roomId)) continue;
       if (this.focused === id) this.focus();
@@ -144,7 +148,23 @@ export class RoomHost {
     if (this.referenceOwners.has(id) || !this.directory || prior && (prior.address.roomId !== request.roomId ||
         prior.address.workstreamId !== request.workstreamId)) throw Error('请重新选择讨论室。');
     const selected = await this.directory.select(request, d,
-      () => host.ownsRoom(id) && host.descriptor(id) === d, !!host.detachedCwd(id));
+      () => host.ownsRoom(id) && host.descriptor(id) === d, !!host.detachedCwd(id), () => {
+        // Only new rooms consume the preselection. Missing evidence is a
+        // dispatch gate, not a reason to change the model or defer entry.
+        const initial = request.initialMain;
+        const choice = resolveRoomModel(initial?.modelConfig, false,
+          this.roomEnvironment(undefined, undefined, d.workspaceRoot));
+        if (initial && choice.blockedSource) requireRoomModel(choice);
+        if (choice.mode === 'custom') {
+          if (!this.disabledClis.includes(choice.provider) && !choice.checking && !choice.model && !choice.effort) requireRoomModel(choice);
+          return initial;
+        }
+        if (!choice.blockedSource && (choice.model || choice.effort)) {
+          const pick = roomModelConfig.safeParse({ mode: 'custom', cliId: choice.provider, model: choice.model, effort: choice.effort });
+          // An incompatible workbench preference stays global and blocked.
+          if (pick.success) return { ...initial, modelConfig: pick.data };
+        }
+      });
     if (prior) this.focus(id);
     else await this.toggle(host, id, true, selected.address, request.unavailable);
     if (!this.managed.has(id)) throw Error('讨论室已切换，请重新打开。');
@@ -159,17 +179,37 @@ export class RoomHost {
   // All rooms share the window's preference. Null explicitly clears it, while
   // undefined leaves the environment-supplied default in effect.
   private preferredCli?: string | null;
+  private disabledClis: string[] = [];
+  // A parked room may be remounted. Remember which global engine its members saw
+  // so filtering the launch menu cannot silently redirect their next message.
+  private globalEngines = new Map<string, Map<string, RoomGlobalEngine>>();
+  defaults(preferred: string | null, disabled: string[]) {
+    const model = resolveRoomModel(undefined, false, this.roomEnvironment(preferred, disabled));
+    return { model, checking: !!model.checking, locked: model.drivers.filter(d => this.driverReadOnly(d.id)).map(d => d.id) };
+  }
+  allowsCatalog(provider: string, instanceId?: string) {
+    return !this.disabledClis.includes(provider) && (!instanceId ||
+      (this.actions.has(instanceId) && (!this.managed.has(instanceId) || this.focused === instanceId)));
+  }
   private modelListeners = new Set<() => void>();
-  setPreferredCli(value: string | null) {
+  setPreferredCli(value: string | null, disabled = this.disabledClis) {
+    this.disabledClis = disabled;
     this.preferredCli = value;
     this.refreshPermissions();
   }
   refreshPermissions() {
     for (const refresh of this.modelListeners) refresh();
   }
-  private roomEnvironment() {
-    const env = this.environment();
-    return this.preferredCli === undefined ? env : { ...env, preferred: this.preferredCli };
+  private roomEnvironment(preferred = this.preferredCli, disabled = this.disabledClis, cwd?: string) {
+    const env = this.environment(cwd);
+    const enabled = (id: string) => !disabled.includes(id);
+    return {
+      ...env, disabled, preferred: preferred === undefined ? env.preferred : preferred,
+      preferredExplicit: preferred === undefined ? env.preferredExplicit : !!preferred,
+      installed: env.installed.filter(enabled),
+      checking: env.checking?.filter(enabled),
+      unavailableChoices: env.unavailableChoices?.filter(enabled),
+    };
   }
   private audio = new Set<string>();
   get recording() {
@@ -178,10 +218,10 @@ export class RoomHost {
   get projectOpen() {
     return this.actions.size > 0;
   }
-  async action(id: string | undefined, op: string, value?: unknown) {
+  async action(id: string | undefined, op: string, value?: unknown, disabled?: string[]) {
     const invoke = id && this.actions.get(id);
     if (op === 'preferredCli' && (!id || invoke) && (value === null || typeof value === 'string'))
-      return this.setPreferredCli(value);
+      return this.setPreferredCli(value, disabled);
     if (!invoke) throw Error('请重新打开讨论室后再试');
     return invoke(op, value);
   }
@@ -255,21 +295,22 @@ export class RoomHost {
     private activation = () => 0,
     private confirm: (message: string, detail: string, button: string) => Promise<boolean> = async () =>
       false,
-    private environment: () => RoomEnvironment = () => ({ installed: ['codex'] }),
-    private confirmDemoLogin: () => Promise<boolean> = async () => false,
+    private environment: (cwd?: string) => RoomEnvironment = () => ({ installed: ['codex'] }),
+    private confirmDemoReady: (programId: string) => Promise<boolean> = async () => false,
     private driverReadOnly: (id: ReturnType<typeof resolveRoomModel>['provider']) => boolean = () => false,
     readonly coordination?: RoomCoordination,
     readonly directory?: RoomDirectory,
     private windowsModel?: WindowsModel,
   ) {}
   async authorizeDemo() {
-    this.requireDemo();
-    if (!(await this.confirmDemoLogin())) throw Error('请先登录 Codex 并复检，再体验内置只读演示房。');
-    this.requireDemo();
+    const programId = this.requireDemo();
+    if (!programId || !(await this.confirmDemoReady(programId))) throw Error('请先登录 Codex 并复检，再体验内置只读演示房。');
+    if (this.requireDemo() !== programId) throw Error('Codex 程序已更改，请复检后重试。');
   }
   requireDemo() {
-    const { error } = resolveRoomModel(undefined, true, this.environment());
+    const { error, programId } = resolveRoomModel(undefined, true, this.environment());
     if (error) throw Error(error);
+    return programId;
   }
   async toggle(host: ArtifactViewHost, id: string, sidebar = false, address?: RoomAddress, unavailable = false, preferredCli?: string | null) {
     // The room, history, floating layer and task route always belong to the pinned instance.
@@ -310,6 +351,15 @@ export class RoomHost {
     if (!opening()) return;
     const history = address ? this.directory!.history(address) : new RoomHistory(this.historyDir, this.historyKey(root));
     const rows = await history.load();
+    // Object identity is intentional: reloaded rows and old files are local
+    // history only. Never stamp a recipient onto a stored transcript.
+    const owners = new WeakMap<object, string>();
+    const ownerOf = (model: MemberRun['selected']) =>
+      demo ? 'demo' : this.environment(cwd).historyOwner?.(model.provider, model.contextId);
+    let batchOwner: string | undefined;
+    const requireOwner = (owner: string | undefined, model: MemberRun['selected']) => {
+      if (!owner || owner !== ownerOf(model)) throw Error('无法确认旧内容与当前账号同源，请重新提供本次需要发送的内容。');
+    };
     if (!opening()) return;
     const members = defaultMembers.slice();
     const meta = await history.metadata();
@@ -334,29 +384,97 @@ export class RoomHost {
     let deleting = false,
       disposed = false;
     const busy = () => !!(runs.size || reviews.size);
-    let switching = false;
-    const resolveModel = () => resolveRoomModel(meta.modelConfig, demo, this.roomEnvironment());
-    let model = resolveModel();
-    const restricted = (selected = model) =>
-      selected.readOnly || this.driverReadOnly(selected.provider) || projectReadOnly();
-    // An accepted turn keeps its driver. Recheck every pending delivery against
-    // the same provider/model/effort tuple used for room thread reuse.
-    const modelCurrent = (selected = model) => {
-      const next = resolveModel();
-      if (next.provider === selected.provider) requireRoomModel(next, demo);
-      return (
-        !next.error &&
-        selected.provider === next.provider &&
-        selected.model === next.model &&
-        selected.effort === next.effort
-      );
+    let switching = '';
+    const globalEngines = this.globalEngines.get(roomKey) ?? new Map<string, RoomGlobalEngine>();
+    this.globalEngines.set(roomKey, globalEngines);
+    const availability = (model: ReturnType<typeof resolveRoomModel>, drivers = model.drivers) => {
+      const disabled = !model.blockedSource && this.disabledClis.includes(model.provider);
+      return { ...model, drivers, disabled, error: disabled ? '该引擎已停用，请重新启用或更换引擎后重发。' : model.error };
     };
-    const currentModel = () => {
-      if (switching) throw Error('正在切换模型');
-      if (!busy()) model = resolveModel();
-      else if (!modelCurrent()) throw Error('全局默认已变化，请等待当前回复结束后重试');
+    const resolveModel = (member = 'main') => {
+      const env = this.roomEnvironment(undefined, undefined, cwd);
+      const previous = globalEngines.get(member);
+      // Keep the room's provider across launcher changes, including when a higher
+      // priority CLI comes back. Still resolve live model settings and program identity.
+      // Only an unconfirmed recommendation can fall back on physical removal.
+      const retain = previous && (env.installed.includes(previous.provider) ||
+        this.disabledClis.includes(previous.provider) || env.checking?.includes(previous.provider) ||
+        env.unavailableChoices?.includes(previous.provider));
+      const model = resolveRoomModel(meta.memberConfigs[member]?.modelConfig, demo, env, retain ? previous : undefined);
+      if (!demo && model.mode === 'global' && !model.error) {
+        const preference = roomPreference(env);
+        if (previous?.provider !== model.provider || previous.preference !== preference)
+          globalEngines.set(member, { preference, provider: model.provider });
+      }
+      // A pending or failed login recheck suspends dispatch only. Preserve
+      // the selected engine, saved settings, and already running approvals.
+      if (!demo && model.provider === 'codex' && !model.error && env.codexAuthProblem)
+        model.error = env.codexAuthProblem;
+      if (!demo && !model.blockedSource && !model.error)
+        model.error = env.dispatchIssue?.(model.provider, model.model, model.effort) ?? null;
+      return availability(model);
+    };
+    const displayModel = (member: string, next = resolveModel(member)) => {
+      const active = runs.get(member)?.selected;
+      return active ? availability(active, next.drivers) : next;
+    };
+    const tier = (member: string) => member === 'main' ? meta.memberConfigs.main.permission ?? 'auto' : 'ask';
+    const restricted = (selected: ReturnType<typeof resolveRoomModel> = resolveModel()) =>
+      selected.readOnly || this.driverReadOnly(selected.provider) || projectReadOnly() || guard.roomRoot.invalidated.aborted;
+    // Approval replies belong to a running process. Never resolve the next
+    // dispatch's preference or filter its executable through the launch menu.
+    const originalProgram = (selected: MemberRun['selected']) => {
+      const env = this.environment();
+      return env.installed.includes(selected.provider) && env.programId?.(selected.provider) === selected.programId;
+    };
+    const modelCurrent = (selected: MemberRun['selected'], member: string) => {
+      const next = resolveModel(member);
+      if (next.provider === selected.provider) {
+        requireRoomModel(next, demo);
+        if (selected.contextId !== next.contextId) throw Error('授权环境已变化，请核对后重新发送');
+      }
+      return !next.error && selected.provider === next.provider && selected.programId === next.programId &&
+        selected.model === next.model && selected.effort === next.effort && selected.network === next.network;
+    };
+    const currentModel = (member = 'main') => {
+      if (switching === member) throw Error('正在切换模型');
+      const active = runs.get(member);
+      if (active && !modelCurrent(active.selected, member)) throw Error('全局默认已变化，请等待当前回复结束后重试');
+      const model = active?.selected ?? resolveModel(member);
       requireRoomModel(model, demo);
       return model;
+    };
+    const roomLock = () => demo ? '演示房仅允许 Codex 离线只读' :
+      detached || guard.roomRoot.invalidated.aborted ? '项目目录已失效，请重新绑定' :
+      unavailable ? '主产物不可用，当前只能只读讨论' :
+      host.isHistorical?.(surface) || host.isHistorical?.(id) ? '历史快照只读，请切回最新版本' :
+      projectReadOnly() ? '当前项目只读' : '';
+    const resolveMemberConfig = (member: string) => {
+      const run = runs.get(member);
+      const next = resolveModel(member);
+      const model = displayModel(member, next);
+      const permission = tier(member);
+      const readOnlyReason = member !== 'main' ? '只读参谋（暂不可写）' : model.blockedSource ? model.error! : roomLock() ||
+        (model.provider === 'opencode' ? 'OpenCode 仅支持只读讨论' :
+          this.driverReadOnly(model.provider) ? '引擎设置限制为只读' :
+          run?.readOnly ? '本回合仅允许只读讨论' : '');
+      const requested = roomPermission(model.provider, member, permission, !!readOnlyReason);
+      const saved = meta.threads[member]?.execution;
+      const execution = run?.job.status === 'running'
+        ? (run.sessionId && this.agents.roomExecution?.(run.sessionId)) || {
+            permission: { permissionMode: 'ask', readOnly: requested.readOnly }, network: false, confirmed: false,
+          }
+        : saved?.selection === executionKey(model, requested) ? saved : undefined;
+      const effectivePermission = requested.readOnly ? requested : execution?.permission ?? requested;
+      return { model, permission, effectivePermission, readOnly: effectivePermission.readOnly, readOnlyReason,
+        dispatchBlock: next.error ?? undefined,
+        effectiveNetwork: !effectivePermission.readOnly && (execution?.network ?? model.network),
+        permissionConfirmed: execution?.confirmed };
+    };
+    const approvals = () => {
+      const run = runs.get('main');
+      return run && !run.readOnly && !run.controller.signal.aborted && !restricted(run.selected) &&
+        run.job.status === 'running' && run.sessionId ? this.agents.roomApprovals?.(run.sessionId) : undefined;
     };
     // A restarted process cannot prove the previous gesture or delivery. Never replay on startup.
     let recovered = false;
@@ -368,6 +486,8 @@ export class RoomHost {
     for (const row of rows)
       if (row.job?.status === 'running') {
         row.job.status = 'canceled';
+        // A crash can leave an acknowledged ID newer than saved metadata.
+        if (meta.threads[row.job.member]?.codexTurnKeys) delete meta.threads[row.job.member];
         row.text = '上轮已中断';
       }
     if (recovered) {
@@ -552,14 +672,18 @@ export class RoomHost {
       const issue = host.evidenceService.getError?.(surface) || error || fileNotices.get(d) ||
         (dirtyDelivery ? '主目录有未提交的修改，请先在「变更」中审阅并提交或另行保存，再重试合入。' : '');
       const saved = new Set(rows.filter((r) => r.packet?.selection.type === 'dom-area').map((r) => r.id));
+      const model = displayModel('main');
       post({
         model,
+        roomLock: roomLock(),
+        locked: model.drivers.filter(d => this.driverReadOnly(d.id)).map(d => d.id),
+        memberConfigs: Object.fromEntries(members.map(m => [m.id, resolveMemberConfig(m.id)])),
+        approvals: approvals() ?? null,
         choosePrimary,
         coordination: binding && { ...binding.state(), plan, runMode: runMode() },
         detached: !!detached,
         readOnly:
           restricted() || !!reviews.size || [...runs.values()].some((r) => r.readOnly),
-        approval: meta.approval,
         demo,
         associate,
         usage: Object.entries(meta.threads)
@@ -617,7 +741,7 @@ export class RoomHost {
           target: members.find((m) => m.id === chosen)?.name,
           centered: centered(),
           fixed: !d.capabilities.snapshotSwitchable || !!detached || unavailable || demo || centered(),
-          versionBusy: changingVersion || refreshing || switching || confirming,
+          versionBusy: changingVersion || refreshing || !!switching || confirming,
           historical,
           terminal: d.kind === 'terminal-cli',
           working,
@@ -793,8 +917,14 @@ export class RoomHost {
       if (instance === surface) render();
     });
     const refreshModel = () => {
-      if (!disposed && !switching && valid()) {
-        if (!busy()) model = resolveModel();
+      if (!disposed && valid()) {
+        const writer = runs.get('main');
+        if (writer?.sessionId && !writer.readOnly && restricted(writer.selected)) {
+          // A revoked prompt cannot be answered and must not leave the watchdog suspended.
+          // Preserve the normal downgrade of a queued follow-up when no prompt is pending.
+          const pending = this.agents.roomApprovals?.(writer.sessionId);
+          if (pending?.pending.length || pending?.denial?.approvable) writer.controller.abort();
+        }
         binding?.update();
         render(false);
       }
@@ -912,19 +1042,6 @@ export class RoomHost {
         host.roomState?.(id, { confirming: false });
       }
     };
-    const approve = async (to: string, text: string, materials: Material[] = [], packet = active()) => {
-      if (meta.approval !== 'confirm') return;
-      await confirm(
-        '确认发送给 ' + to + '？',
-        [
-          text,
-          '选区：' + (packet?.label ?? '无'),
-          '附件：' + (materials.map((x) => x.name).join('、') || '无'),
-          '源码：' + (associate ? '关联选区摘录' : '不自动附上摘录') + ' · ' + root,
-        ].join('\n'),
-        '发送',
-      );
-    };
     const stopMember = async (member: string, job?: string) => {
       const r = runs.get(member);
       if (!r || (job && r.job.id !== job)) throw Error('该成员没有进行中的回合');
@@ -949,7 +1066,6 @@ export class RoomHost {
       materials: Material[] = [],
       explicit?: Assignment[],
       source?: string,
-      approved = false,
       fallback?: Message['packet'],
       pending?: { id: string; valid: () => boolean; accepted: () => void },
     ): Promise<void> => {
@@ -976,6 +1092,13 @@ export class RoomHost {
         if (isStop(text) && !runs.size) return;
         return stopMember(destinations[0].member.id);
       }
+      // Capture before asynchronous artifact checks. A recheck during
+      // validation must not retarget the original draft to a new account.
+      const contexts = destinations.map(({ member }) => {
+        const model = resolveModel(member.id);
+        requireRoomModel(model, demo);
+        return modelKey(member.id);
+      });
       const current = descriptor();
       const selection = active();
       const epoch = generation;
@@ -990,7 +1113,6 @@ export class RoomHost {
       };
       let gesture = currentGesture();
       const packet = selection ?? fallback;
-      if (!approved) await approve(destinations.map((d) => d.member.name).join('、'), text, materials, packet);
       await guard();
       if (officeGuard && !officeGuard.valid()) throw Error('选区已变化，请确认后重新发送');
       if (expectedCrop && expectedCrop !== packet?.token) throw Error('裁片已变化');
@@ -1002,13 +1124,20 @@ export class RoomHost {
         throw Error('历史版本只读，请切回工作区最新或点名协作者');
       if (current !== descriptor() || selection?.token !== active()?.token || disposed || deleting || !foreground() || !valid())
         throw Error('现场已变化');
+      for (const d of destinations) {
+        const model = resolveModel(d.member.id);
+        requireRoomModel(model, demo);
+      }
       if (destinations.some((d) => runs.has(d.member.id))) throw Error('成员正在处理，请在卡片中补充或排队');
       // A separate room can still ask an independent, read-only question.
       // runJob captures the same ceiling synchronously before its first await.
       const independent = address && binding && !control!.mayClaim(binding.id, address.roomId);
       if (main && gate.blocked(root) && (!independent || gate.needsReview(root)))
         throw Error('上轮结果未知，请核对文件并确认');
-      currentModel();
+      for (const [i, d] of destinations.entries()) {
+        currentModel(d.member.id);
+        if (modelKey(d.member.id) !== contexts[i]) throw Error('授权环境已变化，请核对后重新发送');
+      }
       if (pending && !pending.valid()) throw Error('排队条件已变化，请核对后重新发送');
       silence();
       chosen = undefined;
@@ -1101,7 +1230,8 @@ export class RoomHost {
     ) => {
       const epoch = generation,
         spokenEpoch = audioEpoch;
-      const selected = model;
+      const selected = currentModel(role.id);
+      const requestedTier = tier(role.id);
       const initialMode = runMode();
       const ceiling = role.id !== 'main' || restricted(selected) ||
         (!!address && !!binding && !control!.mayClaim(binding.id, address.roomId));
@@ -1128,12 +1258,24 @@ export class RoomHost {
         controller.abort();
         render();
       });
-      const run: MemberRun = { job, readOnly: ceiling, controller, watch: deadline, sessionId: '' };
+      const run: MemberRun = { job, selected, readOnly: ceiling || !!dispatch, controller, watch: deadline, sessionId: '' };
       runs.set(role.id, run);
       deadline.renew();
       const stream = roomStream(job, response, (stream) => {
         if (!disposed && !deleting && runs.get(role.id) === run) post({ stream });
       });
+      let approvalKey = '';
+      const syncApprovals = () => {
+        if (role.id !== 'main' || disposed || runs.get(role.id) !== run) return;
+        const current = approvals();
+        const key = JSON.stringify([current?.pending.map(item => item.id), current?.denial?.id,
+          run.sessionId && this.agents.roomExecution?.(run.sessionId)]);
+        if (key === approvalKey) return;
+        approvalKey = key;
+        deadline.waiting(!!current?.pending.length || !!current?.denial?.approvable);
+        render(false);
+      };
+      const offSession = this.agents.onSessionsChanged?.(syncApprovals);
       const unsubscribe = this.agents.onTimelineChange?.(({ timeline, item }) => {
         if (
           job.status !== 'running' ||
@@ -1144,6 +1286,7 @@ export class RoomHost {
           runs.get(role.id) !== run
         )
           return;
+        if (item.kind === 'approval') syncApprovals();
         deadline.renew();
         stream.push(item);
       });
@@ -1176,6 +1319,7 @@ export class RoomHost {
           if (!dispatch) plan = undefined;
         }
         await history.save(rows);
+        let recipient: string | undefined;
         const answer = await roomTurn(
           this.agents,
           cwd,
@@ -1198,15 +1342,30 @@ export class RoomHost {
           p?.selection.type === 'terminal-range' && p.snapshotId === 'working'
             ? { instanceId: id, token: p.token }
             : undefined,
-          () => valid() && (!beforeDelivery || beforeDelivery()) && (!officeReady || officeReady()),
+          () => valid() && runs.get(role.id) === run && tier(role.id) === requestedTier &&
+            (dispatch ? !!binding?.state().enabled : descriptor() === current) &&
+            (!beforeDelivery || beforeDelivery()) && (!officeReady || officeReady()),
           sourceVersion === 'working' ? undefined : sourceVersion,
           {
             demo,
             coordinator: coordinator ? { id: coordinator, dispatch: !!dispatch, system: !!dispatch } : undefined,
             delivery: dispatch?.delivery,
-            accepted,
+            history: priorRows => {
+              // Called after the recipient process has passed its account check.
+              recipient = ownerOf(selected);
+              return recipient ? priorRows.filter(row => owners.get(row) === recipient) : [];
+            },
+            accepted: () => {
+              if (recipient) {
+                if (request.text === job.question) owners.set(request, recipient);
+                owners.set(response, recipient);
+                if (dispatch?.plan) batchOwner = recipient;
+              }
+              accepted?.();
+            },
             model: selected,
-            modelCurrent: () => modelCurrent(selected),
+            permission: requestedTier,
+            modelCurrent: () => modelCurrent(selected, role.id),
             snapshot: (key, version) => {
               request.execution = { key, version };
             },
@@ -1219,6 +1378,7 @@ export class RoomHost {
             materials,
             pool,
             scope: JSON.stringify([
+              selected.programId, ...(selected.contextId ? [selected.contextId] : []),
               ...(address ? [address.workstreamId, address.roomId] : []),
               roomTarget(current),
               coordinator ? 'working' : sourceVersion,
@@ -1228,6 +1388,7 @@ export class RoomHost {
             associate,
             started: (id) => {
               run.sessionId = id;
+              syncApprovals();
               if (!ceiling && !dispatch && p?.selection.type === 'doc-page-rect' && p.selection.wordSource)
                 unpinWord = control?.office?.pinWord(id, p.artifact.entry, p.selection.wordSource);
             },
@@ -1240,6 +1401,7 @@ export class RoomHost {
         await guard();
         const proposal = coordinator && !dispatch ? readRoomPlan(answer) : undefined;
         if (proposal) {
+          if (recipient) owners.set(proposal, recipient);
           // A candidate only owns its card. Only claim(approved) replaces the live batch.
           if (initialMode === 'auto' && runMode() === 'auto' && foreground()) automatic = proposal;
           else plan = proposal;
@@ -1348,6 +1510,7 @@ export class RoomHost {
         job.status = controller.signal.aborted ? 'canceled' : 'failed';
         if (job.status === 'failed' && e instanceof RoomEngineError) job.engineIssue = e.issue;
         response.text = controller.signal.aborted ? '已停止' : actionError(e);
+        if (e instanceof RoomReplyUnconfirmed && live()) await persist();
         if (e instanceof Error && e.message.includes('写后快照保存失败')) {
           rows.push({ id: randomUUID(), name: '系统', text: actionError(e) });
           await history.save(rows);
@@ -1359,8 +1522,8 @@ export class RoomHost {
         finishWriter?.(this.agents.pendingWriter?.(run.sessionId));
         deadline.stop();
         unsubscribe?.();
+        offSession?.();
         runs.delete(role.id);
-        if (!busy()) model = resolveModel();
         if (job.status !== 'completed') recoverQueue();
         job.progress = undefined;
         for (const step of job.activities ?? [])
@@ -1374,23 +1537,27 @@ export class RoomHost {
       }
     };
     const draining = new Set<string>();
-    const modelKey = () => JSON.stringify([model.provider, model.model, model.effort]);
+    const modelKey = (member: string) => {
+      const model = resolveModel(member);
+      return JSON.stringify([model.provider, model.programId, model.contextId, model.model, model.effort, tier(member), model.network]);
+    };
     const deliver = async (job: Job, next: NonNullable<Job['followUp']>) => {
       const validRequest = () => live() && foreground() && job.followUp === next && job.queued === true &&
         !next.draft && next.epoch === generation && next.room === roomKey &&
         next.artifact === roomTarget(descriptor()) && next.version === descriptor().snapshotId &&
-        next.packet === active()?.token && modelKey() === next.model &&
+        next.packet === active()?.token && modelKey(job.member) === next.model &&
         (!next.readOnly || job.member !== 'main' || restricted() ||
           !!address && !!binding && !control!.mayClaim(binding.id, address.roomId));
       try {
         const role = members.find(m => m.id === job.member);
+        currentModel(job.member);
         const sameVersion = next.version === 'working' || host.isHistorical?.(surface) ||
           !descriptor().capabilities.snapshotSwitchable ||
           (await host.workspaceBinding.snapshots.matchesWorking?.(root, next.version)) !== false;
         if (!foreground() || !live()) return;
         if (!role || !sameVersion || !validRequest()) throw Error('排队条件已变化，请核对后重新发送');
         await ask(next.text, next.packet, [], [{ member: role.id, question: next.text }],
-          '排队 · ' + role.name, true, undefined, {
+          '排队 · ' + role.name, undefined, {
             id: next.id, valid: validRequest,
             accepted: () => {
               if (job.followUp !== next || !live()) return;
@@ -1402,6 +1569,9 @@ export class RoomHost {
           });
         if (job.followUp === next) throw Error('未收到投递确认，请核对后再发送');
       } catch (e) {
+        // Acceptance consumes a queued entry. A disputed answer must leave
+        // the original available for manual review, never enqueue it again.
+        if (live() && e instanceof RoomReplyUnconfirmed && !job.followUp) job.followUp = next;
         if (!live() || job.followUp !== next) return;
         error = actionError(e);
         next.draft = true;
@@ -1445,9 +1615,9 @@ export class RoomHost {
       }
     });
     const dispatchTurn = async (approved?: RoomPlan, prompt?: string, delivery?: (res: TurnDelivery) => void) => {
-      if (!live() || !binding?.state().enabled || runs.has('main') || switching || changingVersion || gate.blocked(root))
+      requireOwner(approved ? owners.get(approved) : batchOwner, currentModel());
+      if (!live() || !binding?.state().enabled || runs.has('main') || switching === 'main' || changingVersion || gate.blocked(root))
         throw Error('请等待林夏空闲并恢复可写工作区。');
-      currentModel();
       const question = prompt ?? '宿主已批准以下编排计划，请按计划派工。' + JSON.stringify(approved);
       const request: Message = { id: randomUUID(), name: '系统', text: question };
       const job: Job = { id: randomUUID(), requestId: request.id, member: 'main', question: approved?.summary ?? '汇总任务进展',
@@ -1477,6 +1647,26 @@ export class RoomHost {
       const packet = v as { captureId?: string; bytes?: unknown; code?: unknown } | undefined;
       if (op === 'pcm' || op === 'finish' || op === 'micError' || (op === 'cancel' && v !== undefined)) {
         if (!voice || !captureId || packet?.captureId !== captureId) return;
+      }
+      if (op === 'respondApproval' || op === 'approveAutoReviewDenial') {
+        const input = v as { member: string; requestId: string; allow: boolean; reason?: string; denialId: string };
+        const run = runs.get(input.member);
+        const state = approvals();
+        if (input.member !== 'main' || !run || !state || !foreground() || !live() || !guard.roomRoot.valid() ||
+            run.controller.signal.aborted || state.permission.readOnly || !originalProgram(run.selected))
+          throw Error('审批已失效，请核对当前回合');
+        if (op === 'respondApproval') {
+          if (!state.pending.some(item => item.kind === 'approval' && item.approvalId === input.requestId) ||
+              !this.agents.respond(run.sessionId, input.requestId, input.allow, input.allow ? undefined : input.reason))
+            throw Error('审批已过期或已处理');
+        } else {
+          if (tier('main') !== 'auto' || state.permission.permissionMode !== 'auto' ||
+              !state.denial?.approvable || state.denial.id !== input.denialId)
+            throw Error('代审拒绝已失效');
+          const result = await this.agents.approveAutoReviewDenial(run.sessionId, input.denialId);
+          if (!result.ok) throw Error(result.error);
+        }
+        return;
       }
       if (op === 'reference') {
         if (!address || !foreground() || !live() || !sidebar || detached || demo || unavailable || typeof v !== 'string')
@@ -1515,6 +1705,7 @@ export class RoomHost {
         throw Error(changingVersion ? '正在切换版本' : '正在切换模型');
       }
       if (op === 'approvePlan' || op === 'cancelPlan') {
+        if (op === 'approvePlan') currentModel();
         if (!binding?.state().enabled || !plan || plan.id !== v || busy()) throw Error('计划已变化或林夏正忙。');
         const selected = plan;
         plan = undefined;
@@ -1549,21 +1740,35 @@ export class RoomHost {
       }
       if (op === 'model') {
         if (demo) throw Error('演示房锁定 Codex 离线只读沙箱');
-        if (switching || busy() || confirming || inFlight.size) throw Error('请等待当前回复结束后再切换模型');
-        const next = roomModelConfig.parse(v);
-        const resolved = resolveRoomModel(next, false, this.roomEnvironment());
-        if (next.mode === 'custom') requireRoomModel(resolved);
-        switching = true;
+        const { member, ...patch } = memberUpdate.parse(v);
+        if (!members.some(m => m.id === member)) throw Error('无效成员');
+        if (switching || runs.has(member) || (member === 'dev' && reviews.size) || confirming)
+          throw Error('请等待该成员回复结束后再切换模型');
+        const next = { ...meta.memberConfigs[member], ...patch };
+        const resolved = patch.modelConfig
+          ? availability(resolveRoomModel(patch.modelConfig, false, this.roomEnvironment(undefined, undefined, cwd)))
+          : resolveModel(member);
+        if (resolved.blockedSource || next.modelConfig?.mode === 'custom') requireRoomModel(resolved);
+        if (patch.permission && restricted(resolved)) throw Error('当前仅可只读讨论');
+        switching = member;
         try {
-          await pool.drain(true);
-          if (!foreground() || !valid() || disposed || deleting) throw Error('讨论室已切换');
-          await history.persist({ ...meta, modelConfig: next });
-          meta.modelConfig = next;
-          plan = undefined;
+          await pool.evict(member);
+          if (!foreground() || !live() || runs.has(member)) throw Error('讨论室已切换');
+          const previous = meta.memberConfigs[member], priorThread = meta.threads[member];
+          meta.memberConfigs[member] = next;
+          delete meta.threads[member];
+          try { await persist(); }
+          catch (error) {
+            if (previous) meta.memberConfigs[member] = previous;
+            else delete meta.memberConfigs[member];
+            if (priorThread) meta.threads[member] = priorThread;
+            throw error;
+          }
+          if (patch.modelConfig) globalEngines.delete(member);
+          if (member === 'main') plan = undefined;
         } finally {
-          switching = false;
-          model = resolveModel();
-          binding?.update();
+          switching = '';
+          if (member === 'main') binding?.update();
         }
         render(false);
         return;
@@ -1656,13 +1861,13 @@ export class RoomHost {
         if (op === 'stop') return stopMember(input.member, job.id);
         if (op === 'resume') {
           if (job.status !== 'canceled') throw Error('任务未中断');
+          requireOwner(owners.get(row), currentModel(input.member));
           return ask(
             job.question,
             undefined,
             [],
             [{ member: input.member, question: job.question }],
             '接续自 ' + row.name,
-            false,
             savedSelection(job),
           );
         }
@@ -1673,6 +1878,7 @@ export class RoomHost {
             job.assignments.some((a) => a.member === 'main')
           )
             throw Error('分工无效');
+          for (const assignment of job.assignments) requireOwner(owners.get(row), currentModel(assignment.member));
           return ask(
             job.assignments
               .map((a) => '@' + members.find((m) => m.id === a.member)?.name + ' ' + a.question)
@@ -1681,7 +1887,6 @@ export class RoomHost {
             [],
             job.assignments,
             '林夏建议分工',
-            false,
             savedSelection(job),
           );
         }
@@ -1691,7 +1896,6 @@ export class RoomHost {
             before = descriptor();
           if (!p || job.status !== 'completed' || job.review || reviews.has(job.id))
             throw Error('请先选择核对区域');
-          await approve('独立只读助手', '核对事实与不确定处：' + row.text, [], p);
           if (!(await validateRequest(p))) throw Error('选区已失效，请检查产物和版本或重新圈选');
           if (
             reviews.has(job.id) ||
@@ -1703,7 +1907,8 @@ export class RoomHost {
           )
             throw Error('现场已变化');
           const c = new AbortController();
-          const selected = currentModel();
+          const selected = currentModel('dev');
+          requireOwner(owners.get(row), selected);
           reviews.set(job.id, c);
           render();
           const timer = setTimeout(() => c.abort(), 300000);
@@ -1734,7 +1939,7 @@ export class RoomHost {
                 {
                   demo,
                   model: selected,
-                  modelCurrent: () => modelCurrent(selected),
+                  modelCurrent: () => modelCurrent(selected, 'dev'),
                   associate,
                   retire: (session) => pool.retire(session),
                 },
@@ -1746,7 +1951,6 @@ export class RoomHost {
           } finally {
             clearTimeout(timer);
             reviews.delete(job.id);
-            if (!busy()) model = resolveModel();
             render();
           }
           return;
@@ -1760,9 +1964,8 @@ export class RoomHost {
         const text = parts[0].question;
         const queued = op === 'queue' ? {
           id: randomUUID(), text, packet: active()?.token, epoch: generation, room: roomKey, readOnly: r.readOnly,
-          artifact: roomTarget(descriptor()), version: descriptor().snapshotId, model: modelKey(),
+          artifact: roomTarget(descriptor()), version: descriptor().snapshotId, model: modelKey(input.member),
         } : undefined;
-        await approve(row.name, text);
         await guard();
         if (
           runs.get(input.member) !== r ||
@@ -1771,12 +1974,12 @@ export class RoomHost {
           (!r.readOnly && restricted())
         )
           throw Error('任务或权限已变化');
-        const selected = currentModel();
+        const selected = currentModel(input.member);
         if (queued) {
           if (r.job.followUp) throw Error('已有排队请求');
           if (!foreground() || !live() || queued.epoch !== generation || queued.packet !== active()?.token ||
               queued.artifact !== roomTarget(descriptor()) || queued.version !== descriptor().snapshotId ||
-              queued.model !== modelKey()) throw Error('现场已变化，请核对后重新排队');
+              queued.model !== modelKey(input.member)) throw Error('现场已变化，请核对后重新排队');
           r.job.followUp = queued;
           r.job.queued = true;
           try { await history.save(rows); }
@@ -1789,7 +1992,7 @@ export class RoomHost {
           const turn = this.agents.getTimeline(r.sessionId)?.turns.at(-1);
           if (!turn?.turnId) throw Error('尚未开始回合');
           await this.agents.steer(r.sessionId, turn.turnId, text).catch((e) => {
-            throw engineFailure(model.provider, e) ?? e;
+            throw engineFailure(selected.provider, e) ?? e;
           });
           r.watch.renew();
         }
@@ -1831,7 +2034,10 @@ export class RoomHost {
         cancel();
         engine = v;
       }
-      if ((op === 'choose' || op === 'target') && !voice && members.some((m) => m.id === v)) {
+      if (op === 'target' && v === '') {
+        chosen = undefined;
+        target = 'main';
+      } else if ((op === 'choose' || op === 'target') && !voice && members.some((m) => m.id === v)) {
         chosen = op === 'choose' && chosen === v ? undefined : String(v);
         target = chosen ?? 'main';
       }
@@ -1924,8 +2130,7 @@ export class RoomHost {
           throw e;
         }
       }
-      if (op === 'approval' && (v === 'auto' || v === 'confirm')) meta.approval = v;
-      if (['approval', 'engine', 'associate', 'speak', 'invite'].includes(op)) await persist();
+      if (['engine', 'associate', 'speak', 'invite'].includes(op)) await persist();
       if (op === 'materials') readMaterials((v as { files: Upload[] }).files);
       if (op === 'ask' && !voice) {
         if (typeof v === 'string') await ask(v.trim());
@@ -2222,7 +2427,7 @@ export class RoomHost {
     wc.ipc.on('room:action', (event, op, value) => {
       if (!ready || !foreground() || disposed || !valid() || event.senderFrame !== wc.mainFrame || typeof op !== 'string')
         return;
-      if (chat && sidebar) return;
+      if ((chat && sidebar) || ['model', 'respondApproval', 'approveAutoReviewDenial'].includes(op)) return;
       if (op === 'versionPopover') {
         if (!Number.isSafeInteger(value?.id)) return;
         if (value.open) popover = value.id;
@@ -2295,7 +2500,6 @@ export class RoomHost {
       return;
     }
     this.modelListeners.add(refreshModel);
-    model = resolveModel();
     ready = true;
     if (address) {
       this.managed.set(id, { address,
@@ -2321,8 +2525,8 @@ export class RoomHost {
     if (!demo && control) {
       binding = control.attach({
         root, roomId: address?.roomId, artifact: artifactKey, version: () => host.descriptor(id).snapshotId,
-        writable: () => live() && !restricted() && !model.error && model.provider !== 'opencode' && guard.roomRoot.valid(),
-        busy: () => runs.has('main') || switching || changingVersion || deleting || confirming || gate.blocked(root),
+        writable: () => live() && !restricted() && !resolveModel().error && guard.roomRoot.valid(),
+        busy: () => runs.has('main') || switching === 'main' || changingVersion || deleting || confirming || gate.blocked(root),
         wake, changed: () => { if (live()) render(false); },
       }, !!detached);
       if (binding?.unknown()) gate.markUnknown(root);

@@ -5,8 +5,8 @@ import type { CodexModelOption } from '../../types';
 import { ComposerPopover } from './ComposerPopover';
 
 /** Discrete reasoning-effort slider: one stop per level the model supports, lowest on the left. */
-function EffortSlider({ model, effort, onEffortChange }: {
-  model: CodexModelOption;
+export function EffortSlider({ model, effort, onEffortChange }: {
+  model: Pick<CodexModelOption, 'efforts' | 'defaultEffort'>;
   effort: string | null;
   onEffortChange: (effort: string) => void;
 }) {

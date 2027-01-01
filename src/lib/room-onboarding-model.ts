@@ -22,25 +22,27 @@ export function roomEngineChoices(
 ) {
   const engines = ROOM_ENGINES.map((id) => {
     const tool = tools.find((t) => t.id === id);
-    const { auth, version } = checks[id] ?? {};
+    const stale = !!tool?.programId && tool.programId !== checks[id]?.programId;
+    const { auth, version } = stale ? {} : checks[id] ?? {};
     const installed = !!tool?.path && !!tool.launch && !tool.problem && tool.uses?.desktop.ok !== false
-      && version?.issue !== 'not-started';
+      && !version?.issue;
     const enabled = !disabled.includes(id);
     // While a check runs its previous finding can still be attached to the snapshot.
-    const checking = installed && (version?.phase === 'checking' || auth?.phase === 'checking');
+    const checking = tool?.problem === 'checking' || installed && (stale || version?.phase === 'checking' || auth?.phase === 'checking');
     const state = auth?.phase === 'done' && auth.supported ? auth.finding?.state : undefined;
     const ready = installed && enabled && !checking && (state === 'signed-in' || state === 'other-auth');
     const manual = installed && enabled && !checking && state !== 'signed-out' && state !== 'expired';
-    const status = !installed
-      ? tool?.problem === 'chosen-missing' ? '程序路径已失效' : tool?.path ? '无法启动' : '未安装'
-      : !enabled ? '已停用'
+    const missing = !tool || tool.problem === 'not-found';
+    const status = !enabled ? '已停用'
       : checking ? '正在检测…'
+      : !installed ? missing ? '未检测到' : '程序异常'
       : state === 'signed-in' ? '已登录'
       : state === 'other-auth' ? '已认证'
       : state === 'signed-out' ? '未登录'
-      : state === 'expired' ? '登录已过期'
-      : '已安装，登录待终端确认';
-    return { id, name: ROOM_ENGINE_NAMES[id], tool, installed, enabled, checking, ready, manual, status };
+      : state === 'expired' ? '未登录（登录已过期）'
+      : '登录状态未知，登录待终端确认';
+    const reason = !installed && !missing && !checking ? tool?.problemText || version?.detail || '请检查程序路径。' : null;
+    return { id, name: ROOM_ENGINE_NAMES[id], tool, installed, enabled, checking, ready, manual, status, reason };
   });
   // A fast lower-priority CLI must not win the one-click path while a higher
   // priority check is still pending, or change just as the person clicks Next.
@@ -55,7 +57,7 @@ export function roomEngineChoices(
     summary: recommended ? '已就绪：' + recommended.name + '（推荐，' + recommended.status + '）' : '',
     demoEnabled: codex.ready,
     demoHint: codex.ready ? '' : !codex.installed
-      ? '体验内置只读演示房需先安装 Codex（可在上一步配置或安装）'
+      ? '体验内置只读演示房需先安装 Codex。已安装时请返回上一步检查路径。'
       : !codex.enabled ? '请先在设置中启用 Codex，再体验演示房。'
       : codex.checking ? '正在确认 Codex 登录状态…'
       : '体验内置只读演示房需先登录 Codex，请返回上一步登录并复检。',
@@ -77,16 +79,17 @@ export async function saveRoomDefaults(
   id: RoomEngine,
   input: string,
   previous?: AgentModelSetting,
+  selectedEffort?: string | null,
 ) {
   const problem = roomModelProblem(id, input);
   if (problem) throw Error(problem);
   const model = input.trim() || null;
-  const effort = id !== 'opencode' && previous?.cliId === id && previous.model === model ? previous.effort : null;
+  const effort = selectedEffort !== undefined ? selectedEffort : id !== 'opencode' && previous?.cliId === id && previous.model === model ? previous.effort : null;
   const coordinator: AgentModelSetting = { cliId: id, model, effort, mode: 'fixed' };
   // Write only this role. Do not publish a new launcher preference when the Profile rejected it.
   const saved = await api.orchestrationSettings?.set({ agentModels: { coordinator } });
   if (!saved?.ok || saved.settings.agentModels?.coordinator?.cliId !== id ||
-    saved.settings.agentModels.coordinator.model !== model)
+    saved.settings.agentModels.coordinator.model !== model || (saved.settings.agentModels.coordinator.effort ?? null) !== effort)
     throw Error('无法保存默认引擎，请检查设置后重试。');
   prefs.update({ defaultOrchestratorCli: id });
   const synced = await api.artifacts.roomAction({ op: 'preferredCli', value: id });

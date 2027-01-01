@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from 'react';
-import { Maximize2, Minimize2, Plus, X, ChevronDown, ChevronUp } from 'lucide-react';
-import { roomTools, roomToolDescriptions, type roomTabs, type RoomTool } from '../../lib/room-info-tabs-model';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui';
+import { createContext, useContext, useLayoutEffect, useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { Ellipsis, GripVertical, Maximize2, Minimize2, Check, X, ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  entries, roomBadge, moreAlert, slotLabel, type Primary,
+  type roomTabs, type RoomTabs, type RoomCounts, type RoomEntry, type RoomTool,
+} from '../../lib/room-info-tabs-model';
 import { WorkstreamSettingsTab } from '../workstream/WorkstreamSettingsTab';
 import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { type GitViewTarget, gitViewTargetLabel } from '../../lib/git-view-target';
@@ -24,78 +27,239 @@ import type { ArtifactOpen, WorkspaceInspectResult, Workstream } from '../../typ
 import { roomError, type RoomState } from './room-model';
 
 type Tabs = ReturnType<typeof roomTabs>;
-export function RoomInfoBar({
-  tabs,
-  select,
-  close,
-  wide,
-  toggle,
-  dismiss,
-  centered, counts, cwd,
-}: {
-  counts: { waiting: number; running: number; tasks: number; asks: number };
+type Drag = { source: HTMLButtonElement; id: Primary; pointer: number; x: number; y: number };
+const shortcuts = '拖动或 Alt+1–4 换位 · Alt+退格撤销 · Alt+0 恢复默认';
+
+function useSlotDrag(tabs: Tabs, update: (next: RoomTabs) => void) {
+  const drag = useRef<Drag>();
+  const suppressClick = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLElement>(null);
+  const [floating, float] = useState<{ x: number; y: number; target?: HTMLElement }>();
+  const dismiss = (next: RoomTabs) => {
+    if (popup.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+    update(next);
+  };
+  function finish(aborted: boolean) {
+    const current = drag.current;
+    if (current && aborted) suppressClick.current = true;
+    drag.current = undefined;
+    if (current?.source.hasPointerCapture(current.pointer)) current.source.releasePointerCapture(current.pointer);
+    float(undefined);
+  }
+  // Keep the flyout inside the panel, including when a native stage view abuts it.
+  useLayoutEffect(() => {
+    const anchor = trigger.current;
+    const menu = popup.current;
+    if (!anchor || !menu) return;
+    const bar = anchor.parentElement!;
+    const panel = bar.parentElement!;
+    const align = () => {
+      const top = bar.offsetTop + bar.offsetHeight + 3;
+      menu.style.top = top + 'px';
+      menu.style.maxHeight = Math.max(0, panel.clientHeight - top - 6) + 'px';
+      const right = panel.clientWidth - anchor.offsetLeft - anchor.offsetWidth;
+      menu.style.right = Math.max(6, Math.min(right, panel.clientWidth - menu.offsetWidth - 6)) + 'px';
+    };
+    const observer = new ResizeObserver(align);
+    observer.observe(panel);
+    observer.observe(bar);
+    align();
+    return () => observer.disconnect();
+  }, [tabs.more]);
+  useEffect(() => {
+    const cancel = () => {
+      finish(true);
+      if (tabs.more) dismiss(tabs.close());
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || (!drag.current && !tabs.more)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+    // Keep actual slot buttons available as drag sources. Empty bar space is outside.
+    const outside = (event: Event) => {
+      const el = event.target;
+      if (!tabs.more || drag.current || !(el instanceof Element) || popup.current?.contains(el) ||
+          trigger.current?.contains(el) || el.closest('#info .room-slots button')) return;
+      update(tabs.close());
+    };
+    window.addEventListener('keydown', escape, true);
+    window.addEventListener('pointerdown', outside, true);
+    window.addEventListener('focusin', outside, true);
+    window.addEventListener('blur', cancel);
+    return () => {
+      window.removeEventListener('keydown', escape, true);
+      window.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('focusin', outside, true);
+      window.removeEventListener('blur', cancel);
+    };
+  });
+  useLayoutEffect(() => { finish(true); }, [tabs.active, tabs.more, tabs.ctx.offline]);
+  const at = (x: number, y: number) =>
+    document.elementFromPoint(x, y)?.closest<HTMLElement>('#info [data-slot]') ?? undefined;
+  function shortcut(event: React.KeyboardEvent, id?: Primary) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || drag.current) return;
+    const index = Number(event.code.match(/^Digit([1-4])$/)?.[1]) - 1;
+    const next = event.code === 'Backspace' ? tabs.undoLayout()
+      : event.code === 'Digit0' ? tabs.restoreDefault()
+      : id && index >= 0 ? tabs.placeSlot(id, index) : undefined;
+    if (!next) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) dismiss(next);
+  }
+  function source(id: Primary, index: number, menu = false) {
+    const sourceButton = drag.current?.source;
+    const matches = (button?: HTMLElement) =>
+      button?.dataset.entry === id && !!button.closest('.room-catalog') === menu;
+    return {
+      'data-entry': id,
+      'data-slot': index < 4 ? index : undefined,
+      title: entries[id] + ' · ' + shortcuts,
+      'aria-label': entries[id],
+      'aria-pressed': tabs.active === id,
+      'aria-keyshortcuts': 'Alt+1 Alt+2 Alt+3 Alt+4 Alt+Backspace Alt+0',
+      className: [floating && matches(sourceButton) && 'from', matches(floating?.target) && 'drop'].filter(Boolean).join(' '),
+      onKeyDown: (event: React.KeyboardEvent) => shortcut(event, id),
+      onClick(event: React.MouseEvent) {
+        if (!suppressClick.current || !event.detail) dismiss(tabs.pick(id));
+      },
+      onPointerDown(event: React.PointerEvent<HTMLButtonElement>) {
+        if (event.button !== 0 || !event.isPrimary || drag.current) return;
+        event.preventDefault();
+        suppressClick.current = false;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { source: event.currentTarget, id, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+      },
+      onPointerMove(event: React.PointerEvent) {
+        const d = drag.current;
+        const { clientX: x, clientY: y } = event;
+        if (!d || d.pointer !== event.pointerId) return;
+        if (!suppressClick.current && Math.hypot(x - d.x, y - d.y) <= 6) return;
+        suppressClick.current = true;
+        float({ x, y, target: at(x, y) });
+      },
+      onPointerUp(event: React.PointerEvent) {
+        if (drag.current?.pointer !== event.pointerId) return;
+        const target = at(event.clientX, event.clientY);
+        finish(false);
+        if (suppressClick.current) dismiss(target ? tabs.placeSlot(id, Number(target.dataset.slot)) : tabs.close());
+      },
+      onPointerCancel(event: React.PointerEvent) {
+        if (drag.current?.pointer === event.pointerId) finish(true);
+      },
+      onLostPointerCapture(event: React.PointerEvent) {
+        if (drag.current?.pointer === event.pointerId) finish(true);
+      },
+    };
+  }
+  const ghost = floating && drag.current && createPortal(
+    <div aria-hidden className="room-nav-float" style={{ left: floating.x, top: floating.y }}>
+      {entries[drag.current.id]}
+    </div>, document.body);
+  return { source, ghost, trigger, popup, shortcut };
+}
+
+// The root view and both badges consume the same response, even when the body stays mounted.
+const RoomGitContext = createContext<ReturnType<typeof useGitStatus> | null>(null);
+
+export function RoomInfoPanel({ cwd, centered, children }: {
   cwd?: string;
+  centered: boolean;
+  children: ReactNode;
+}) {
+  const git = useGitStatus(cwd);
+  const { refresh } = git;
+  useEffect(() => window.vibeMeet.git?.onChanged?.(() => void refresh({ silent: true })), [refresh]);
+  return (
+    <RoomGitContext.Provider value={git}>
+      <div id="info" className="workspace-right-panel" aria-label={centered ? '关联信息栏' : undefined}>
+        {children}
+      </div>
+    </RoomGitContext.Provider>
+  );
+}
+
+function useRefreshOnCatalogClose(more: boolean, refresh?: ReturnType<typeof useGitStatus>['refresh']) {
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    // A background file change need not emit a Git event or refocus the window.
+    if (wasOpen.current && !more) void refresh?.({ silent: true });
+    wasOpen.current = more;
+  }, [more, refresh]);
+}
+
+export function RoomInfoBar({ tabs, update, wide, toggle, dismiss, centered, counts }: {
+  counts: RoomCounts;
   tabs: Tabs;
-  select: (id: RoomTool) => void;
-  close: (id: RoomTool) => void;
+  update: (next: RoomTabs) => void;
   wide: boolean;
   toggle: () => void;
   dismiss: () => void;
   centered: boolean;
 }) {
-  const { status, refresh } = useGitStatus(cwd);
-  useEffect(() => window.vibeMeet.git?.onChanged?.(() => void refresh({ silent: true })), [refresh]);
-  const badge = (id: RoomTool) => {
-    const warn = id === 'agents' ? counts.waiting : id === 'tasks' ? counts.asks : 0;
-    const count = id === 'agents' ? counts.running : id === 'tasks' ? counts.tasks :
-      id === 'changes' && status?.ok ? status.entries.length : 0;
+  const { status, refresh } = useContext(RoomGitContext)!;
+  const { ctx, slots, active, more, visibleTool, secondary, temporary, catalog } = tabs;
+  const { source, ghost, trigger, popup, shortcut } = useSlotDrag(tabs, update);
+  useRefreshOnCatalogClose(more, refresh);
+  const badge = (id: RoomEntry) => {
+    const { count, warn } = roomBadge(id, counts, ctx.gitReady && status?.ok ? status.entries.length : 0);
     return <>{count > 0 && <b className="room-count">{count}</b>}
-      {warn > 0 && <i className="room-dot" title={warn + (id === 'tasks' ? ' 个待回答' : ' 个待处理')} />}</>;
+      {warn > 0 && <i className="room-dot" title={warn + (id === 'list' ? ' 个待回答' : ' 个待处理')} />}</>;
   };
-  const active = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    active.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [tabs.active]);
   return (
-    <div className="room-nav">
-      <div className="wrp-tabs">
-        {tabs.opened.map((id) => (
-          <span key={id} ref={id === tabs.active ? active : undefined}>
-            <button aria-pressed={id === tabs.active} onClick={() => select(id)}>
-              {roomTools[id]}{badge(id)}
-            </button>
-            {!tabs.fixed.includes(id) && (
-              <button aria-label={'关闭' + roomTools[id]} onClick={() => close(id)}>
-                <X size={12} />
+    <>
+      <div className="room-nav">
+        {ctx.offline ? <strong>目录归档</strong> : <>
+          <div className="room-slots">
+            {slots.map((id, i) => (
+              <button key={i} {...source(id, i)}>
+                <span>{slotLabel(id)}</span>{badge(id)}
               </button>
-            )}
-          </span>
-        ))}
-      </div>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button aria-label="打开面板" title="打开面板">
-            <Plus size={16} />
+            ))}
+          </div>
+          <button ref={trigger} aria-label="更多栏目" title={'更多栏目 · ' + shortcuts}
+            aria-pressed={temporary} aria-expanded={more} aria-controls={more ? 'room-columns' : undefined}
+            onPointerDown={e => e.preventDefault()} onKeyDown={e => shortcut(e)}
+            onClick={e => {
+              update(tabs.toggleMore());
+              if (!more && !e.detail) requestAnimationFrame(() => popup.current?.querySelector('button')?.focus());
+            }}>
+            <Ellipsis size={18} />
+            {moreAlert(slots, counts) && <i className="room-dot" title="有进行中任务或待处理事项" />}
           </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="room-launcher">
-          {tabs.available.map((id) => (
-            <DropdownMenuItem key={id} onSelect={() => select(id)}>
-              <span><span>{roomTools[id]}</span>{badge(id)}{tabs.opened.includes(id) && <em>已打开</em>}</span>
-              <small>{roomToolDescriptions[id]}</small>
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {!centered && (
-        <button aria-label={wide ? '恢复面板宽度' : '宽屏展开'} aria-pressed={wide} onClick={toggle}>
+        </>}
+        <button className="room-widen" aria-label={wide ? '恢复面板宽度' : '宽屏展开'}
+          title={wide ? '恢复面板宽度' : '宽屏展开'} aria-pressed={wide} onClick={toggle}>
           {wide ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
         </button>
+        <button aria-label={centered ? '返回讨论室' : '关闭关联信息'} onClick={dismiss}>
+          <X size={16} />
+        </button>
+      </div>
+      {more && (
+        <section id="room-columns" ref={popup} className="room-catalog" aria-label="全部栏目">
+          {catalog.map((id, i) => (
+            <button key={id} {...source(id, i, true)} data-pinned={i < 4}>
+              <GripVertical size={13} aria-hidden />
+              <span>{slotLabel(id)}</span>{badge(id)}
+              {active === id && <Check size={14} aria-hidden />}
+            </button>
+          ))}
+        </section>
       )}
-      <button aria-label={centered ? '返回讨论室' : '关闭关联信息'} onClick={dismiss}>
-        <X size={16} />
-      </button>
-    </div>
+      {secondary.length > 0 && (
+        <div className="room-secondary">
+          {secondary.map(id => <button key={id} data-entry={id} onClick={() => update(tabs.pick(id))}
+            aria-label={entries[id]} aria-pressed={visibleTool === (id === 'list' ? 'tasks' : id)}>
+            {entries[id]}{badge(id)}
+          </button>)}
+        </div>
+      )}
+      {ghost}
+    </>
   );
 }
 
@@ -175,6 +339,7 @@ export function RoomFooter({
 
 export function RoomInfoBody({
   tool,
+  more,
   project,
   inspection,
   inspectAgain,
@@ -191,6 +356,7 @@ export function RoomInfoBody({
   taskRequest?: { task: string };
   view: (target: StageAgentTarget) => void;
   tool: Exclude<RoomTool, 'archive'>;
+  more: boolean;
   project: Workstream;
   inspection?: WorkspaceInspectResult;
   inspectAgain: () => void;
@@ -206,7 +372,12 @@ export function RoomInfoBody({
   const targetMode = tool === 'changes' || tool === 'worktrees';
   const cwd = targetMode && gitTarget ? gitTarget.worktreePath : project.repos[0].rootPath;
   const ready = inspection?.ok && inspection.gitState === 'ready';
-  const { status, refresh, token } = useGitStatus(ready ? cwd : undefined);
+  // A task's worktree has its own status and must never supply the project badges.
+  const rootGit = useContext(RoomGitContext)!;
+  const inWorktree = cwd !== project.repos[0].rootPath;
+  const worktreeGit = useGitStatus(ready && inWorktree ? cwd : undefined);
+  useRefreshOnCatalogClose(more, ready && inWorktree ? worktreeGit.refresh : undefined);
+  const { status, refresh, token } = inWorktree ? worktreeGit : rootGit;
   const gitRoot = ready && status?.ok && status.isGitRepo ? status.rootPath : null;
   const decorations = useMemo(
     () => (ready && status?.ok && status.isGitRepo ? buildTreeDecorations(status.entries) : null),
@@ -248,14 +419,15 @@ export function RoomInfoBody({
   };
   useEffect(() => {
     const changed = () => void update();
-    const off = window.vibeMeet.git?.onChanged?.(changed);
+    // RoomInfoPanel already refreshes the root on Git events.
+    const off = window.vibeMeet.git?.onChanged?.(inWorktree ? changed : () => bump(n => n + 1));
     window.addEventListener('focus', changed);
     changed();
     return () => {
       off?.();
       window.removeEventListener('focus', changed);
     };
-  }, [refresh, signal]);
+  }, [refresh, inWorktree, signal]);
   useEffect(() => {
     show(null);
     notify('');
@@ -359,7 +531,7 @@ export function RoomInfoBody({
         <option value="auto">全自动直跑</option>
       </select>
       <p>简单需求由林夏直接处理。全自动仅跳过编排计划确认，仍遵守审批和交付策略。</p>
-      <p>主助手引擎请在讨论室设置抽屉中切换。</p>
+      <p>主助手模型与权限请在讨论室输入框底部切换。</p>
       {ready && enabled && <>
         <GitDeliveryChip scope={scope} open={deliveryOpen} onToggle={() => setDeliveryOpen(v => !v)} />
         {deliveryOpen && <GitDeliverySettings scope={scope} onClose={() => setDeliveryOpen(false)} onNotify={notify}/>}

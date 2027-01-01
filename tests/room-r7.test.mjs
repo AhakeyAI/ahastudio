@@ -94,6 +94,8 @@ test('R7 deletion fences both scheduled and late writes and retries interrupted 
   assert.equal(existsSync(file(original).replace('.json', '.meta.json')), false);
   assert.deepEqual(await hb.load(), rows);
   const blocker = file('room:' + b.roomId).replace('.json', '.meta.json');
+  assert.deepEqual(JSON.parse(readFileSync(blocker)).memberConfigs.main, {permission:'auto'});
+  rmSync(blocker);
   mkdirSync(blocker);
   await assert.rejects(d.command({op:'delete', workstreamId:ws.id, confirmed:true, title:ws.title, rooms:[b.roomId]}));
   assert.deepEqual(JSON.parse(readFileSync(state)).purge, ['room:' + b.roomId]);

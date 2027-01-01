@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { openRoomInfo } from './support/room-info.mjs';
 import { initProfile } from './support/profile.mjs';
 
 // Inject only the provider side. Admissions, MCP requests, locks, snapshots,
@@ -173,13 +174,7 @@ async function exercise(t, ctx, scenario) {
   const info = page.locator('#info');
   const open = async (name) => {
     if (!(await info.isVisible())) await page.click('#infoToggle');
-    const tab = info.locator('.wrp-tabs button[aria-pressed]', { hasText: name });
-    if (await tab.count()) await tab.click();
-    else {
-      await info.getByLabel('打开面板', { exact: true }).click();
-      await page.locator('.room-launcher').getByText(name, { exact: true }).click();
-    }
-    await info.locator('.wrp-tabs button[aria-pressed=true]', { hasText: name }).waitFor();
+    await openRoomInfo(info, name);
   };
   const ask = async (text) => {
     if (!(await page.locator('#question').isVisible())) await page.click('#chatToggle');
@@ -276,11 +271,11 @@ async function exercise(t, ctx, scenario) {
   await quitApp(app);
   await leakCheck(ctx);
 }
-spec(
-  '19-room-office-git',
-  'R8 Git OfficeEdit stays isolated until person-approved delivery and clean finalize',
+for (const unconfirmed of [false, true]) spec(
+  '19-room-office-git' + (unconfirmed ? '-offline' : ''),
+  'R8 Git OfficeEdit stays isolated until person-approved delivery and clean finalize ' + (unconfirmed ? '(offline)' : '(confirmed)'),
   (t, ctx) =>
-    exercise(t, ctx, async ({ cwd, page, open, ask, view, text, until, events, shot, info, project, native }) => {
+    exercise(t, ctx, async ({ cwd, page, open, ask, view, text, until, events, shot, info, project, native, electronApp }) => {
       await git(ctx, ['init', '-q', '-b', 'preview'], cwd);
       await git(ctx, ['config', 'user.name', 'Fixture'], cwd);
       await git(ctx, ['config', 'user.email', 'fixture@example.invalid'], cwd);
@@ -290,8 +285,17 @@ spec(
       await git(ctx, ['add', 'index.html', 'office.docx'], cwd);
       await git(ctx, ['commit', '-qm', 'fixture'], cwd);
       const start = await git(ctx, ['rev-parse', 'HEAD'], cwd);
+      // R9 confirmed writers supply the real ceiling. Also exercise the original
+      // offline denial with an unconfirmed driver report, without changing Git or policy code.
+      if (unconfirmed) await electronApp.evaluate(() => {
+        const load = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json');
+        const proto = load('./dist-electron/workstream/workstream-session-sync.js').WorkstreamSessionSync.prototype;
+        const report = proto.onRoomTurn;
+        proto.onRoomTurn = function (info) { return report.call(this, { ...info, effectivePermission: null }); };
+      });
       await project();
       await text('主目录原文');
+      await page.waitForFunction(() => window.roomRuntime?.enabled);
       const before = await view();
       const policy = await page.evaluate(async () => {
         const api = window.vibeMeet.workstream;
@@ -390,7 +394,8 @@ spec(
         const snapshot = (await window.vibeMeet.workstream.snapshot()).snapshot;
         return snapshot.workstreams.find((w) => w.id === snapshot.activeWorkstreamId).autonomy.memberCeiling;
       });
-      assert.equal(ceiling.network, false);
+      assert.equal(ceiling.network, !unconfirmed);
+      assert.deepEqual(ceiling.permission, { permissionMode: unconfirmed ? 'ask' : 'auto', readOnly: false });
       t.diagnostic(JSON.stringify({ dialogs, ceiling }));
       await native.assertClean();
       await page

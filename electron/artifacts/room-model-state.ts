@@ -7,6 +7,9 @@ export interface RoomModel {
   model: string | null;
   effort: string | null;
   error: string | null;
+  blockedSource?: 'antigravity' | 'grok';
+  disabled?: boolean;
+  checking?: boolean;
   images: boolean;
   efforts: boolean;
   supportsSteer: boolean;

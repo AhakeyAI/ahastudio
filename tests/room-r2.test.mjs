@@ -67,6 +67,9 @@ test('R2 sidebar sends blur only during audio and never reports stale background
       },
     },
     './RoomModelSettings': {},
+    './RoomComposerConfigPopover': {},
+    './RoomApprovals': {},
+    '../WindowsSpeech': {},
     './RoomMarkdown': {},
     './RoomIcon': {},
     '../../lib/artifacts/stage-overlay-coordinator': {},
@@ -92,24 +95,151 @@ test('R2 sidebar sends blur only during audio and never reports stale background
   for (const cleanup of cleanups) cleanup?.();
 });
 
-test('R2 native tool order, repository gates, P2, left neighbor and lost binding', () => {
-  const { roomTabs } = renderModule('lib/room-info-tabs-model.ts');
-  for (const git of ['none', 'unborn', undefined]) {
-    const nav = roomTabs({ extra: ['worktrees'], selected: 'worktrees' }, git, false, false);
-    assert.deepEqual(nav.opened, ['files', 'snapshots', 'memory']);
-    assert.equal(nav.active, 'files');
-    assert.equal(nav.available.length, 11);
-    for (const id of ['changes', 'worktrees']) assert.ok(!nav.available.includes(id));
+const model = renderModule('lib/room-info-tabs-model.ts');
+const ready = { gitReady: true, offline: false };
+const folder = { gitReady: false, offline: false };
+const nav = (state, ctx = ready) => model.roomTabs(state, ctx);
+
+test('R10 tool identity, names and one-step file and snapshot views', () => {
+  assert.deepEqual(Object.keys(model.roomTools).sort(),
+    ['agents','archive','board','changes','docs','files','graph','memory','screen','settings','snapshots','tasks','worktrees']);
+  assert.deepEqual(model.defaultSlots.map(id => model.entries[id]), ['文件','任务','版本','协作']);
+  assert.deepEqual(['agents','board','docs','archive','tasks'].map(id => model.roomTools[id]),
+    ['助理','公告','共享文档','目录归档','清单']);
+  assert.deepEqual(['settings','archive','collab','version','tasks'].map(model.slotLabel),
+    ['设置','归档','协作','版本','任务']);
+  const state = model.initialTabs();
+  for (const ctx of [ready,folder]) {
+    assert.equal(nav(state,ctx).visibleTool,'files');
+    assert.deepEqual(nav(state,ctx).secondary,[]);
+    assert.deepEqual(model.childrenOf('files',ctx),[]);
+    assert.deepEqual(model.projectTools,['settings','archive','screen']);
+    assert.deepEqual(nav(model.switchTo(state,'tasks'),ctx).secondary,['list','agents','graph']);
+    assert.deepEqual(nav(model.switchTo(state,'collab'),ctx).secondary,['board','docs','memory']);
+    const version = nav(model.switchTo(state,'version'),ctx);
+    assert.equal(version.visibleTool,'snapshots');
+    assert.deepEqual(version.secondary,ctx.gitReady ? ['snapshots','changes','worktrees'] : []);
+    assert.deepEqual(model.childrenOf('version',ctx),ctx.gitReady ? version.secondary : ['snapshots']);
+    assert.deepEqual(nav(model.switchTo(state,'snapshots'),ctx).secondary,version.secondary);
   }
-  const nav = roomTabs({ extra: [] }, 'ready', true, false);
-  assert.deepEqual(nav.fixed, ['changes', 'files', 'memory', 'screen']);
-  assert.equal(nav.active, 'changes');
-  assert.equal(nav.available.length, 13);
-  const next = roomTabs(nav.open('snapshots'), 'ready', true, false);
-  assert.equal(next.active, 'snapshots');
-  assert.equal(next.close('snapshots').selected, 'screen');
-  assert.deepEqual(roomTabs(next.open('board'), 'ready', true, true).available, ['archive']);
+  for (const [group,leaf,tool] of [['tasks','list','tasks'],['version','snapshots','snapshots'],['collab','board','board']]) {
+    assert.equal(nav(model.switchTo(state,group)).visibleTool,tool);
+    const last = model.childrenOf(group,ready).at(-1);
+    const switched = nav(nav(state).pick(last));
+    assert.equal(switched.active,group);
+    assert.equal(switched.visibleTool,last);
+    assert.equal(nav(model.switchTo(switched.pick('files'),group)).visibleTool,last);
+    assert.equal(nav(switched.pick(leaf)).visibleTool,tool);
+  }
 });
+
+test('R10 only primary entries can swap or replace, keeping content through undo and reset', () => {
+  const start = model.initialTabs();
+  const swapped = nav(start).placeSlot('tasks',0);
+  assert.deepEqual(swapped.saved,['tasks','files','version','collab']);
+  assert.equal(nav(swapped).visibleTool,'files');
+  const open = nav(swapped).toggleMore();
+  assert.equal(nav(open).visibleTool,'files');
+  for (const leaf of ['list','agents','graph','board','docs','memory','snapshots','changes','worktrees'])
+    assert.equal(nav(open).placeSlot(leaf,0),open);
+  const tool = nav(open).placeSlot('settings',1);
+  assert.equal(nav(tool).visibleTool,'files');
+  assert.equal(nav(tool).temporary,true);
+  assert.equal(nav(tool).more,false);
+  assert.deepEqual(nav(tool).catalog,['tasks','settings','version','collab','files','archive','screen']);
+  const collab = nav(tool).pick('board');
+  assert.equal(nav(collab).active,'collab');
+  assert.equal(nav(collab).temporary,false);
+  const placed = nav(collab).placeSlot('screen',3);
+  assert.equal(nav(placed).temporary,true);
+  assert.equal(nav(placed).visibleTool,'board');
+  assert.deepEqual(placed.saved,['tasks','settings','version','screen']);
+  const reset = nav(placed).restoreDefault();
+  assert.deepEqual(reset.saved,model.defaultSlots);
+  let state = reset;
+  for (const previous of [placed,tool,swapped,start]) {
+    state = nav(state).undoLayout();
+    assert.deepEqual(state.saved,previous.saved);
+    assert.equal(nav(state).visibleTool,'board');
+  }
+  assert.deepEqual(nav(state).undoLayout(),state);
+  assert.equal(nav(nav(state).close()).more,false);
+});
+
+test('R10 contextual Git children keep their parent and last view, with direct tools and offline archive', () => {
+  const saved = Object.freeze(['version','settings','files','tasks']);
+  const state = model.initialTabs(saved);
+  const back = model.switchTo(model.switchTo(state,'worktrees'),'version');
+  assert.equal(nav(back,folder).visibleTool,'snapshots');
+  assert.deepEqual(nav(back,folder).secondary,[]);
+  assert.deepEqual(nav(back,folder).slots,saved);
+  assert.equal(nav(back).visibleTool,'worktrees');
+  for (const id of model.projectTools) {
+    const tool = model.switchTo(state,id);
+    assert.equal(nav(tool).visibleTool,id);
+    assert.equal(nav(tool).temporary,!saved.includes(id));
+    assert.deepEqual(nav(tool).secondary,[]);
+    assert.equal(nav(tool).slots,saved);
+    const locked = nav(nav(tool).toggleMore(),{...ready,offline:true});
+    assert.deepEqual(locked.slots,['archive']);
+    assert.deepEqual(locked.catalog,[]);
+    assert.equal(locked.more,false);
+    assert.equal(locked.visibleTool,'archive');
+    assert.equal(locked.placeSlot('archive',0).saved,saved);
+  }
+});
+
+test('R10 global storage validates content, ignores old room keys and tolerates denied reads and writes', t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis,'localStorage',old);
+    else delete globalThis.localStorage;
+  });
+  const saved = ['tasks','version','files','collab'];
+  let raw;
+  const calls = [];
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+    getItem(key) { calls.push(key); return raw; },
+    setItem(key,value) { calls.push(key); raw=value; },
+  }});
+  for (raw of ['{','null','{}','["tasks"]','["files","files","version","collab"]',
+    '["tasks","agents","unknown","board"]','["tasks","agents","__proto__","board"]']) {
+    assert.deepEqual(model.readSlots(),model.defaultSlots);
+  }
+  for (const [rawPins, mapped] of [
+    [['agents','list','worktrees','changes'],saved],
+    [['board','docs','memory','settings'],['collab','settings','files','tasks']],
+    [['snapshots','graph','screen','archive'],['version','tasks','screen','archive']],
+  ]) {
+    raw = JSON.stringify(rawPins);
+    assert.deepEqual(model.readSlots(true),mapped);
+    assert.deepEqual(JSON.parse(raw),mapped);
+    assert.deepEqual(nav(model.initialTabs(),folder).slots,mapped);
+  }
+  model.saveSlots(saved);
+  const first = model.initialTabs();
+  assert.deepEqual(first.saved,saved);
+  nav(first,folder);
+  assert.deepEqual(model.initialTabs().saved,saved);
+  assert.ok(calls.every(key => key === 'aha.discussion.infoSlots.v2'));
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){ throw Error('denied'); }});
+  const session = nav(model.initialTabs()).placeSlot('archive',0);
+  model.saveSlots(session.saved);
+  assert.equal(nav(model.initialTabs(session.saved)).visibleTool,'archive');
+});
+
+test('R10 list, agent, version, change and more badges retain separate counts and warnings', () => {
+  const counts = {tasks:3, asks:1, waiting:2, running:4};
+  for (const [id,count,warn] of [['list',3,1],['agents',4,2],['tasks',3,3],['changes',5,0],['version',5,0],['docs',0,0]])
+    assert.deepEqual(model.roomBadge(id,counts,5),{count,warn});
+  const zeros = {tasks:0,asks:0,waiting:0,running:0};
+  assert.equal(model.roomBadge('version',counts,0).count,0);
+  assert.equal(model.moreAlert(model.defaultSlots,counts),false);
+  const other = ['settings','files','version','collab'];
+  assert.equal(model.moreAlert(other,zeros),false);
+  for (const field of Object.keys(zeros)) assert.equal(model.moreAlert(other,{...zeros,[field]:1}),true);
+});
+
 test('R2 model validation, fallback order, capability matrix and demo lock', async () => {
   const env = {
     installed: ['codex', 'pi', 'claude', 'opencode'],
@@ -416,14 +546,14 @@ test('R4 selected provider uses live read-only restrictions at open, fallback, s
   await check('claude', false);
   env.installed.push('codex');
   for (const provider of ['claude', 'pi', 'opencode']) {
-    await act('model', { mode: 'custom', cliId: provider });
+    await act('model', { member: 'main', modelConfig: { mode: 'custom', cliId: provider } });
     await check(provider, provider === 'opencode');
     restricted.add(provider);
     room.refreshPermissions();
     await check(provider, true);
   }
   restricted.delete('codex');
-  await act('model', { mode: 'global' });
+  await act('model', { member: 'main', modelConfig: { mode: 'global' } });
   await check('codex', false);
   projectLocked = true;
   room.refreshPermissions();

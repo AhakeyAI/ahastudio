@@ -1,0 +1,130 @@
+.room-config-trigger, .rc-initial, .rc-search, .rc-actions,
+.room-config-menu button, .rc-lock {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.room-config-trigger {
+  background: #edf3f1;
+  color: #28443b;
+  font: inherit;
+  border: 0;
+  padding: 7px 10px;
+  border-radius: 18px;
+  min-width: 0;
+  cursor: pointer;
+}
+.room-config-trigger span, .rc-models span, .rc-models small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.room-config-trigger svg, .room-config-menu svg { flex: none; }
+.room-config-trigger[data-permission="full-access"] svg:first-child, .room-config-menu button[data-current="full-access"] { color: #cb5a09; }
+.rc-initial { font-size: 13px; justify-content: space-between; padding: 8px 0; min-width: 0; }
+.rc-initial > span { min-width: 0; }
+.rc-initial > span small { display: block; color: #66786f; line-height: 1.5; font-size: 11px; }
+.rc-initial .room-config-trigger { max-width: 55%; }
+.room-config-menu {
+  --asv-ink: #263832;
+  --asv-ink-strong: #253a33;
+  --asv-ink-2: #49695d;
+  --workspace-accent: #18795c;
+  --workspace-bg: white;
+  position: relative;
+  z-index: 10000;
+  box-sizing: border-box;
+  width: min(400px, calc(100vw - 24px));
+  max-height: min(720px, var(--radix-popover-content-available-height));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  background: white;
+  color: #263832;
+  border: 1px solid #dfe6e3;
+  border-radius: 16px;
+  box-shadow: 0 10px 38px #142f2526, 0 2px 5px #142f2510;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+.room-config-menu button, .room-config-menu input, .room-approval input, .room-approval button {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.room-config-menu button, .room-approval button { text-align: left; cursor: pointer; }
+.room-config-menu button:hover:enabled { background: #f3f6f5; }
+.room-config-menu button[aria-pressed=true] { color: #146148; background: #ebf6f1; }
+.room-config-menu button:disabled { opacity: .55; cursor: default; }
+.room-config-menu .rc-permission {
+  font-weight: 550;
+  max-width: 100%;
+  white-space: nowrap;
+  margin: -3px 0 7px -4px;
+}
+.room-config-menu .rc-permission:disabled { opacity: 1; color: #58645e; }
+.rc-permission span { overflow: hidden; text-overflow: ellipsis; }
+.rc-engines button, .rc-models button { width: 100%; }
+.rc-models button > span { flex: 1; }
+.rc-tiers {
+  z-index: 10002;
+  width: min(324px, calc(100vw - 24px));
+  box-sizing: border-box;
+  padding: 5px;
+  color: #263832;
+  background: white;
+  border: 1px solid #dfe6e3;
+  border-radius: 12px;
+  box-shadow: 0 9px 30px #142f2526, 0 2px 5px #142f2510;
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+.rc-tiers [data-tier] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  cursor: pointer;
+  border-radius: 7px;
+  outline: none;
+}
+.rc-tiers [data-tier] span { flex: 1; }
+.rc-tiers [data-highlighted] { background: #edf5f2; }
+.rc-tiers [data-tier="full-access"] { color: #ae4708; }
+.rc-tiers [data-tier="full-access"][data-highlighted] { background: #fff2e8; }
+.rc-warning { color: #95440e; margin-top: 4px; border-top: 1px solid #ecebe7; padding: 5px 9px; }
+.rc-warning p { font-size: 12px; line-height: 1.45; margin: 2px 0; }
+.rc-warning p:first-child:not(:nth-last-child(2)) { color: #465650; }
+.room-config-menu small { display: block; font-size: 11px; line-height: 1.5; color: #606d69; }
+.room-config-menu [role="alert"] { color: #b43f22; }
+.rc-search, .room-config-menu .rc-id { background: #f4f6f5; border-radius: 8px; padding: 2px 5px 2px 9px; }
+.rc-search input { flex: 1; outline: 0; padding-left: 0; }
+.rc-search:focus-within, .room-config-menu .rc-id:focus { outline: 1px solid #7eb298; }
+.rc-search button[aria-busy=true] svg { animation: rc-turn .9s linear infinite; }
+@keyframes rc-turn { to { transform: rotate(360deg); } }
+.rc-browser { display: grid; grid-template-columns: 137px minmax(0, 1fr); margin: 9px 0; }
+.rc-engines { overflow: auto; max-height: clamp(140px, calc(var(--radix-popover-content-available-height) - 280px), 208px); padding-right: 7px; border-right: 1px solid #e5ebe8; }
+.rc-engines button { min-height: 34px; }
+.rc-models { overflow: auto; max-height: clamp(140px, calc(var(--radix-popover-content-available-height) - 280px), 208px); padding-left: 6px; }
+.rc-models button { justify-content: space-between; }
+.rc-models em { color: #307657; margin-left: 4px; font-size: 11px; font-style: normal; }
+.room-config-menu .rc-id { padding: 8px 10px; width: 100%; margin-bottom: 5px; }
+.room-config-menu fieldset { border: 0; min-width: 0; margin: 0; padding: 0; }
+.room-config-menu .asv-effort-input { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; cursor: pointer; }
+.rc-actions { justify-content: flex-end; margin-top: 8px; }
+.rc-actions button:first-child:not(:last-child) { margin-right: auto; }
+.room-config-menu .rc-actions button:last-child, #chat .room-approval .rc-actions button:last-child {
+  color: white; background: #226b55; border-radius: 8px; padding: 6px 16px;
+}
+#chat .room-approval {
+  padding: 10px; font-size: 12px; line-height: 1.55; background: #f5f9f8; border: 1px solid #ccddd8;
+  border-radius: 12px; margin-bottom: 7px; max-height: 32vh; overflow: auto; overflow-wrap: anywhere;
+}
+#chat .room-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0; font-size: 12px; }
+#chat .room-approval input { background: white; border: 1px solid #dae1df; width: 100%; margin-top: 5px; }
+#chat .room-approval .asv-approval-flags { color: #a74605; }

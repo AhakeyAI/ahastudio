@@ -82,6 +82,37 @@ async function fixture(t) {
   return {control,binding,endpoint,writer,teams,ws,root,tmp,state,id,calls,queue,wakes,create,attach,bindTask,swarm,service};
 }
 
+test('R9 a disabled coordinator loses its grant, defers new dispatch and retains the completion wake',async t=>{
+  const {control,binding,state,id,queue,wakes,calls,writer}=await fixture(t);
+  await control.claim(id);
+  control.bind(id,'direct');
+  assert.ok(control.check(id,'direct','AskUser',{}));
+  writer.status='running';
+  state.writable=false;
+  binding.update();
+  assert.equal(binding.state().enabled,false);
+  assert.ok(control.paused(id));
+  assert.equal(control.check(id,'direct','AskUser',{}),false);
+  assert.match(control.workerIssue(id,writer.id),/暂停/);
+  assert.equal(calls.at(-1),'revoke project');
+  assert.equal(calls.some(c=>String(c).includes('stop')),false);
+  writer.status='idle';
+  let consumed=0;
+  queue.enqueue(id,{kind:'task-in-review',priority:'P1',text:'complete',consume:()=>consumed++});
+  assert.equal((await queue.flush(id)).status,'busy');
+  assert.equal(queue.pending(id).length,1);
+  assert.equal(wakes.length,0);
+  state.writable=true;
+  binding.update();
+  assert.equal(binding.state().enabled,true);
+  assert.equal(control.check(id,'direct','AskUser',{}),false);
+  await queue.flush(id);
+  assert.equal(consumed,1);
+  assert.equal(queue.pending(id).length,0);
+  assert.deepEqual(wakes.map(w=>w[0]),['room']);
+  assert.equal(calls.at(-1),'resume');
+});
+
 test('R6a structured proposals, phase/role gate, native room tool allowlist and nested team binding',async t=>{
   assert.equal(readRoomPlan('直接答复'),undefined);
   const invalid=plan();delete invalid.id;invalid.tasks[0].dependsOn=[2];

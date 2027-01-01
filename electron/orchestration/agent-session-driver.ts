@@ -204,7 +204,12 @@ export interface PermissionApplyResult {
 }
 
 /** Permission fields every `open` / `startTurn` input may carry. */
+export type RoomAccountQuery = (method: 'config/read' | 'configRequirements/read' | 'account/read' | 'accountSession/list', params: Record<string, unknown>) => Promise<unknown>;
+export type RoomAccountCheck = (query: RoomAccountQuery, serverHome?: string) => Promise<void>;
+
 export interface DriverPermissionInput {
+  /** Host-only final room check, after async setup and before writing a prompt. */
+  dispatchAllowed?: () => boolean;
   /** The 5-choice state; wins over the legacy `policy` when both are given. */
   permission?: AgentPermissionState;
   /** Absent means `sandboxed-worker`: a caller must opt in to unsandboxed full access. */
@@ -260,6 +265,9 @@ export interface AgentSessionDriver {
   open(input: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     roomDemo?: boolean;
+    roomAccountCheck?: RoomAccountCheck;
+    /** Host-owned per-thread receipt digests, never sent to the provider. */
+    roomTurnKeys?: string[];
     roomRoot?: RoomRootBinding;
     roomPolicy?:'workspace-write'|'read-only';
     network?: boolean; developerInstructions?: string;
@@ -280,7 +288,7 @@ export interface AgentSessionDriver {
   /** Models the live process offered for this conversation; Codex lists its own through `CodexCatalog`. */
   models?(): CodexModelOption[];
   /** Compacts the provider conversation's context window (Codex `thread/compact/start`). */
-  compactThread?(turnKey: string): Promise<TurnDelivery>;
+  compactThread?(turnKey: string, stillOwned?: () => boolean): Promise<TurnDelivery>;
   /** Uploads thread logs and an optional reason to the provider (Codex `feedback/upload`). */
   uploadFeedback?(reason?: string): Promise<{ feedbackId: string }>;
   /** Reads, updates, or clears the thread's goal (Codex `thread/goal/*`). */

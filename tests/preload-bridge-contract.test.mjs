@@ -59,6 +59,7 @@ test('preload routes payload-shaping methods with exact positional and object co
     ['shellPty.resize', () => api.shellPty.resize('p', 24, 80), 'shell-pty:resize', [{ ptyId: 'p', rows: 24, cols: 80 }]],
     ['shellPty.kill', () => api.shellPty.kill('p'), 'shell-pty:kill', [{ ptyId: 'p' }]],
     ['localTools.refresh empty', () => api.localTools.refresh(), 'local-tools:refresh', [{}]],
+    ['localTools.scanClis fixed scope', () => api.localTools.scanClis({ ids: ['x'] }), 'local-tools:scan-clis', [{}]],
     ['localTools.refresh ids', () => api.localTools.refresh(['a']), 'local-tools:refresh', [{ ids: ['a'] }]],
     ['localTools.checks whitelist', () => api.localTools.checks({ ids: ['a'], kinds: ['k'], force: true, manual: false, extra: 1 }), 'local-tools:checks', [{ ids: ['a'], kinds: ['k'], force: true }]],
     ['localTools.environment empty', () => api.localTools.environment(), 'local-tools:environment', [{}]],

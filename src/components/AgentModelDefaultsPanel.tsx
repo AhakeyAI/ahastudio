@@ -1,3 +1,4 @@
+import { InitialMain } from './artifacts/RoomComposerConfigPopover';
 import { useState, useSyncExternalStore } from 'react';
 import { customKindRole, globalKindRows, globalModelRows, globalSetting, KIND_LIMITS, storedSettings } from '../lib/agent-model-settings';
 import { launcherPrefs } from '../lib/launcher-catalog';
@@ -23,6 +24,14 @@ export function AgentModelDefaultsPanel({ settings, onSave }: {
           <Button variant="outline" size="sm" onClick={() => setEditing('coordinator')}>编辑</Button>
         </div>
         <p>协调者、Task agent 和 Swarm 成员默认使用的 CLI、模型和思考等级。每个 Workstream 可以在右侧「设置」标签里单独修改，只影响它自己。</p>
+        <InitialMain key={JSON.stringify(models.coordinator)} scope={{ onboarding: true }} defaultPick
+          change={async ({ modelConfig: pick }) => {
+            if (pick?.mode !== 'custom') return false;
+            const coordinator = { cliId: pick.cliId, model: pick.model ?? null, effort: pick.effort ?? null, mode: 'fixed' as const };
+            if (!await onSave({ agentModels: { coordinator } })) return false;
+            launcherPrefs.update({ defaultOrchestratorCli: pick.cliId });
+            return (await window.vibeMeet.artifacts.roomAction({ op: 'preferredCli', value: pick.cliId })).ok;
+          }} />
         <AgentModelRows rows={globalModelRows(models, prefs.defaultOrchestratorCli)} kindRows={globalKindRows(models, kinds)} onEdit={setEditing} onAddKind={addKind} canAddKind={kinds.length < KIND_LIMITS.count} />
       </div>
       {editing && (

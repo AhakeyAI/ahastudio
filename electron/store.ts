@@ -1,4 +1,6 @@
 import { safeStorage } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { AppState } from './persistence/sqlite/client.js';
 import {
   normalizeOrchestrationSettings,
@@ -66,6 +68,8 @@ export interface Settings {
   onboarding?: OnboardingRecord;
   /** Per-CLI default environment variables injected into launched terminals and direct sessions. */
   cliEnv?: CliEnvSettings;
+  /** Stable thread boundary without storing environment values or a digest in room history. */
+  codexEnvRevision?: string;
   /** Application auto-update preferences (channel isolation, background check, auto download). */
   appUpdate?: AppUpdateSettings;
 }
@@ -169,6 +173,9 @@ function patchedSettings(patch: Partial<Settings>): Settings {
   const next: Settings = { ...current, ...patch, schemaVersion: 2 };
   for (const key of Object.keys(patch) as (keyof Settings)[]) {
     if (patch[key] === undefined) delete next[key];
+  }
+  if (Object.hasOwn(patch, 'cliEnv') && !isDeepStrictEqual(current.cliEnv?.codex ?? {}, next.cliEnv?.codex ?? {})) {
+    next.codexEnvRevision = randomUUID();
   }
   // Explicit clears must also work when decryption failed and no plaintext is cached.
   if (Object.hasOwn(patch, 'voicePolishApiKey') && (!next.voicePolishApiKey || next.voicePolishApiKey !== current.voicePolishApiKey)) {

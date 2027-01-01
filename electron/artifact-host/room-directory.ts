@@ -11,7 +11,7 @@ import type { ArtifactDescriptor } from '../artifacts/surface-types.js';
 
 const room = z.strictObject({
   id: z.uuid(), title: z.string().min(1), pinned: z.boolean(), primary: roomProduct.optional(),
-  original: z.string().min(1).optional(),
+  original: z.string().min(1).optional(), unopened: z.literal(true).optional(),
 });
 const project = z.strictObject({
   id: z.string().min(1), title: z.string().optional(), pinned: z.boolean(), hidden: z.boolean(),
@@ -30,7 +30,7 @@ const schema = z.strictObject({
 type State = z.infer<typeof schema>;
 type Entry = z.infer<typeof room>;
 function historyKey(r: Entry) { return r.original ?? 'room:' + r.id; }
-function fresh(title = '项目讨论室'): Entry { return { id: randomUUID(), title, pinned: false }; }
+function fresh(title = '项目讨论室'): Entry { return { id: randomUUID(), title, pinned: false, unopened: true }; }
 function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every(id => b.includes(id));
 }
@@ -40,7 +40,7 @@ function first(p: RoomProject) {
   p.selected = r.id;
 }
 function view(s: State): RoomProject[] {
-  return s.projects.map(p => ({ ...p, rooms: p.rooms.map(({ original, ...r }) => r) }));
+  return s.projects.map(p => ({ ...p, rooms: p.rooms.map(({ original, unopened, ...r }) => r) }));
 }
 
 // Wake recovery runs before the shell opens. Read only the committed index:
@@ -107,6 +107,7 @@ export class RoomDirectory {
             const [, meta] = await Promise.all([legacy.load(), legacy.metadata()]);
             runMode = meta.runMode;
             r.original = key;
+            delete r.unopened;
           }
           next.claimed.push(key);
         }
@@ -192,7 +193,7 @@ export class RoomDirectory {
       return { projects: view(next) };
     });
   }
-  select(input: RoomSelection, d: ArtifactDescriptor, current: () => boolean, detached = false) {
+  select(input: RoomSelection, d: ArtifactDescriptor, current: () => boolean, detached = false, validateInitial?: () => RoomSelection['initialMain'] | void) {
     return this.serialize(async () => {
       const next = await this.load();
       const { p, ws } = this.project(next, input.workstreamId);
@@ -214,6 +215,11 @@ export class RoomDirectory {
         r.title = label;
         for (let i = 2; p.rooms.some(other => other.title === r.title); i++) r.title = label + ' · ' + i;
         p.rooms.push(r);
+      }
+      if (r.unopened && !detached && !input.unavailable) {
+        const initial = validateInitial?.() ?? input.initialMain;
+        await new RoomHistory(this.dir, historyKey(r)).initializeMain(initial ?? {});
+        delete r.unopened;
       }
       p.selected = r.id;
       if (!current()) throw Error('项目或产物已切换。');

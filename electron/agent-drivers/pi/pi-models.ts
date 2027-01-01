@@ -22,12 +22,17 @@ export function parsePiListModelsOutput(stdout: string): CodexModelOption[] {
   const models: CodexModelOption[] = [];
   for (let i = headerIndex + 1; i < lines.length; i++) {
     const trimmed = lines[i]?.trim();
-    if (!trimmed) continue;
+    if (!trimmed && !models.length) continue;
+    if (HEADER_RE.test(trimmed)) continue;
     const cols = trimmed.split(/\s+/u);
-    if (cols.length < 6) continue;
+    // Stop at the table boundary. In particular, login advice and arbitrary
+    // prose following a valid table must not become selectable model IDs.
+    if (cols.length !== 6 || !cols.slice(2, 4).every(n =>
+      /^\d+(?:\.\d[km]|[km])?$/iu.test(n) && Number.parseFloat(n) > 0) ||
+      !cols.slice(4).every(v => /^(?:yes|no)$/iu.test(v))) break;
     const provider = cols[0]!;
     const modelId = cols[1]!;
-    if (!provider || !modelId || provider.startsWith('-') || modelId.startsWith('-')) continue;
+    if (!provider || !modelId || provider.startsWith('-') || modelId.startsWith('-')) break;
     const id = `${provider}/${modelId}`;
     if (seen.has(id)) continue;
     seen.add(id);
@@ -51,6 +56,8 @@ export interface ProbePiModelsOptions {
   cwd?: string;
   env?: Readonly<Record<string, string>>;
   timeoutMs?: number;
+  /** No auto-discovered extensions may execute during room discovery. */
+  roomDiscovery?: boolean;
 }
 
 /**
@@ -63,11 +70,12 @@ export async function probePiModels(options: ProbePiModelsOptions = {}): Promise
   try {
     child = spawnAgentProcess({
       command: 'pi',
-      args: ['--offline', '--no-mcp', '--list-models'],
+      args: ['--offline', '--no-mcp', ...(options.roomDiscovery ? ['--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes'] : []), '--list-models'],
       cwd: options.cwd ?? homedir(),
       ...(options.env ? { env: options.env } : {}),
     });
   } catch {
+    if (options.roomDiscovery) throw Error('目录查询失败');
     return [];
   }
   const proc = new AgentProcessHandle(child);
@@ -89,6 +97,12 @@ export async function probePiModels(options: ProbePiModelsOptions = {}): Promise
   }, timeoutMs);
   try {
     const { code } = await proc.closed;
+    if (options.roomDiscovery) {
+      if (timedOut) throw Error('目录查询超时');
+      if (code !== 0 || stdout.length >= MAX_STDOUT_BYTES) throw Error('目录查询失败');
+      // A yes/no thinking column is not a list of supported levels.
+      return parsePiListModelsOutput(stdout).map(row => ({ ...row, efforts: [] }));
+    }
     if (timedOut || code !== 0) return [];
     return parsePiListModelsOutput(stdout);
   } finally {

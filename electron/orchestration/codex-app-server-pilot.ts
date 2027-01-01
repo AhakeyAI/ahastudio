@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { runtimeLog } from '../diagnostics/runtime-logger.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
@@ -35,7 +36,7 @@ const AUTO_SANDBOX_TIMEOUT_MS = 2_000;
 export const CODEX_QUERY_METHODS = new Set([
   'model/list', 'skills/list', 'skills/config/write', 'plugin/installed', 'fuzzyFileSearch', 'account/rateLimits/read',
   // Read-only, called with refreshToken: false so it never refreshes or rewrites the stored login.
-  'account/read',
+  'account/read', 'configRequirements/read', 'accountSession/list',
   'thread/list', 'thread/read', 'thread/archive', 'thread/unarchive', 'feedback/upload', 'config/read', 'mcpServerStatus/list',
 ]);
 const OUTPUT_LIMIT = 512 * 1024;
@@ -45,10 +46,24 @@ const CHILD_CLOSE_TIMEOUT_MS = 3_000;
 type Obj = Record<string, unknown>;
 type RpcId = string | number;
 
+// Correlate protocol acknowledgements without storing raw IDs, paths, accounts
+// or message content. A missing provider field stays unknown, never an echo.
+const receiptTag = (value?: string | null) => value ? createHash('sha256').update(value).digest('hex').slice(0, 16) : null;
+
 interface ActiveTurn {
+  // A room's RPC acknowledgement is authoritative. A notification may be
+  // queued before that acknowledgement, but may also be a previous turn.
+  unconfirmed?: { messages: Obj[]; bytes: number };
+  requestedModel?: string | null;
+  requestedEffort?: string | null;
   turnKey: string;
   id: string | null;
   messages: Map<string, string>;
+  phases?: Map<string, string>;
+  completedMessages?: Set<string>;
+  sealedText?: Map<string, string>;
+  conflicts?: Set<string>;
+  maintenance?: boolean;
   /** Announced `fileChange` target paths by `itemId`, used when `item/fileChange/requestApproval` omits `changes`. */
   fileChangePaths: Map<string, string[]>;
   /** Thread token total before this turn; null when unknown (first turn after a resume). */
@@ -184,7 +199,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
   const done = completedAt !== undefined ? { completedAt } : {};
   switch (item.type) {
     case 'agentMessage':
-      return { id, kind: 'message', role: 'assistant', ...(typeof item.text === 'string' && item.text ? { text: item.text } : {}),
+      return { id, kind: 'message', role: 'assistant', ...(typeof item.text === 'string' && (item.text || completedAt !== undefined) ? { text: item.text } : {}),
         ...(completedAt !== undefined ? { status: 'completed' as const } : {}), ...done };
     case 'reasoning': {
       const summary = Array.isArray(item.summary) ? item.summary.filter((s): s is string => typeof s === 'string').join('\n\n') : '';
@@ -361,6 +376,7 @@ export function codexAppServerArgs(
 export function launchCodexPilot(options: {
   cwd: string;
   diagnostics?: boolean;
+  roomDirectory?: boolean;
   /** Extra process environment for the worker (the Git guard); direct sessions pass nothing. */
   env?: Record<string, string>;
   /**
@@ -408,6 +424,7 @@ export function launchCodexPilot(options: {
     options.mcp?.requiredTool ?? null,
     options.diagnostics === true,
     options.mcp?.warmTool ?? null,
+    options.roomDirectory === true,
   );
 }
 
@@ -440,12 +457,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private projectedAutoSandbox: CodexWorkspaceSandbox | undefined;
   private network = false;
   private roomDemo = false;
+  private initializedHome?: string;
+  private roomAccountCheck?: import('./agent-session-driver.js').RoomAccountCheck;
   private roomPolicy?:'workspace-write'|'read-only';
   private effectivePolicy(state:AgentPermissionState):CodexPermissionPolicy|null {
     const wanted=codexPermissionPolicy(state,this.scope);
     if(!this.roomPolicy)return wanted;
-    if(wanted?.sandbox!==this.roomPolicy)throw Error('讨论室权限已变化，请重新开始回合');
-    return {sandbox:this.roomPolicy,approvalPolicy:'never'};
+    if (!wanted || state.readOnly !== (this.roomPolicy === 'read-only'))
+      throw Error('讨论室权限已变化，请重新开始回合');
+    return state.readOnly ? { sandbox: 'read-only', approvalPolicy: 'never' } : wanted;
   }
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
@@ -454,6 +474,19 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private readonly stderrRedactor: StreamingSecretRedactor;
   private outputTurnKey: string | null = null;
   private disconnected = false;
+  private roomTurnKeys: string[] = [];
+  private readonly observedTurns = new Set<string>();
+
+  private roomTurnKey(id: string) {
+    return createHash('sha256').update(JSON.stringify([this.threadId, id])).digest('hex');
+  }
+
+  private rememberTurn(id: string) {
+    const key = this.roomTurnKey(id);
+    if (this.observedTurns.has(key) || this.roomTurnKeys.length >= 4096) return;
+    this.observedTurns.add(key);
+    this.roomTurnKeys.push(key);
+  }
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private initialized: Promise<void> | null = null;
@@ -478,6 +511,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly diagnostics = false,
     /** Non-fatal Aha MCP tool warmed up in `open()` so Codex never caches an empty catalog before Turn 1. */
     private readonly warmMcpTool: string | null = null,
+    private readonly roomDirectory = false,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -539,9 +573,11 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get latestTurnKey(): string | null { return this.outputTurnKey; }
   get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
-  async open({ cwd, model, effort, policy, resumeSessionId, roomPolicy, roomDemo, network = false, developerInstructions, permission, executionScope }: {
+  async open({ cwd, model, effort, policy, resumeSessionId, roomPolicy, roomDemo, roomAccountCheck, roomTurnKeys, network = false, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     roomDemo?: boolean;
+    roomAccountCheck?: import('./agent-session-driver.js').RoomAccountCheck;
+    roomTurnKeys?: string[];
     roomPolicy?:'workspace-write'|'read-only';
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
@@ -552,7 +588,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     if (roomDemo && (roomPolicy !== 'read-only' || network)) throw Error('演示房仅允许离线只读讨论');
     this.roomDemo=!!roomDemo;
     this.roomPolicy=roomPolicy;
-    if(roomPolicy && (policy!==roomPolicy||network!==(roomPolicy==='workspace-write')))throw Error('讨论室授权不匹配');
+    this.roomAccountCheck = roomAccountCheck;
+    if(roomPolicy && ((policy==='full-auto'?'workspace-write':policy)!==roomPolicy||network!==(roomPolicy==='workspace-write')))throw Error('讨论室授权不匹配');
     const wanted = this.effectivePolicy(effective);
     const label = permission ? `${effective.permissionMode}${effective.readOnly ? '+read-only' : ''}` : policy;
     this.opening = true;
@@ -572,6 +609,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         } : {}),
         ...(roomDemo ? {developerInstructions:'内置演示房。只根据消息和选区回答，禁止运行任何命令、工具、构建或联网。'} : developerInstructions ? { developerInstructions } : {}),
       };
+      await this.verifyRoomAccount();
       const result = object(resumeSessionId
         ? await this.request('thread/resume', { threadId: resumeSessionId, ...settings, excludeTurns: true })
         : await this.request('thread/start', settings));
@@ -584,11 +622,31 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       this.appliedPermission = effective;
       this.appliedPolicy = wanted;
       this.network = network;
-      this.effectiveModel = string(result.model) ?? model;
+      const reported = string(result.model);
+      if (roomPolicy && !roomDemo) {
+        runtimeLog.info('room-codex', 'thread', {
+          thread: receiptTag(id), requested: receiptTag(model), reported: receiptTag(reported), resume: !!resumeSessionId,
+        });
+        if (roomAccountCheck && result.modelProvider !== undefined && result.modelProvider !== 'openai')
+          throw Error('Codex 会话的服务来源与核准的来源不一致，未发送。');
+        if (model && reported && reported !== model) throw Error('Codex 确认的模型与选择不一致，未发送。');
+      }
+      this.effectiveModel = reported ?? model;
       this.effectiveEffort = string(result.reasoningEffort) ?? null;
       // The resumed thread's running token total is unknown until Codex reports it.
       if (resumeSessionId) this.tokenTotal = null;
       this.threadId = id;
+      if (roomPolicy) {
+        this.roomTurnKeys = roomTurnKeys ?? [];
+        this.observedTurns.clear();
+        for (const key of this.roomTurnKeys) this.observedTurns.add(key);
+        const history = object(result.thread).turns;
+        if (Array.isArray(history)) for (const entry of history) {
+          const previous = string(object(entry).id);
+          if (previous?.trim()) this.rememberTurn(previous);
+        }
+        if (resumeSessionId && !this.observedTurns.size) throw Error('缺少旧会话的回合记录，无法核对回复。');
+      }
       if (this.requiredMcpTool) {
         // Codex may cache an empty MCP catalog prepared before the first turn.
         const found = await this.checkAhaMcpTool(id, this.requiredMcpTool);
@@ -756,13 +814,27 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
   }
 
+  // Never open a second server for identity. The same process that will
+  // receive the thread or prompt must attest to its selected account.
+  async roomHome() {
+    await this.initialize();
+    return this.initializedHome;
+  }
+
+  private async verifyRoomAccount() {
+    if (this.roomAccountCheck) await this.roomAccountCheck((method,params) => this.query(method,params), this.initializedHome);
+  }
+
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
   private initialize(): Promise<void> {
     this.initialized ??= this.request('initialize', {
       clientInfo: appClientInfo(),
-      ...(this.diagnostics ? { capabilities: { experimentalApi: true } } : {}),
+      ...((this.diagnostics || this.roomAccountCheck || this.roomDirectory) ? { capabilities: { experimentalApi: true } } : {}),
     }).then(
-      () => this.write({ method: 'initialized' }),
+      result => {
+        this.initializedHome = string(object(result).codexHome);
+        this.write({ method: 'initialized' });
+      },
       (error: unknown) => {
         this.initialized = null;
         throw error;
@@ -811,7 +883,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     });
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [], permission, executionScope }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [], permission, executionScope, dispatchAllowed }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
@@ -833,9 +905,18 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     if(this.roomPolicy && (network??this.network)!==(this.roomPolicy==='workspace-write'))return {status:'not_accepted',reason:'讨论室联网权限已变化'};
     const networkAccess = network ?? this.network;
     const sandboxPolicy = wanted ? await this.turnSandboxPolicy(wanted, networkAccess) : undefined;
-    if (!this.alive || !this.threadId || this.active) {
+    if (this.roomAccountCheck) {
+      try { await this.verifyRoomAccount(); }
+      catch { return { status: 'not_accepted', reason: 'Codex 授权环境未核准，未发送。' }; }
+    }
+    // The account RPC may have yielded while the room, queue or catalog changed.
+    // Keep the final local decision and the stdin write in the same synchronous turn.
+    if (!this.alive || !this.threadId || this.active || this.stopping) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
     }
+    if (this.roomPolicy && this.roomTurnKeys.length >= 4096)
+      return { status: 'not_accepted', reason: '讨论线程已达到可核对的回合上限，请重新打开讨论室。' };
+    if (dispatchAllowed && !dispatchAllowed()) return { status: 'not_accepted', reason: '模型或授权已变化，请重新核对。' };
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: ActiveTurn = {
@@ -844,6 +925,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     };
     this.active = turn;
     const turnEffort = effort === undefined ? this.wantedEffort : effort;
+    if (this.roomPolicy) turn.unconfirmed = { messages: [], bytes: 0 };
+    turn.requestedModel = model ?? this.effectiveModel;
+    turn.requestedEffort = turnEffort;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
       this.outputBuffer.reset();
@@ -861,7 +945,21 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         } : {}),
       }));
       const id = string(object(result.turn).id);
-      if (!id) throw new Error('Codex did not acknowledge a turn ID');
+      const acknowledgedThread = object(result.turn).threadId;
+      if (!id?.trim() || (this.roomPolicy && ((result.threadId !== undefined && result.threadId !== this.threadId) ||
+          (acknowledgedThread !== undefined && acknowledgedThread !== this.threadId))))
+        throw new Error('Codex did not acknowledge the current thread and turn ID');
+      if (this.roomPolicy && (this.observedTurns.has(this.roomTurnKey(id)) || this.roomTurnKeys.length >= 4096)) {
+        // The request was written. Do not attribute an ambiguous reply, replay
+        // buffered events, or authorize tools on the basis of this response.
+        if (!this.roomDemo) runtimeLog.info('room-codex', 'completed', {
+          thread: receiptTag(this.threadId), turn: receiptTag(id), replied: false, completed: false, ambiguous: true,
+        });
+        throw Error('请求已写出，Codex 回合编号无法核对，请检查结果，勿重复发送。');
+      }
+      if (this.roomPolicy && !this.roomDemo) runtimeLog.info('room-codex', 'accepted', {
+        thread: receiptTag(this.threadId), turn: receiptTag(id), requested: receiptTag(turn.requestedModel), effort: receiptTag(turnEffort),
+      });
       this.wantedEffort = turnEffort;
       if (model) this.effectiveModel = model;
       if (turnEffort) this.effectiveEffort = turnEffort;
@@ -870,10 +968,16 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       if (wanted) this.appliedPolicy = wanted;
       this.emitPermissionState();
       if (network !== undefined) this.network = network;
+      const early = turn.unconfirmed?.messages ?? [];
+      delete turn.unconfirmed;
       this.observeStart(turn, id);
+      for (const event of early) {
+        // The room filter also retires unmatched IDs after an early completion.
+        this.receive(event);
+      }
       return { status: 'accepted' };
     } catch (error) {
-      const rejected = error instanceof RpcRejection && !turn.id && this.alive;
+      const rejected = error instanceof RpcRejection && !turn.id && !turn.unconfirmed?.messages.length && this.alive;
       this.finishTurn(turn);
       return {
         status: rejected ? 'not_accepted' : 'unknown_acceptance',
@@ -891,6 +995,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     const turn = this.active;
     if (!text.trim() || !this.alive || this.stopping || !this.threadId || !turn?.id || turn.id !== expectedTurnId) {
       throw new DriverSteerError('当前轮次已变化或无法接收引导，指令未发送', 'not_sent');
+    }
+    if (this.roomAccountCheck) {
+      try { await this.verifyRoomAccount(); }
+      catch { throw new DriverSteerError('Codex 授权环境未核准，引导未发送。', 'not_sent'); }
+      if (this.active !== turn || this.stopping || !this.alive)
+        throw new DriverSteerError('回合已结束，引导未发送。', 'not_sent');
     }
     let response;
     try {
@@ -934,15 +1044,25 @@ export class CodexAppServerPilot implements AgentSessionDriver {
    * Starts Codex's native context compaction (`thread/compact/start`). Unlike `turn/start`, the
    * RPC result is empty and `turn/started` arrives asynchronously as a notification.
    */
-  async compactThread(turnKey: string): Promise<TurnDelivery> {
+  async compactThread(turnKey: string, stillOwned?: () => boolean): Promise<TurnDelivery> {
     if (!this.alive || !this.threadId || this.active) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
+    }
+    // Native compression also hands a thread reference to the active account,
+    // including when started automatically after the user's turn has completed.
+    if (this.roomPolicy) {
+      if (!this.roomAccountCheck || this.roomTurnKeys.length >= 4096)
+        return { status: 'not_accepted', reason: '无法核准压缩历史的收件账号或回合。' };
+      try { await this.verifyRoomAccount(); }
+      catch { return { status: 'not_accepted', reason: '账号未核准，未压缩讨论历史。' }; }
+      if (!this.alive || !this.threadId || this.active || this.stopping || (stillOwned && !stillOwned()))
+        return { status: 'not_accepted', reason: '线程状态已变化' };
     }
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: ActiveTurn = {
       turnKey, id: null, messages: new Map(), fileChangePaths: new Map(), diff: null, usage: null,
-      usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
+      maintenance: true, usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
     };
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
@@ -1062,7 +1182,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       const timer = setTimeout(() => finish(new Error(`Codex ${method} timed out`)), timeout);
       this.pending.set(id, finish);
       try {
-        this.write({ method, id, params });
+        // ConfigRequirementsRead is a no-parameter variant in the pinned protocol.
+        this.write(method === 'configRequirements/read' ? { method, id } : { method, id, params });
       } catch (error) {
         finish(error instanceof Error ? error : new Error('Codex stdin write failed'));
       }
@@ -1088,12 +1209,48 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       return;
     }
     if (!method) return;
+    if (this.roomPolicy && method !== 'thread/goal/updated' && method !== 'thread/goal/cleared') {
+      const turn = this.active;
+      const at = string(params.turnId);
+      const detail = object(params.turn);
+      const inner = string(detail.id);
+      const turnId = method === 'turn/started' || method === 'turn/completed' ? inner : at;
+      const item = object(params.item);
+      // Unsolicited same-thread IDs are not candidates for a later request.
+      // Events buffered before an acknowledgement are checked again below.
+      if (params.threadId === this.threadId && turnId?.trim() && (!turn || (turn.id && turn.id !== turnId)))
+        this.rememberTurn(turnId);
+      const owned = turn && (detail.threadId === undefined || detail.threadId === this.threadId) &&
+        (item.turnId === undefined || item.turnId === turnId) &&
+        (item.threadId === undefined || item.threadId === this.threadId) && params.threadId === this.threadId && !!turnId?.trim() &&
+        (params.turnId === undefined || at === turnId) && (inner === undefined || inner === turnId);
+      // Compaction has no turn ID in its RPC result. Bind only on a new
+      // turn/started, never on a late completion or approval from the user turn.
+      if (!owned || (turn.id && turnId !== turn.id) ||
+          (turn.maintenance && !turn.id && (method !== 'turn/started' || this.observedTurns.has(this.roomTurnKey(turnId!))))) {
+        // Never present an unbound request or append it to the active timeline.
+        if (typeof id === 'string' || typeof id === 'number')
+          this.write({ id, error: { code: -32600, message: 'Unmatched room turn' } });
+        return;
+      }
+      if (turn.unconfirmed) {
+        const queue = turn.unconfirmed;
+        queue.bytes += Buffer.byteLength(JSON.stringify(message));
+        if (queue.messages.length >= 512 || queue.bytes > 4 * 1024 * 1024) {
+          this.transportLost('Too many room events before turn confirmation');
+          return;
+        }
+        queue.messages.push(message);
+        return;
+      }
+    }
     if (typeof id === 'string' || typeof id === 'number') {
       void this.replyToServer(id, method, params).catch(() => this.transportLost('Codex approval response could not be sent'));
       return;
     }
     if (this.threadId && params.threadId === this.threadId) {
-      if (method === 'item/autoApprovalReview/completed') {
+      if (method === 'item/autoApprovalReview/completed' &&
+          (!this.roomPolicy || (this.active?.id && this.active.id === params.turnId))) {
         const denial = readCodexAutoReviewDenial(params);
         if (denial) {
           this.events.onAutoReviewDenied?.(this.active?.turnKey ?? null, {
@@ -1130,6 +1287,27 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         if (paths.length > 0) turn.fileChangePaths.set(patchItemId, paths);
       }
     }
+    if (this.roomPolicy) {
+      const item = object(params.item);
+      if (method === 'item/agentMessage/delta') {
+        const id = string(params.itemId);
+        // Neither the timeline nor the answer may append to a sealed item.
+        if (turn.maintenance || !id?.trim() || turn.completedMessages?.has(id)) return;
+      }
+      if ((method === 'item/started' || method === 'item/completed') && item.type === 'agentMessage') {
+        const id = string(item.id);
+        if (turn.maintenance || !id?.trim() || (method === 'item/started' && turn.completedMessages?.has(id))) return;
+        this.recordRoomMessage(turn, item, method === 'item/completed');
+        // The item seals its stream. Only the turn receipt can confirm it
+        // as a successful answer. No repeated frame can undo a withdrawal.
+        if (method === 'item/completed') {
+          this.timeline(turn, { type: 'item', item: {
+            kind: 'message', role: 'assistant', id, text: turn.messages.get(id), status: 'running',
+          } });
+          return;
+        }
+      }
+    }
     this.emitTimeline(turn, method, params);
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
       const itemId = string(params.itemId) ?? '';
@@ -1138,7 +1316,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     }
     if (method === 'item/completed') {
       const item = object(params.item);
-      if (item.type === 'agentMessage' && typeof item.text === 'string') {
+      if (!this.roomPolicy && item.type === 'agentMessage' && typeof item.text === 'string') {
         const itemId = string(item.id) ?? '';
         if (!turn.messages.has(itemId)) this.append(item.text);
         turn.messages.set(itemId, item.text);
@@ -1182,25 +1360,94 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       for (const entry of Array.isArray(reportedTurn.items) ? reportedTurn.items : []) {
         const item = object(entry);
         const itemId = string(item.id);
-        if (item.type === 'agentMessage' && typeof item.text === 'string' && itemId && !turn.messages.has(itemId)) {
+        if (this.roomPolicy && (!itemId?.trim() ||
+            (item.turnId !== undefined && item.turnId !== turnId) ||
+            (item.threadId !== undefined && item.threadId !== this.threadId))) continue;
+        if (this.roomPolicy && item.type === 'agentMessage' && itemId) {
+          if (turn.maintenance) continue;
+          this.recordRoomMessage(turn, item, true);
+        } else if (item.type === 'agentMessage' && typeof item.text === 'string' && itemId && !turn.messages.has(itemId)) {
           turn.messages.set(itemId, item.text);
           this.append(item.text + '\n');
         }
       }
+      const reportedModel = string(reportedTurn.model);
+      const reportedEffort = string(reportedTurn.reasoningEffort);
+      const mismatch = this.roomPolicy && !this.roomDemo && (
+        (turn.requestedModel && reportedModel && reportedModel !== turn.requestedModel) ||
+        (turn.requestedEffort && reportedEffort && reportedEffort !== turn.requestedEffort));
+      // An explicit final answer supersedes progress and legacy unphased items,
+      // even if the final answer retracts every byte.
+      const messages = [...turn.messages].filter(([id]) => !this.roomPolicy || turn.completedMessages?.has(id));
+      const final = this.roomPolicy
+        ? messages.filter(([id]) => turn.phases?.get(id) === 'final_answer').at(-1)
+          ?? messages.filter(([id]) => !turn.phases?.has(id)).at(-1)
+        : messages.at(-1);
+      const lastText = final?.[1] ?? '';
+      const error = this.redact(string(object(reportedTurn.error).message) ?? '') || null;
+      const replied = !turn.maintenance && !mismatch && !error && reportedTurn.status === 'completed' && !!lastText.trim();
+      const failed = this.roomPolicy && reportedTurn.status === 'completed' &&
+        (error || mismatch || (!turn.maintenance && !replied));
+      if (this.roomPolicy && !this.roomDemo) runtimeLog.info('room-codex', 'completed', {
+        thread: receiptTag(this.threadId), turn: receiptTag(turnId), reported: receiptTag(reportedModel),
+        effort: receiptTag(reportedEffort), replied, completed: reportedTurn.status === 'completed' && !failed,
+        protocolCompleted: reportedTurn.status === 'completed', mismatch: !!mismatch,
+      });
+      if (this.roomPolicy) {
+        // Do not let the generic timeline settle unconfirmed deltas, progress
+        // or withdrawn text as completed assistant messages.
+        for (const id of turn.messages.keys()) {
+          const accepted = replied && id === final?.[0];
+          this.timeline(turn, { type: 'item', item: {
+            kind: 'message', role: 'assistant', id, text: accepted ? lastText : '',
+            status: accepted ? 'completed' : 'failed', completedAt: Date.now(),
+          } });
+        }
+        this.outputBuffer.reset();
+        if (replied) this.append(lastText);
+      }
       this.finishTurn(turn);
       this.events.onTurnCompleted(turn.turnKey, {
-        turnId, stopReason: string(reportedTurn.status) ?? 'unknown',
-        finalText: this.redact([...turn.messages.values()].at(-1) ?? ''),
+        turnId, stopReason: failed ? 'failed' : string(reportedTurn.status) ?? 'unknown',
+        finalText: this.roomPolicy && !replied ? '' : this.redact(lastText),
         usage: turn.usage,
         diff: turn.diff === null ? null : this.redact(turn.diff),
-        error: this.redact(string(object(reportedTurn.error).message) ?? '') || null,
+        error: mismatch ? 'Codex 回执中的模型或思考档位与选择不一致。' : error ?? (failed ? 'Codex 未返回有效的最终答复。' : null),
       });
     }
+  }
+
+  private recordRoomMessage(turn: ActiveTurn, item: Obj, completed: boolean) {
+    const id = string(item.id);
+    if (item.type !== 'agentMessage' || !id?.trim()) return;
+    const phase = string(item.phase);
+    const previousPhase = turn.phases?.get(id);
+    if (phase && !previousPhase) (turn.phases ??= new Map()).set(id, phase);
+    if (!completed) {
+      if (!turn.messages.has(id)) turn.messages.set(id, '');
+      return;
+    }
+    const sealed = turn.completedMessages ??= new Set();
+    const text = string(item.text);
+    // A missing field confirms the accumulated stream, but makes no new
+    // assertion about text. An explicit withdrawal is final for this item,
+    // including when a conflicting copy arrives inside turn/completed.
+    const previous = turn.sealedText?.get(id);
+    if ((sealed.has(id) && phase && previousPhase && phase !== previousPhase) ||
+        (item.text !== undefined && (text === undefined || !text.trim() || (previous !== undefined && text !== previous)))) {
+      (turn.conflicts ??= new Set()).add(id);
+    }
+    sealed.add(id);
+    if (text !== undefined) (turn.sealedText ??= new Map()).set(id, text);
+    const effective = turn.conflicts?.has(id) ? '' : text ?? turn.messages.get(id) ?? '';
+    if (!turn.messages.has(id) && effective) this.append(effective);
+    turn.messages.set(id, effective);
   }
 
   private observeStart(turn: ActiveTurn, id: string): void {
     if (turn.id) return;
     turn.id = id;
+    if (this.roomPolicy) this.rememberTurn(id);
     this.timeline(turn, { type: 'turn_started', turnId: id });
     this.events.onTurnStarted(turn.turnKey);
   }
@@ -1312,7 +1559,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     const matchesTurn = turn && params.threadId === this.threadId &&
       (!turn.id || params.turnId === turn.id || (mcpConfirmation && params.turnId === null));
     let allowed = false;
-    if (!this.stopping && matchesTurn && supportsConfirmation) {
+    if (!this.stopping && this.roomPolicy !== 'read-only' && matchesTurn && supportsConfirmation) {
       try {
         const command = !mcpConfirmation && method.includes('commandExecution') ? codexCommandText(params.command, 'approval') : undefined;
         const isFileChange = method === 'item/fileChange/requestApproval';

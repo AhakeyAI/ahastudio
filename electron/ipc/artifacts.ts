@@ -3,7 +3,7 @@ import {diagnostics,settingsURL} from '../artifacts/native-diagnostics.js';
 import {checkPicker} from '../artifact-host/window-generation.js';
 import {checkWindows} from '../artifact-host/windows-picker.js';
 import { selectionInput } from '../artifacts/document-evidence.js';
-import { roomModelConfig } from '../artifact-host/room-models.js';
+import { memberUpdate } from '../artifacts/room-config.js';
 import { actionError, RoomEngineError } from '../artifact-host/room-engine-error.js';
 import { captureFailure } from '../artifact-host/room-microphone.js';
 import { z } from 'zod';
@@ -201,8 +201,8 @@ export function registerArtifactsIpc(
   });
   handle('artifacts:close-rooms',z.strictObject({}),()=>rooms.closeAll());
   handle('artifacts:room-demo',z.strictObject({}),async()=>{
-    await rooms.authorizeDemo();
     const {roomDemo}=await import('../artifact-host/room-demo.js');
+    await rooms.authorizeDemo();
     const {root,bytes,snapshotId}=await roomDemo(runtime);
     return host().open({cwd:root,kind:'web-static',entry:'tickets.html',snapshotId},undefined,bytes);
   });
@@ -228,8 +228,11 @@ export function registerArtifactsIpc(
   });
   const preferredCli = z.string().regex(/^[a-z][a-z0-9-]{1,31}$/).nullable();
   const room = instance.extend({ preferredCli });
-  handle('artifacts:enter-room', room.extend({ selection: roomSelection }), i => {
-    rooms.setPreferredCli(i.preferredCli);
+  const disabledClis = z.array(z.string().max(32)).max(64).optional();
+  handle('artifacts:room-defaults', z.strictObject({ preferredCli, disabledClis }), i =>
+    rooms.defaults(i.preferredCli, i.disabledClis ?? []));
+  handle('artifacts:enter-room', room.extend({ selection: roomSelection, disabledClis }), i => {
+    rooms.setPreferredCli(i.preferredCli, i.disabledClis);
     return rooms.enter(host(), i.instanceId, i.selection);
   });
   handle('artifacts:room-crop',room.extend({token:z.uuid(), role:z.enum(['开发','设计']).optional()}),i=>{
@@ -241,12 +244,16 @@ export function registerArtifactsIpc(
   const action=z.union([
     instance.extend({op:z.literal('reference'),value:instanceId}),
     instance.extend({op:z.literal('messageVersion'),value:z.strictObject({messageId:z.uuid(),snapshotId})}),
-    instance.extend({op:z.literal('model'),value:roomModelConfig}),
+    instance.extend({op:z.literal('model'),value:memberUpdate}),
+    instance.extend({op:z.literal('respondApproval'),value:z.strictObject({
+      member, requestId:z.string().min(1).max(128), allow:z.boolean(), reason:z.string().trim().max(1000).optional(),
+    })}),
+    instance.extend({op:z.literal('approveAutoReviewDenial'),value:z.strictObject({member,denialId:z.string().min(1).max(128)})}),
     instance.extend({op:z.enum(['approvePlan','cancelPlan','dismissQueued']),value:z.uuid()}),
     instance.extend({op:z.literal('runMode'),value:z.enum(['auto','confirm'])}),
-    z.strictObject({instanceId:instanceId.optional(),op:z.literal('preferredCli'),value:preferredCli}),
+    z.strictObject({instanceId:instanceId.optional(),op:z.literal('preferredCli'),value:preferredCli,disabledClis}),
     instance.extend({op:z.enum(['interrupt','start','release','silence','acknowledge','resumeCoordination','choosePrimary','area','clear','locate','delete','state','blur'])}),
-    instance.extend({op:z.enum(['target','choose','version','crop','recall','replay','approval']),value:z.string().max(128)}),
+    instance.extend({op:z.enum(['target','choose','version','crop','recall','replay']),value:z.string().max(128)}),
     instance.extend({op:z.literal('engine'),value:z.enum(['text','local','cloud'])}),
     instance.extend({op:z.enum(['associate','speak']),value:z.boolean()}),
     instance.extend({op:z.literal('pcm'),value:capture.extend({bytes:bytes.refine(v=>v.length>0&&v.length<=4096&&v.length%4===0)})}),
@@ -258,7 +265,8 @@ export function registerArtifactsIpc(
       text:z.string().max(1200).optional(),member:member.optional(),job:z.uuid().optional(),
       files:z.array(z.strictObject({name:z.string().max(255),bytes})).max(4).optional()})}),
   ]);
-  handle('artifacts:room-action',action,i=>rooms.action(i.instanceId,i.op,'value' in i?i.value:undefined));
+  handle('artifacts:room-action',action,i=>rooms.action(i.instanceId,i.op,'value' in i?i.value:undefined,
+    i.op === 'preferredCli' ? i.disabledClis : undefined));
   handle('artifacts:room-side',instance.extend({side:z.enum(['','chat','info']),selecting:z.boolean()}),i=>rooms.action(i.instanceId,'side',i));
   handle('artifacts:room-open-centered', z.strictObject({cwd}), (i)=>host().openCentered(i.cwd));
   handle('artifacts:room', room.extend({sidebar:z.boolean().optional()}), i=>{

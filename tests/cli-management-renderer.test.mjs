@@ -335,3 +335,26 @@ test('cli-env renderer helper: parses KEY=VALUE drafts, quotes values, and rejec
   assert.equal(envMod.parseCliEnvDraft('NO_EQUALS').ok, false);
   assert.equal(envMod.parseCliEnvDraft('A="unclosed').ok, false);
 });
+
+test('store: a delayed miss cannot finish a newer discovery or replace a chosen program', async () => {
+  const host = fakeHost();
+  const bridge = host.bridge();
+  const store = storeMod.createLocalToolsStore(() => bridge);
+  let reply;
+  const late = () => new Promise(resolve => { reply = () => resolve({ ok: true, tools: [missingTool('codex')] }); });
+  bridge.list = late;
+  const reading = store.checkClis(['codex']);
+  const pending = { ...missingTool('codex'), problem: 'checking' };
+  host.broadcast('changed', [pending]);
+  reply();
+  await reading;
+  assert.deepEqual(store.getSnapshot().tools, [pending]);
+  bridge.refresh = late;
+  const checking = store.recheck('codex');
+  host.tools = [tool('codex', { source: 'chosen', chosenPath: 'C:/bin/codex.exe', programId: 'manual' })];
+  await store.choose('codex');
+  reply();
+  await checking;
+  assert.deepEqual(store.getSnapshot().tools, host.tools);
+  store.dispose();
+});

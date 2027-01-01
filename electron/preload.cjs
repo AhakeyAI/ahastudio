@@ -79,6 +79,7 @@ const api = {
 
   localTools: {
     list: () => ipcRenderer.invoke('local-tools:list', {}),
+    scanClis: () => ipcRenderer.invoke('local-tools:scan-clis', {}),
     refresh: (ids) => ipcRenderer.invoke('local-tools:refresh', ids ? { ids } : {}),
     choose: (id) => ipcRenderer.invoke('local-tools:choose', { id }),
     reset: (id) => ipcRenderer.invoke('local-tools:reset', { id }),
@@ -283,6 +284,7 @@ const api = {
     sources: opts => ipcRenderer.invoke('artifacts:sources', opts),
     roomDirectory: opts=>ipcRenderer.invoke('artifacts:room-directory',opts),
     parkRoom: opts=>ipcRenderer.invoke('artifacts:park-room',opts),
+    roomDefaults: opts=>ipcRenderer.invoke('artifacts:room-defaults',opts),
     enterRoom: opts=>ipcRenderer.invoke('artifacts:enter-room',opts),
     leaveRooms: ()=>ipcRenderer.invoke('artifacts:leave-rooms',{}),
     closeRooms: ()=>ipcRenderer.invoke('artifacts:close-rooms',{}),
@@ -534,6 +536,11 @@ const api = {
     archiveHistory: (opts) => ipcRenderer.invoke('agent-sessions:archive-history', opts),
     drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
     harnesses: () => ipcRenderer.invoke('agent-sessions:harnesses', {}),
+    onRoomCatalogInvalidated: (cb) => {
+      const listener = () => cb();
+      ipcRenderer.on('agent-sessions:room-catalog-invalidated', listener);
+      return () => ipcRenderer.removeListener('agent-sessions:room-catalog-invalidated', listener);
+    },
     providerModels: (opts) => ipcRenderer.invoke('agent-sessions:provider-models', opts),
     handoff: (opts) => ipcRenderer.invoke('agent-sessions:handoff', opts),
     reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),

@@ -21,10 +21,11 @@ bindDocumentAppearance(terminalSessionStore);
 // from the settings window. Subscribe once across both mutually exclusive shells.
 if (!isSettingsView) {
   const syncRooms = () => {
-    const value = launcherPrefs.getSnapshot().defaultOrchestratorCli;
-    void window.vibeMeet.artifacts.roomAction({ op: 'preferredCli', value });
+    const { defaultOrchestratorCli: value, disabledClis } = launcherPrefs.getSnapshot();
+    void window.vibeMeet.artifacts.roomAction({ op: 'preferredCli', value, disabledClis });
   };
   launcherPrefs.subscribe(syncRooms);
+  syncRooms();
   window.vibeMeet.orchestrationSettings?.onChanged(syncRooms);
 }
 

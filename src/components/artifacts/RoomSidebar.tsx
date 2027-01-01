@@ -3,12 +3,14 @@ import { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Check, ChevronDown, RefreshCw } from 'lucide-react';
 import { WindowsSpeech } from '../WindowsSpeech';
-import { RoomModelSettings } from './RoomModelSettings';
+import { RoomComposerConfigPopover } from './RoomComposerConfigPopover';
+import { RoomApprovals } from './RoomApprovals';
+import { RoomModelGuide } from './RoomModelSettings';
 import { RoomMarkdown } from './RoomMarkdown';
 import { RoomCards } from './RoomAgents';
 import { RoomIcon } from './RoomIcon';
 import { portrait, audioEnvelope, recorder } from './room-media';
-import { roomError, type RoomState, type Member, type Job } from './room-model';
+import { draftMember, draftRecipients, draftStop, roomError, type RoomState, type Member, type Job } from './room-model';
 import './room-sidebar.css';
 
 const api = window.vibeMeet.artifacts;
@@ -80,28 +82,48 @@ export function RoomSidebar({
   const [checking, setChecking] = useState(false);
   const [upToDate, setUpToDate] = useState('');
   const [error, fail] = useState<string | { message: string; engineIssue: NonNullable<Job['engineIssue']> }>('');
+  const [caret, setCaret] = useState<number>();
+  const draftKey = useRef(draftMemory?.key);
   const [text, edit] = useState(() => draftMemory?.entries.get(draftMemory.key) ?? '');
+  // A text edit can overtake the host's previous avatar update. Keep a local
+  // clear authoritative until another deliberate choice or a change of surface.
+  const [targetCleared, clearTarget] = useState(false);
+  useEffect(() => { if (!visible) clearTarget(false); }, [visible]);
   const [draft, retain] = useState('');
   const [name, rename] = useState('');
   const [role, describe] = useState('');
   const [engine, select] = useState(mac ? 'local' : 'cloud');
   const [image, preview] = useState('');
   const [intent, mode] = useState<{ job: Job; op: string }>();
+  const catalogTrigger = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [files, attach] = useState<{ name: string; bytes: Uint8Array; image?: string }[]>([]);
   type Pending = { text: string; files: typeof files; intent: typeof intent; target?: string };
   const [recoveries, recover] = useState<Pending[]>([]);
   // Sidebar instances are replaced on room switch. Keep only unsent text in
   // this window's memory, keyed by the stable project and room, never by tab.
+  const activeTarget = targetCleared ? '' : state?.reply.target ?? '';
+  const addressed = state ? draftRecipients(state.reply.members, text, activeTarget) : [];
+  const blockedDraft = addressed.some(({ id }) => state?.memberConfigs[id]?.dispatchBlock);
   useLayoutEffect(() => {
-    if (!windows || !state || !draftMemory) return;
+    if (!state || !draftMemory || draftMemory.key !== draftKey.current) return;
     const { entries, key } = draftMemory;
-    if (state.dock.dictation && text && !intent) entries.set(key, text);
+    // A rescan may block a previously usable engine. Keep the text available
+    // on return to this room, without storing attachments or queuing a send.
+    if (text && !intent && (blockedDraft || (windows && state.dock.dictation))) entries.set(key, text);
     else entries.delete(key);
-  }, [state?.dock.dictation, draftMemory?.key, text, intent]);
+  }, [state?.dock.dictation, draftMemory?.key, text, intent, blockedDraft]);
   const sending = useRef(false);
   const sequence = useRef(0);
   const uploading = useRef(false);
+  const pendingAsk = useRef<{
+    prior: Set<string>; text: string; accept: () => void;
+  }>();
+  useLayoutEffect(() => {
+    const pending = pendingAsk.current;
+    if (pending && state?.rows.some(row => !row.job && row.name === '我' &&
+        row.text === pending.text && !pending.prior.has(row.id))) pending.accept();
+  }, [state?.rows]);
   async function addFiles(list: FileList) {
     if (uploading.current) return;
     uploading.current = true;
@@ -136,6 +158,18 @@ export function RoomSidebar({
     }
   }
   const q = useRef<HTMLTextAreaElement>(null);
+  // React's synthetic select may miss a caret move after a programmatic insertion.
+  useLayoutEffect(() => {
+    const input = q.current;
+    if (!input) return;
+    const moved = () => setCaret(input.selectionStart);
+    input.addEventListener('select', moved);
+    input.addEventListener('selectionchange', moved);
+    return () => {
+      input.removeEventListener('select', moved);
+      input.removeEventListener('selectionchange', moved);
+    };
+  }, [!!state]);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -284,7 +318,14 @@ export function RoomSidebar({
   const { dock: d, selection: p, reply, rows, centered } = state;
   const { members } = reply;
   const member = (id: string) => members.find((m) => m.id === id);
-  const current = member(reply.target);
+  const current = member(activeTarget);
+  function setTarget(id: string, preserveError = false) {
+    clearTarget(!id);
+    void send('target', id, preserveError);
+  }
+  const selected = member(intent?.job.member ?? draftMember(members, text, caret, activeTarget, addressed)) ?? members[0];
+  const config = state.memberConfigs[selected.id];
+  const pending = state.approvals;
   function choose(m: Member, picker = false) {
     sequence.current++;
     const next = picker ? m : current === m ? members[0] : m;
@@ -296,20 +337,23 @@ export function RoomSidebar({
         ? text.replace(/[@＠][^\s@＠]*$/, '@' + m.name + ' ')
         : (next.id === 'main' ? '' : '@' + next.name + ' ') + clean,
     );
-    void send(
-      next.id === 'main' && current ? 'choose' : 'target',
-      next.id === 'main' && current ? current.id : next.id,
-    );
+    setTarget(next.id === 'main' && current ? '' : next.id);
     q.current?.focus();
   }
   const main = rows.find((r) => r.job?.status === 'running' && r.job.member === 'main')?.job;
   const stopping =
-    main && !files.length && !text.trim() && (!reply.target || reply.target === 'main') && !intent;
+    main && !files.length && !text.trim() && (!activeTarget || activeTarget === 'main') && !intent;
+  // The capsule follows the caret. Dispatch requires every addressee,
+  // including an explicitly bound follow-up, to be eligible.
+  const recipients = intent ? [intent.job.member] : addressed.map(({ id }) => id);
+  const stopCommand = !intent && selected.working && draftStop(text, addressed);
+  const blocked = stopping || stopCommand ? undefined : recipients.find(id => state.memberConfigs[id]?.dispatchBlock);
+  const dispatchBlock = blocked && member(blocked)?.name + ' · ' + state.memberConfigs[blocked].dispatchBlock;
   const submit = async () => {
     if (d.recording || sending.current || uploading.current) return;
     if (text.length > 1200) return fail('草稿超过 1200 字，请分段发送。');
     if (stopping) return send('stop', { member: 'main', job: main.id });
-    if (!text.trim() && !p && !files.length) return;
+    if (dispatchBlock || (!text.trim() && !p && !files.length)) return;
     if (intent && !text.trim()) return fail('请输入补充或排队内容');
     if (intent && files.length) return fail('请单独发送附件');
     const op = intent?.op ?? 'ask';
@@ -337,16 +381,36 @@ export function RoomSidebar({
       }
       return;
     }
-    edit('');
-    attach([]);
-    if (!(await send(op, req))) {
+    // The host can revoke the selection before inserting a request. Keep
+    // the draft visible until that insertion, including during the IPC race.
+    // The action promise itself can last until the answer is complete.
+    sending.current = true;
+    let cleared = false;
+    const accept = () => {
+      if (pendingAsk.current?.accept !== accept) return;
+      pendingAsk.current = undefined;
+      sending.current = false;
+      if (sequence.current !== epoch) return;
+      cleared = true;
+      edit('');
+      clearTarget(true);
+      attach([]);
+    };
+    pendingAsk.current = { prior: new Set(rows.map(row => row.id)), text: req.text, accept };
+    if (await send(op, req)) {
+      accept();
+    } else {
+      if (pendingAsk.current?.accept === accept) {
+        pendingAsk.current = undefined;
+        sending.current = false;
+      }
       if (sequence.current !== epoch) {
         recover((list) => [...list, pending]);
-        return;
+      } else if (cleared) {
+        edit(text);
+        attach(files);
+        if (current) setTarget(current.id, true);
       }
-      edit(text);
-      attach(files);
-      if (current) void send('target', current.id, true);
     }
   };
   const latest = d.buildPreview ? '未冻结构建' : d.terminal ? '实时画面' : d.working.slice(0, 7);
@@ -503,7 +567,7 @@ export function RoomSidebar({
                           {job.queued ? ' · 下轮已排队' : ''}
                         </div>
                         <div className="actions row">
-                          {(state.model.supportsSteer ? ['steer', 'queue'] : ['queue']).map((op) => (
+                          {(state.memberConfigs[job.member]?.model.supportsSteer ? ['steer', 'queue'] : ['queue']).map((op) => (
                             <button
                               className="link"
                               key={op}
@@ -620,10 +684,14 @@ export function RoomSidebar({
       </div>
       <RoomCards state={state} send={send} notify={fail} onTeam={onTeam} />
       <div className="composer">
-        {issue && (
+        {pending && <RoomApprovals key={pending.pending[0]?.approvalId ?? pending.denial?.id} approvals={pending} send={send} />}
+        {(dispatchBlock || issue) && (
           <div id="error" role="alert">
-            {issue}
-            {engineIssue && configure(engineIssue)}
+            {dispatchBlock || issue}
+            {dispatchBlock && !/此授权方式暂不能|请到设置中重新检测|请改选已核准的引擎/.test(dispatchBlock) && !state.demo && <button type="button" onClick={() => catalogTrigger.current?.click()}>
+              打开模型选择器核对
+            </button>}
+            {!dispatchBlock && engineIssue && configure(engineIssue)}
           </div>
         )}
         {draft && (
@@ -665,7 +733,7 @@ export function RoomSidebar({
                 edit(r.text);
                 attach(r.files);
                 mode(r.intent);
-                if (r.target) void send('target', r.target);
+                setTarget(r.target ?? '');
                 recover((list) => list.filter((_, j) => i !== j));
               }}
             >
@@ -757,7 +825,7 @@ export function RoomSidebar({
             }
           }}
         >
-          {!state.model.images && (p?.image || files.some((f) => f.image)) && (
+          {!config.model.images && (p?.image || files.some((f) => f.image)) && (
             <small>OpenCode 不支持原生图像输入，仅传递临时图片路径与文字定位</small>
           )}
           {files.length > 0 && (
@@ -808,16 +876,18 @@ export function RoomSidebar({
               aria-label="讨论内容"
               placeholder="说说你的想法，输入 @ 点名…"
               value={text}
+              onSelect={e => setCaret(e.currentTarget.selectionStart)}
               onChange={(e) => {
+                setCaret(e.currentTarget.selectionStart);
                 sequence.current++;
-                edit(e.target.value);
-                if (
-                  current &&
-                  current.id !== 'main' &&
-                  text.startsWith('@' + current.name + ' ') &&
-                  !e.target.value.startsWith('@' + current.name + ' ')
-                )
-                  void send('choose', current.id);
+                const value = e.currentTarget.value;
+                edit(value);
+                const removedPrefix = members.some(({ name }) => {
+                  const prefix = '@' + name + ' ';
+                  return text.startsWith(prefix) && !value.startsWith(prefix);
+                });
+                if (!value || removedPrefix || (/[@＠]/.test(text) && !/[@＠]/.test(value)))
+                  setTarget('');
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
@@ -848,19 +918,13 @@ export function RoomSidebar({
                 >
                   <RoomIcon name="plus" />
                 </button>
-                <label className="compactMenu" id="policyLabel">
-                  <span>{state.approval === 'confirm' ? '发送前确认' : '帮我批准'}</span>
-                  <select
-                    id="approval"
-                    aria-label="批准设置"
-                    value={state.approval}
-                    onChange={(e) => send('approval', e.target.value)}
-                  >
-                    <option value="auto">帮我批准</option>
-                    <option value="confirm">发送前确认</option>
-                  </select>
-                </label>
+                <RoomComposerConfigPopover triggerRef={catalogTrigger} key={id + selected.id} scope={{ instanceId: id }} name={selected.name} model={config.model}
+                  permission={config.permission} effective={config.effectivePermission.permissionMode}
+                  confirmed={config.permissionConfirmed} locked={state.locked} busy={selected.working} demo={state.demo}
+                  roomLock={selected.id !== 'main' || selected.working ? config.readOnlyReason : state.roomLock}
+                  save={value => send('model', { member: selected.id, ...value })} />
               </div>
+              <div className="barGroup end">
               <Popover.Root open={visible && versionsOpen} onOpenChange={(next) => {
                 showVersions(next);
                 setShowAllVersions(false);
@@ -874,7 +938,7 @@ export function RoomSidebar({
                   </button>
                 </Popover.Trigger>
                 <Popover.Portal>
-                  <Popover.Content className="room-version-popover" aria-label="版本号" side="top"
+                  <Popover.Content className="room-version-popover" aria-label="版本号" side="top" align="end"
                     sideOffset={8} collisionPadding={12}
                     onOpenAutoFocus={(event) => {
                       if (selectedVersion.current) {
@@ -931,7 +995,6 @@ export function RoomSidebar({
                   </Popover.Content>
                 </Popover.Portal>
               </Popover.Root>
-              <div className="barGroup end">
                 <button id="chatArea" disabled={!ready || !d.ready || centered} onClick={() => send('area')}>
                   圈选
                 </button>
@@ -948,7 +1011,7 @@ export function RoomSidebar({
                   id="ask"
                   className={stopping ? 'stop' : ''}
                   aria-label={stopping ? '停止林夏' : '发送'}
-                  disabled={!stopping && !text.trim() && !p && !files.length}
+                  disabled={!!dispatchBlock || (!stopping && !text.trim() && !p && !files.length)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && e.repeat) e.preventDefault();
                   }}
@@ -1048,17 +1111,7 @@ export function RoomSidebar({
                     )}
                   </>
                 )}
-                <RoomModelSettings
-                  key={JSON.stringify([
-                    state.model.mode,
-                    state.model.provider,
-                    state.model.model,
-                    state.model.effort,
-                  ])}
-                  state={state}
-                  save={(value) => send('model', value)}
-                  manage={() => settings('cli-agents')}
-                />
+                <RoomModelGuide manage={() => settings('cli-agents')} />
                 <h4>本地数据</h4>
                 <button className="link danger" onClick={() => send('delete')}>
                   删除当前讨论

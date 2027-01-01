@@ -91,7 +91,9 @@ function ModelFields({
   const harness = harnesses?.find((entry) => entry.id === value.cliId) ?? null;
   const provider = useProviderModels(value.cliId);
   const efforts = draftEfforts(harness, provider, value.model);
-  const warning = readOnlyWarning(role, harness, Boolean(fallbackFor));
+  const warning = value.cliId === 'antigravity' && role === 'coordinator'
+    ? '仅工作台可用。讨论室尚无法验证工具限制，跟随此默认时将暂停发送。'
+    : readOnlyWarning(role, harness, Boolean(fallbackFor));
   const choice = { cliId: value.cliId, model: value.model, effort: value.effort };
   const labels = fallbackFor
     ? { cli: '备用 CLI', model: '备用模型', effort: '备用思考等级' }

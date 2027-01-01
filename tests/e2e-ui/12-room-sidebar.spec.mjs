@@ -110,6 +110,7 @@ spec(
       );
     await native.nextOpenDialog({ filePaths: [cwd] });
     await page.getByRole('button', { name: '新建项目' }).click();
+    await page.getByRole('button', { name: '确认创建项目', exact: true }).click();
     await page.locator('aside #chat #empty').waitFor();
     await page.waitForFunction(() => !document.querySelector('#chatArea').disabled);
     assert.equal((await waitFor('room dock loaded', dock)).visible, false);
@@ -161,7 +162,9 @@ spec(
     await page.keyboard.press('Escape');
     await page.click('#infoToggle');
     await page.locator('#info').waitFor();
-    assert.deepEqual(await page.locator('#info .room-nav .wrp-tabs button').allTextContents(), ['文件','快照','记忆']);
+    assert.deepEqual(await page.locator('#info .room-slots button').allTextContents(), ['文件','任务','版本','协作']);
+    await page.locator('#info .wrp-tree').waitFor();
+    assert.equal(await page.locator('#info .room-secondary').count(),0);
     assert.equal(await page.locator('.room-tasks,[data-ticket]').count(), 0);
     assert.equal(await page.locator('#chat').isVisible(), false);
     await shot('03');
@@ -300,6 +303,19 @@ spec(
       assert.equal(keys[0][0], false);
       assert.deepEqual(keys[1], [true, true]);
     };
+    // R9 removed pre-send confirmation. Return one rejected host acknowledgment so the
+    // original cancel, draft recovery and expired-job checks still exercise the real composer.
+    assert.equal(await page.locator('#approval').count(), 0);
+    const cancelNext = op => electronApp.evaluate((_, op) => {
+      const load = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json');
+      const proto = load('./dist-electron/artifact-host/room-host.js').RoomHost.prototype;
+      const original = proto.action;
+      proto.action = async function (...args) {
+        if (args[1] !== op) return original.apply(this, args);
+        proto.action = original;
+        return {ok:false, error:'已取消'};
+      };
+    }, op);
     const composer = page.locator('.composer');
     for (const [action, name] of [
       ['排队', 'queue'],
@@ -309,13 +325,11 @@ spec(
       await page.press('#question', 'Enter');
       const job = jobs.last();
       await job.getByText(action, { exact: true }).click();
-      await page.selectOption('#approval', 'confirm');
-      await native.nextMessageBox({ match: '确认发送给', button: '取消' });
+      await cancelNext(name);
       await page.fill('#question', '检查标题颜色');
       await page.press('#question', 'Enter');
       await page.locator('#error').filter({ hasText: '已取消' }).waitFor();
       assert.ok((await composer.innerText()).includes(action + ' · 阿澈'));
-      await page.selectOption('#approval', 'auto');
       await job.locator('.answer').filter({ hasText: '本地回归测试' }).waitFor();
       await settled();
       const count = await jobs.count();
@@ -366,25 +380,21 @@ spec(
       await chooser
     ).setFiles({ name: 'notes.md', mimeType: 'text/plain', buffer: Buffer.from('核对尺寸') });
     await page.locator('.fileChip').waitFor();
-    await page.selectOption('#approval', 'confirm');
-    await page.waitForFunction(() => document.querySelector('#approval').value === 'confirm');
-    await native.nextMessageBox({ match: '确认发送给', button: '取消' });
+    await cancelNext('ask');
     await page.fill('#question', '@阿澈 带附件核对');
     await hold();
     await page.locator('#error').waitFor();
     assert.equal(await page.inputValue('#question'), '@阿澈 带附件核对');
     assert.equal(await page.locator('.fileChip').count(), 1);
-    await native.nextMessageBox({ match: '确认发送给', button: '发送' });
     await hold();
     await page.locator('.fileRef').waitFor();
+    assert.ok(!(await native.calls()).some(call => call.message?.includes('确认发送给')));
     await page.getByText('本地回归测试 · 带附件核对', { exact: true }).waitFor();
     await settled();
     const reads = dispatches();
     t.diagnostic('Addressed dispatches ' + JSON.stringify(reads));
     assert.equal(reads.length, 9);
     for (const [, policy, network] of reads) assert.deepEqual([policy, network], ['readOnly', false]);
-    await page.selectOption('#approval', 'auto');
-    await page.waitForFunction(() => document.querySelector('#approval').value === 'auto');
     await selectTotal();
     assert.equal(await page.inputValue('#question'), '');
     await hold('#ask');

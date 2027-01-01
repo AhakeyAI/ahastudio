@@ -202,6 +202,7 @@ export function App() {
   }
   function reopenRoomGuide() {
     invitationHandled.current = true;
+    void window.vibeMeet.localTools?.scanClis().catch(() => toast.error('本机程序复查未启动，请前往设置复检。'));
     closeSettings();
     setRoomGuide('manual');
   }

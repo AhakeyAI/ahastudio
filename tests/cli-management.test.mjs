@@ -211,6 +211,55 @@ function deferredRunner() {
   return { run, calls, peak: () => peak };
 }
 
+test('Codex login follows only the effective environment and discards late status, without new cold checks', async t => {
+  const root = await tempRoot(t, 'aha-codex-env-');
+  const tools = fakeSource({codex:found('codex',await program(root,programName('codex')))},'trusted');
+  const runner = deferredRunner();
+  let revision = 'r0', profile = 'earlier';
+  const checks = new ToolChecksService({
+    tools, run:runner.run, home:()=>root, now:()=>50,
+    env:()=>({TEST_PROFILE:'outer',AHA_INTERNAL:'drop',HOME:root}),
+    codexAuth:{ revision:()=>revision, env:()=>({
+      TEST_PROFILE:profile, PATH:'wrong', HOME:'wrong', NODE_OPTIONS:'wrong', ELECTRON_RUN_AS_NODE:'wrong',
+    }) },
+  });
+  t.after(()=>checks.dispose());
+  revision = 'r1';
+  checks.syncCodexEnvironment();
+  assert.equal(runner.calls.length,0);
+  const [info] = checks.request(['codex'],['auth']);
+  const context = () => checks.codexRoomAuth(info.programId);
+  assert.deepEqual(runner.calls[0].options.env,{TEST_PROFILE:'earlier',HOME:root,PATH:'trusted',NO_COLOR:'1'});
+  const first = context().generation;
+  profile = 'effective';
+  revision = 'r2';
+  checks.syncCodexEnvironment();
+  assert.equal(runner.calls[0].options.signal.aborted,true);
+  assert.equal(runner.calls[1].options.env.TEST_PROFILE,'effective');
+  assert.match(context().problem,/正在核对/);
+  assert.ok(context().generation>first);
+  runner.calls[1].resolve(result('Logged in using ChatGPT'));
+  await waitFor(()=>!context().problem,'current login');
+  const next = context();
+  runner.calls[0].resolve(result('Not logged in',{exitCode:1}));
+  await waitFor(()=>!checks.busy(),'late logout');
+  assert.deepEqual(context(),next);
+  checks.syncCodexEnvironment();
+  checks.request(['codex'],['auth']);
+  assert.equal(runner.calls.length,2,'same environment keeps its TTL');
+  assert.doesNotMatch(JSON.stringify(checks.snapshot(['codex'])),/earlier|effective|TEST_PROFILE|outer/);
+  checks.request(['codex'],['version']);
+  assert.equal(runner.calls[2].options.env.TEST_PROFILE,'outer','unrelated version checks are unchanged');
+  runner.calls[2].resolve(result('codex-cli 1.0.0'));
+  await waitFor(()=>!checks.busy(),'version');
+  revision = 'r3';
+  assert.match(context().problem,/正在核对/);
+  runner.calls[3].resolve(result('Not logged in',{exitCode:1}));
+  await waitFor(()=>!checks.busy(),'new logout');
+  assert.match(context().problem,/未确认/);
+  assert.equal(checks.snapshot(['codex'])[0].version.phase,'done');
+});
+
 test('checks: at most two at once, identical requests share a run, B1 results stay usable meanwhile', async (t) => {
   const root = await tempRoot(t, 'aha-b2-checks-');
   const ids = ['codex', 'claude', 'opencode', 'grok', 'pi'];
@@ -292,6 +341,7 @@ test('checks: a cold-start timeout is retried once with more time; a second time
   await waitFor(() => !checks.busy(), 'auth');
   const auth = checks.snapshot(['codex'])[0].auth;
   assert.deepEqual([auth.finding.state, auth.finding.issue], ['unknown', 'timeout']);
+  assert.match(checks.codexRoomAuth(checks.snapshot(['codex'])[0].programId).problem, /未确认/);
   assert.deepEqual(seen.at(-1).args, ['login', 'status']);
 });
 
@@ -316,11 +366,18 @@ test('checks: manual-only and unsupported sign-in checks, the answer TTL, and a 
   assert.deepEqual([agy.auth.phase, agy.auth.auto, Boolean(agy.auth.note)], ['idle', false, true]);
   assert.deepEqual([grok.auth.supported, Boolean(grok.auth.unsupportedReason)], [false, true]);
 
+  const codexKey = checks.snapshot(['codex'])[0].programId;
+  const current = checks.codexRoomAuth(codexKey);
+  assert.equal(current.problem, undefined);
+  assert.ok(checks.codexRoomAuth('different-program').problem);
   checks.request(['codex'], ['auth']);
+  assert.deepEqual(checks.codexRoomAuth(codexKey), current);
   assert.equal(calls.length, 1, 'a fresh answer is reused');
   now += 61_000;
   checks.request(['codex'], ['auth']);
+  assert.match(checks.codexRoomAuth(codexKey).problem, /正在核对/);
   await waitFor(() => !checks.busy(), 'expired auth');
+  assert.notEqual(checks.codexRoomAuth(codexKey).generation, current.generation);
   assert.equal(calls.length, 2, 'an old answer is checked again');
 
   checks.request(['codex'], ['version']);

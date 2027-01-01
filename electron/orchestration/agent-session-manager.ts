@@ -1,3 +1,4 @@
+import { roomRecipientIssue } from '../agent-runtime/room-recipient.js';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
@@ -10,7 +11,7 @@ import {
   driverCapabilities, normalizeDriverId, supportedPermission, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
 import {
-  planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
+  planTerminalPermissionLaunch, permissionStateFrom, snapshotRoomExecution, snapshotRunningPermission, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
 import type { CodexModelOption } from './codex-catalog.js';
@@ -178,6 +179,9 @@ interface PendingRequest {
 }
 
 interface Session {
+  roomCatalogKey?: string;
+  roomContextId?: string;
+  roomTurnKeys?: string[];
   writerSettlement?: Promise<void>;
   writerFailure?: Error;
   roomSnapshot?: (key:string,version:string)=>void;
@@ -185,6 +189,7 @@ interface Session {
   roomRoot?: RoomRootBinding;
   roomQuestionTurn?: string;
   roomPolicy?:'workspace-write'|'read-only';
+  roomAnswer?: { key: string; text: string };
   roomCoordinator?: 'direct' | 'dispatch';
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
@@ -207,6 +212,7 @@ interface Session {
   goalTurnInterrupted?: boolean;
   /** Policy the live process was launched with; Aha MCP approvals are baked in at that point. */
   launchedPolicy: AgentSessionPolicy | null;
+  denialInFlight?: boolean;
   /** The Codex auto-review event behind `info.autoReviewDenial`, kept host-side only. */
   autoReviewEvent?: Record<string, unknown> | null;
   /** The live process already has the Swarm MCP (lobby or coordinator): binding needs no restart. */
@@ -243,6 +249,9 @@ interface Session {
 }
 
 export interface AgentSessionManagerDependencies {
+  roomAccountCheck?: (contextId: string, cwd: string) => import('./agent-session-driver.js').RoomAccountCheck;
+  roomCatalogKey?: (provider: AgentProvider, cwd: string) => string | undefined;
+  roomModelsOpened?: (provider: AgentProvider, cwd: string, key: string, rows: CodexModelOption[]) => void;
   prepareCrop?:(guard:ArtifactGuard,cwd:string)=>Promise<{path:string;cleanup:()=>Promise<void>}|undefined>;
   validateArtifact?:(guard:ArtifactGuard)=>Promise<boolean>;
   /** A direct writable folder turn acquires the shared directory lease and a pre-turn snapshot. */
@@ -456,6 +465,27 @@ export class AgentSessionManager {
     const turn=session.timeline.activeTurn?.dispatchId;
     return turn && this.directFolderTurns.has(turn) ? turn : undefined;
   }
+  // Host-only. Neither the driver event nor unrelated session data crosses room IPC.
+  roomExecution(id: string) {
+    const session = this.sessions.get(id);
+    if (!session?.roomPolicy) return;
+    // Direct writers close their transport during settlement. The confirmed report
+    // remains authoritative for that completed turn until the room retires the session.
+    return snapshotRoomExecution(session.info);
+  }
+  roomApprovals(id: string) {
+    const s = this.sessions.get(id);
+    const turn = s?.timeline.activeTurn;
+    if (!s || !turn || s.info.status !== 'running' || s.roomPolicy !== 'workspace-write' ||
+        s.roomCoordinator === 'dispatch' || s.roomDemo || s.roomRoot?.path !== s.info.cwd ||
+        !s.roomRoot.valid() || !s.driver?.alive || s.roomClose) return;
+    const { permission } = snapshotRoomExecution(s.info);
+    if (permission.readOnly) return;
+    const pending = turn.items.filter(item => item.kind === 'approval' && item.status === 'pending' &&
+      s.requests.get(item.approvalId)?.turnKey === turn.dispatchId);
+    const denial = s.info.provider === 'codex' && permission.permissionMode === 'auto' ? s.info.autoReviewDenial : null;
+    return { pending, denial, permission };
+  }
   roomCoordinator(id: string) { return this.sessions.get(id)?.roomCoordinator; }
   roomWorkstream(id: string) {
     const s = this.sessions.get(id);
@@ -480,13 +510,18 @@ export class AgentSessionManager {
       this.sessionsChanged();
     }
   }
+  roomAnswer(id: string, key: string) {
+    const answer = this.sessions.get(id)?.roomAnswer;
+    return answer?.key === key ? answer.text : undefined;
+  }
+
   isRoomSession(id:string){return !!this.sessions.get(id)?.roomPolicy}
   roomNeedsInput(id: string) {
     return Boolean(this.sessions.get(id)?.roomQuestionTurn);
   }
   roomReady(id:string){
     const session=this.sessions.get(id);
-    return !!session?.roomPolicy&&!session.retiringDriver&&!session.roomClose&&session.info.status==='idle'&&!!session.driver?.alive&&!this.sessionBusy(id);
+    return !!session?.roomPolicy&&!roomRecipientIssue(session.info.provider)&&!session.retiringDriver&&!session.roomClose&&session.info.status==='idle'&&!!session.driver?.alive&&!this.sessionBusy(id);
   }
   list(): AgentSessionInfo[] {
     return [...this.sessions.values()].filter(session=>!session.roomPolicy).map((session) => structuredClone(session.info));
@@ -549,16 +584,28 @@ export class AgentSessionManager {
 
   async create(input: {
     roomThread?:string;
+    roomContextId?: string;
+    roomTurnKeys?: string[];
     roomSnapshot?: (key:string,version:string)=>void;
     roomDemo?: boolean;
     roomRoot?: RoomRootBinding;
     roomPolicy?:'workspace-write'|'read-only';
     roomCoordinator?: 'direct' | 'dispatch';
+    roomMember?: string;
     cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
     const provider = normalizeDriverId(input.provider);
     const capabilities = driverCapabilities(provider);
+    const roomPermission = input.permission;
+    const roomReader = input.roomPolicy === 'read-only';
+    const invalidPermission = roomPermission ? (
+      roomPermission.readOnly !== roomReader ||
+      input.policy !== toLegacySessionPolicy(roomPermission.permissionMode, roomReader) ||
+      (roomReader ? roomPermission.permissionMode !== 'ask' :
+        input.roomMember !== 'main' || input.roomRoot?.path !== input.cwd || !input.roomRoot.valid() ||
+        !['ask', provider === 'pi' ? 'accept-edits' : 'auto', 'full-access'].includes(roomPermission.permissionMode))
+    ) : input.roomPolicy !== input.policy;
     const invalidDemo = input.roomDemo && (provider !== 'codex' || input.roomPolicy !== 'read-only');
     if (input.roomPolicy && input.sessionRole === 'orchestrator' &&
       (!input.roomCoordinator || input.roomDemo || provider === 'opencode' ||
@@ -566,11 +613,16 @@ export class AgentSessionManager {
        input.roomRoot?.path !== input.cwd || !input.roomRoot.valid())) throw Error('当前讨论室不可编排');
     if (invalidDemo || (input.roomPolicy && (
       (input.provider !== undefined && input.provider !== provider) || !capabilities.supportsReadOnly ||
-      input.roomPolicy !== input.policy || input.permission || (provider === 'opencode' && input.policy !== 'read-only') ||
+      invalidPermission || !['codex', 'claude', 'pi', 'opencode'].includes(provider) ||
+      (input.roomCoordinator && input.sessionRole !== 'orchestrator') ||
+      (input.roomMember && input.roomMember !== 'main' && !roomReader) ||
+      (provider === 'opencode' && !roomReader) ||
       (input.roomPolicy === 'read-only' && input.network)
     ))) {
       throw Error('讨论室驱动或权限不匹配');
     }
+    const recipientIssue = input.roomPolicy && roomRecipientIssue(provider);
+    if (recipientIssue) throw Error(recipientIssue);
     if (input.sessionRole === 'orchestrator' && (!input.workstreamId || !capabilities.orchestration || !this.workstreamsOn())) {
       throw new Error('当前会话驱动不能作为 Workstream Orchestrator');
     }
@@ -592,6 +644,8 @@ export class AgentSessionManager {
     }
     session.roomCoordinator = input.roomCoordinator;
     session.roomDemo=input.roomDemo;
+    session.roomContextId = input.roomContextId;
+    if (input.roomPolicy && provider === 'codex') session.roomTurnKeys = input.roomTurnKeys ?? [];
     session.roomRoot = input.roomRoot;
     session.roomSnapshot=input.roomSnapshot;
     session.brainPending = 'first';
@@ -658,6 +712,8 @@ export class AgentSessionManager {
     if (unsaved) return { status: 'not_accepted', reason: unsaved };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
+    const recipientIssue = session.roomPolicy && roomRecipientIssue(info.provider);
+    if (recipientIssue) return { status: 'not_accepted', reason: recipientIssue };
     if (!session.roomPolicy && info.sessionRole === 'orchestrator' && info.workstreamId && this.deps.allowWorkbench) {
       try {
         await this.deps.allowWorkbench(info.workstreamId, !input.hostComposed);
@@ -667,7 +723,11 @@ export class AgentSessionManager {
       catch (e) { return { status: 'not_accepted', reason: String(e) }; }
     }
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
-    if(session.roomPolicy && (input.permission || (input.policy && input.policy !== session.roomPolicy) ||
+    if(session.roomPolicy && (
+       (input.permission && !samePermissionState(input.permission, info.permission)) ||
+       (input.policy && (input.policy !== info.policy || (!input.permission &&
+         !samePermissionState(permissionStateFrom({policy: input.policy}), info.permission)))) ||
+       (session.roomRoot && !session.roomRoot.valid()) ||
        (input.network !== undefined && input.network !== info.network))) {
       return {status:'not_accepted',reason:'讨论室权限不允许修改'};
     }
@@ -914,7 +974,12 @@ export class AgentSessionManager {
     if (!session || !denial || denial.id !== denialId) return { ok: false, error: '没有可批准的自动审查拒绝' };
     const event = session.autoReviewEvent;
     if (!event || !session.driver?.alive || !session.driver.approveAutoReviewDenial) return { ok: false, error: '当前会话不能批准这个操作' };
-    const approved = await session.driver.approveAutoReviewDenial(event);
+    if (session.roomPolicy) {
+      if (this.roomApprovals(id)?.denial?.id !== denialId || session.denialInFlight) return { ok: false, error: '审批已失效' };
+      session.denialInFlight = true;
+    }
+    const approved = await session.driver.approveAutoReviewDenial(event).finally(() => { session.denialInFlight = false; });
+    if (session.info.autoReviewDenial !== denial) return { ok: false, error: '审批已变化' };
     if (!approved) return { ok: false, error: 'Codex 未接受这次批准' };
     session.info.autoReviewDenial = null;
     session.autoReviewEvent = null;
@@ -990,7 +1055,7 @@ export class AgentSessionManager {
     if (session.writerSettlement || info.queuePaused || !info.queued.length || this.disposing) return false;
     const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!ready && !this.resumable(session)) return false;
-    const unsaved = this.storageRefusal();
+    const unsaved = (session.roomPolicy && roomRecipientIssue(info.provider)) || this.storageRefusal();
     if (unsaved) {
       info.queuePaused = true;
       info.error = unsaved;
@@ -1028,6 +1093,8 @@ export class AgentSessionManager {
     options?: { skipPrefix?: boolean },
   ): Promise<TurnDelivery> {
     const { info, timeline } = session;
+    const recipientIssue = session.roomPolicy && roomRecipientIssue(info.provider);
+    if (recipientIssue) return { status: 'not_accepted', reason: recipientIssue };
     const chosen = this.coordinatorModel(info);
     if (chosen) {
       const applied = session.appliedModel?.asked === chosen.model && session.appliedModel?.got === info.model;
@@ -1039,7 +1106,7 @@ export class AgentSessionManager {
     }
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
-    const armedPrefix = options?.skipPrefix ? null : session.nextTurnPrefix ?? null;
+    const armedPrefix = session.roomPolicy || options?.skipPrefix ? null : session.nextTurnPrefix ?? null;
     let prefix = '';
     if (armedPrefix) {
       try {
@@ -1057,7 +1124,9 @@ export class AgentSessionManager {
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
-    const brainPrompt = budget && !session.roomDemo ? this.deps.brainPrompt : undefined;
+    // General memory, corrections and workbench handoff prefixes carry no
+    // authenticated room recipient. Room history is composed by RoomHost.
+    const brainPrompt = budget && !session.roomPolicy && !session.roomDemo ? this.deps.brainPrompt : undefined;
     // The last turn's memory turn end may still be writing the file this turn hears from and starts at (Orca's
     // createBotTurnEndWait): wait for it, but never past the bound.
     const ending = session.turnEnding;
@@ -1092,13 +1161,13 @@ export class AgentSessionManager {
       loadedBrain = Boolean(budget && brainPrompt);
     }
     const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
-    const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
+    const correction = session.roomPolicy || loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
     if (correction) memory = correction.text + memory;
-    const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
+    const guidance = session.roomPolicy || display?.commandKind ? null : this.changedModelGuidance(session, briefing);
     if (guidance) memory = `${guidance.text}${memory}`;
     const personTurn = !origin && !display?.commandKind;
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
-    if (personTurn) {
+    if (personTurn && !session.roomPolicy) {
       // A first or post-compaction turn's briefing already recalled for this message: only the save nudge is left.
       try {
         recall = loadedBrain
@@ -1110,7 +1179,7 @@ export class AgentSessionManager {
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
     const occupancy = info.contextUsage?.ratio ?? 0;
     if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
-    const proposes = Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
+    const proposes = !session.roomPolicy && Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
     const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
     if (distill) memory += BRAIN_DISTILL_NOTE;
     const preamble = prefix ? `${prefix}${memory}\n\n` : memory;
@@ -1124,6 +1193,7 @@ export class AgentSessionManager {
       info.policy = toLegacySessionPolicy(nextPermission.permissionMode, nextPermission.readOnly);
     }
     const dispatchPermission = info.permission;
+    const dispatchOwner = info.workstreamId;
     const permissionChanged = nextPermission !== null && !samePermissionState(nextPermission, previousPermission);
     const runningPermission = driver.runningPermissionMode?.() ?? info.effectivePermission ?? null;
     const needsPermissionSync = permissionChanged || (runningPermission !== null && (
@@ -1211,6 +1281,14 @@ export class AgentSessionManager {
     const lease = this.directFolderTurns.get(turnKey);
     if (lease && !refusal) lease.mode = 'protect';
     const delivery: TurnDelivery = refusal ?? await startTurnClassified(driver, {
+      ...(session.roomPolicy && info.provider === 'codex' ? {
+        // Account verification in the recipient is asynchronous. Recheck
+        // local ownership and authority after it, immediately before delivery.
+        dispatchAllowed: () => !this.disposing && this.sessions.get(info.id) === session && !session.roomClose &&
+          session.driver === driver && timeline.activeTurn?.dispatchId === turnKey && info.status === 'running' &&
+          info.workstreamId === dispatchOwner && samePermissionState(dispatchPermission, info.permission) &&
+          (!session.roomRoot || session.roomRoot.valid()) && (input.dispatchAllowed?.() ?? true),
+      } : session.roomPolicy && input.dispatchAllowed ? { dispatchAllowed: input.dispatchAllowed } : {}),
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
       effort: input.effort === undefined ? info.effort : input.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
@@ -1310,7 +1388,9 @@ export class AgentSessionManager {
     const refusal = info.workstreamId && this.deps.flushOrchestration
       ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
     if (session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) return { status: 'not_accepted', reason: '会话已停止' };
-    const delivery = refusal ?? await driver.compactThread!(turnKey);
+    const delivery = refusal ?? await driver.compactThread!(turnKey, () =>
+      !this.disposing && this.sessions.get(info.id) === session && !session.roomClose && session.driver === driver &&
+      timeline.activeTurn?.dispatchId === turnKey && (!session.roomRoot || session.roomRoot.valid()));
     if (delivery.status !== 'accepted') {
       if (delivery.status === 'not_accepted' && info.contextUsage === null) info.contextUsage = previousUsage;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -1512,7 +1592,7 @@ export class AgentSessionManager {
   /** Maintenance facts of a session for the Workstream rollover controller (null: unknown session). */
   maintenanceState(id: string): SessionMaintenanceState | null {
     const session = this.sessions.get(id);
-    if (!session) return null;
+    if (!session || (session.roomPolicy && roomRecipientIssue(session.info.provider))) return null;
     const { info, driver } = session;
     return {
       contextUsage: info.contextUsage ? { ...info.contextUsage } : null,
@@ -1537,6 +1617,8 @@ export class AgentSessionManager {
   /** Why the session cannot take a maintenance step now, or null when it can. */
   private maintenanceRefusal(session: Session): string | null {
     const { info } = session;
+    const recipientIssue = session.roomPolicy && roomRecipientIssue(info.provider);
+    if (recipientIssue) return recipientIssue;
     if (info.handoff) return '这个会话正在终端中继续，回到这里后才能维护上下文';
     if (info.status === 'closed') return '会话已结束';
     if (session.holdIdle) return '正在维护上下文，请稍候';
@@ -1895,6 +1977,8 @@ export class AgentSessionManager {
 
   async steer(id: string, expectedTurnId: string, text: string) {
     const session = this.sessions.get(id);
+    const issue = session?.roomPolicy && roomRecipientIssue(session.info.provider);
+    if (issue) throw Error(issue);
     if (session?.info.status !== 'running' || session.info.handoff || !session.driver?.steer ||
         session.timeline.activeTurn?.turnId !== expectedTurnId || session.timeline.activeTurn?.commandKind === 'compact') {
       throw new Error('此会话当前无法接收即时引导，指令未发送');
@@ -1940,7 +2024,8 @@ export class AgentSessionManager {
   respond(id: string, requestId: string, allow: boolean, reason?: string): boolean {
     const session = this.sessions.get(id);
     const pending = session?.requests.get(requestId);
-    if (!session || !pending || pending.request.kind !== 'approval') return false;
+    if (!session || !pending || pending.request.kind !== 'approval' || pending.request.signal.aborted ||
+        (session.roomPolicy && !this.roomApprovals(id)?.pending.some(item => item.kind === 'approval' && item.approvalId === requestId))) return false;
     this.settleRequest(session, requestId, allow ? 'approved' : 'denied', reason ?? null);
     pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason === undefined ? {} : { reason }) });
     return true;
@@ -2055,6 +2140,29 @@ export class AgentSessionManager {
   /** The last model list a provider reported, from any session or the persisted catalog. */
   providerModelList(provider: AgentProvider): CodexModelOption[] {
     return structuredClone(this.providerModels.get(provider) ?? []);
+  }
+
+  // Unlike the workbench cache this must never use metadata from another
+  // provider environment, project, or previous application process.
+  roomLiveModels(provider: AgentProvider, key?: string) {
+    if (key) for (const session of this.sessions.values()) {
+      if (session.roomCatalogKey !== key || session.info.provider !== provider || !session.driver?.alive ||
+          session.driver.closing || !session.roomPolicy || session.roomDemo) continue;
+      const rows = session.driver.models?.();
+      if (rows?.length) return structuredClone(rows);
+    }
+    return [];
+  }
+
+  refreshLiveModels(provider: AgentProvider) {
+    for (const session of this.sessions.values()) {
+      if (session.info.provider !== provider || !session.driver?.alive || session.driver.closing) continue;
+      const models = session.driver.models?.();
+      if (!models?.length) continue;
+      this.rememberModels(provider, models);
+      return true;
+    }
+    return false;
   }
 
   /** Keeps a model list read outside a session (Codex's own catalog). */
@@ -2189,6 +2297,8 @@ export class AgentSessionManager {
     const model = chosen?.model ?? info.model;
     const effort = chosen?.effort ?? info.effort;
     try {
+      const recipientIssue = session.roomPolicy && roomRecipientIssue(info.provider);
+      if (recipientIssue) throw Error(recipientIssue);
       if (info.workstreamId && this.deps.flushOrchestration) {
         await this.deps.flushOrchestration(info.workstreamId);
         if (this.disposing || session.generation !== generation || this.sessions.get(info.id) !== session) return;
@@ -2210,6 +2320,8 @@ export class AgentSessionManager {
           (session.roomRoot?.path !== info.cwd || !session.roomRoot.valid())) {
         throw Error('项目目录已失效，请重新绑定项目目录');
       }
+      session.roomCatalogKey = session.roomPolicy && !session.roomDemo
+        ? this.deps.roomCatalogKey?.(info.provider, info.cwd) : undefined;
       const driver = this.deps.launch(info.id, info.cwd, events, {
         ...(session.roomPolicy ? {roomPolicy:session.roomPolicy} : {}),
         policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
@@ -2231,6 +2343,9 @@ export class AgentSessionManager {
         cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
         ...(session.roomPolicy?{roomPolicy:session.roomPolicy,roomDemo:session.roomDemo,roomRoot:session.roomRoot}:{}),
+        ...(session.roomTurnKeys ? { roomTurnKeys: session.roomTurnKeys } : {}),
+        ...(session.roomPolicy && !session.roomDemo && info.provider === 'codex' && this.deps.roomAccountCheck
+          ? { roomAccountCheck:this.deps.roomAccountCheck(session.roomContextId ?? '',info.cwd) } : {}),
         ...(rejoin || effort ? { effort } : {}),
         ...(rejoin ? { restoreSavedEffort: !explicitEffort && !chosen?.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
@@ -2255,6 +2370,16 @@ export class AgentSessionManager {
         info.brainContext = null;
       }
       const offeredModels = session.driver.models?.() ?? [];
+      if (session.roomCatalogKey && session.roomPolicy && !session.roomDemo && info.provider !== 'codex') {
+        if (offeredModels.length) this.deps.roomModelsOpened?.(info.provider, info.cwd, session.roomCatalogKey,
+          structuredClone(offeredModels));
+        if (model || effort) {
+          const chosen = offeredModels.find(row => model ? row.model === model : row.isDefault);
+          if (!chosen || driver.effectiveModel !== chosen.model ||
+              (effort && (!chosen.efforts.some(e => e.value === effort) || driver.effectiveEffort !== effort)))
+            throw Error('会话无法确认所选模型或思考档位，未发送。请重新核对。');
+        }
+      }
       if (offeredModels.length > 0) {
         this.providerModels.set(info.provider, structuredClone(offeredModels));
         void this.deps.modelCache?.save(info.provider, offeredModels).catch(() => console.warn('[models] cache write skipped'));
@@ -2379,7 +2504,8 @@ export class AgentSessionManager {
         this.notifySessions();
       },
       onAutoReviewDenied: (_turnKey, denial) => {
-        if (!current()) return;
+        if (!current() || (session.roomPolicy && (!_turnKey || timeline.activeTurn?.dispatchId !== _turnKey ||
+            !this.roomApprovals(info.id) || info.permission.permissionMode !== 'auto'))) return;
         const { event, ...shown } = denial;
         info.autoReviewDenial = { ...shown, id: `ard_${randomUUID().replace(/-/g, '').slice(0, 12)}`, approvable: Boolean(event) };
         session.autoReviewEvent = event;
@@ -2410,6 +2536,9 @@ export class AgentSessionManager {
           session.brainPending = 'compact';
         }
         const ended = timeline.activeTurn;
+        if (session.roomPolicy && info.provider === 'codex' && ended?.dispatchId === turnKey) {
+          session.roomAnswer = { key: turnKey, text: turnStatus === 'completed' ? result.finalText : '' };
+        }
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -2435,7 +2564,7 @@ export class AgentSessionManager {
             void session.driver?.close().catch(() => { this.waitingForWriterExit.add(lease.pending); });
           }
           try {
-            const memoryEnding = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            const memoryEnding = session.roomPolicy ? undefined : this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
             const ending = hadFolderTurn ? Promise.all([memoryEnding, folderEnding]) : memoryEnding;
             if (ending && typeof ending.then === 'function') {
               session.turnEnding = ending;
@@ -2456,6 +2585,8 @@ export class AgentSessionManager {
           onRoomQuestion(turnKey);
           return Promise.resolve(DECLINE);
         }
+        if (session.roomPolicy && (timeline.activeTurn?.dispatchId !== turnKey || !this.roomApprovals(info.id)))
+          return Promise.resolve(DECLINE);
         const requestId = `req_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
         return new Promise<AgentRuntimeResponse>((resolve) => {
           const onAbort = () => {

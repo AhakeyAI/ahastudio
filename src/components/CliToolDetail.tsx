@@ -172,7 +172,7 @@ function CliEnvEditor({
       />
       {error && <p className="cli-mgr-problem" role="alert">{error}</p>}
       <p className="cli-mgr-note">
-        应用于新开的终端和桌面对话；仅保存在本机配置中，不会写入日志，行头预览只显示变量名。
+        应用于新开的终端和桌面对话{cliId === 'codex' && '，也用于 Codex 本地登录状态检查'}。仅保存在本机配置中，不会写入日志，行头预览只显示变量名。
       </p>
     </div>
   );
@@ -323,7 +323,7 @@ export function CliToolDetail({
   const { tool, install, version, auth, usage } = row;
   const [copied, copy] = useCopied();
   const actions = new Set(detailActions(tool, meta, checks?.auth));
-  const shownPath = tool.path ?? tool.chosenPath;
+  const shownPath = tool.path ?? tool.chosenPath ?? tool.attemptedPath;
   const disabled = defaults.prefs.disabledClis;
   const sessionDefault = canSetDefault(tool.id, 'session', defaults.agents.session, disabled);
   const orchestratorDefault = canSetDefault(tool.id, 'orchestrator', defaults.agents.orchestrator, disabled);
@@ -393,7 +393,7 @@ export function CliToolDetail({
           <h5>需要修复</h5>
           <p className="cli-mgr-problem">{install.detail}</p>
           <p className="cli-mgr-note">
-            {tool.problem === 'chosen-missing'
+            {tool.source === 'chosen'
               ? 'AhaStudio 不会改用其他位置的同名程序。请重新选择程序，或恢复自动查找。'
               : tool.problem === 'node-missing'
                 ? '安装 Node.js 后点「重新检测」；也可以在「运行环境」中选择 Node.js 程序。'
@@ -491,6 +491,7 @@ export function CliToolDetail({
       {(sessionDefault.ok || orchestratorPossible || isSessionDefault || isOrchestratorDefault) && (
         <div className="cli-mgr-section" data-section="defaults">
           <h5>默认 Agent</h5>
+          {tool.id === 'antigravity' && <p className="cli-mgr-muted">仅工作台可用。讨论室尚无法验证工具限制，跟随此默认时将暂停发送。</p>}
           <div className="cli-mgr-default-rows">
             <div className="cli-mgr-default-row">
               <span>单聊：{defaultText(isSessionDefault, defaults.statuses.session, tool.id)}</span>

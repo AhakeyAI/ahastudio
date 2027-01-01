@@ -82,6 +82,7 @@ export function buildCliEnvUpdate(
 }
 
 export interface RegisterSettingsIpcOptions {
+  cliEnvChanged?: () => void;
   windowsSpeech?: import('../artifact-host/room-host.js').RoomHost['windowsSpeech'];
   /** Only the person's own windows (main and settings) may change agent permissions. */
   isPersonSender?: (webContentsId: number) => boolean;
@@ -297,6 +298,7 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+    options.cliEnvChanged?.();
     for (const wc of webContents.getAllWebContents()) {
       if (isPerson(wc.id)) wc.send('settings:cli-env-changed', result.settings);
     }
