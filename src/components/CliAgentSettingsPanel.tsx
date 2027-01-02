@@ -19,7 +19,7 @@ export interface CliAgentFocus {
   nonce: number;
 }
 
-function CollaborationSettings() {
+function CollaborationSettings({ manage }: { manage: (id?: string) => void }) {
   const orchApi = window.vibeMeet.orchestrationSettings;
   const [orchSettings, setOrchSettings] = useState<OrchestrationSettings>({});
   const [orchSaving, setOrchSaving] = useState(false);
@@ -81,7 +81,7 @@ function CollaborationSettings() {
       )}
       {orchApi ? (
         <>
-          <AgentModelDefaultsPanel settings={orchSettings} onSave={persistOrchestrationPatch} />
+          <AgentModelDefaultsPanel manage={manage} settings={orchSettings} onSave={persistOrchestrationPatch} />
           <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
         </>
       ) : (
@@ -109,6 +109,7 @@ export function CliAgentSettingsPanel({
   onOpenQuickStart?: () => void;
   quickStartLabel?: string;
 }) {
+  const [focus, setFocus] = useState(focusTool);
   const [tab, setTab] = useState<CliAgentTab>(initialTab);
   return (
     <div className="settings-panel cli-agent-panel">
@@ -128,10 +129,10 @@ export function CliAgentSettingsPanel({
           <TabsTrigger value="hooks">状态上报</TabsTrigger>
         </TabsList>
         <TabsContent value="tools" className="cli-agent-tab-panel">
-          <LocalToolsPage {...(focusTool ? { focusTool } : {})} />
+          <LocalToolsPage focusTool={focus} />
         </TabsContent>
         <TabsContent value="collaboration" className="cli-agent-tab-panel">
-          <CollaborationSettings />
+          <CollaborationSettings manage={id => { setFocus(id); setTab('tools'); }} />
         </TabsContent>
         <TabsContent value="hooks" className="cli-agent-tab-panel">
           <section className="settings-card settings-hooks-card">

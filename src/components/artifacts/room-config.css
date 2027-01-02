@@ -128,3 +128,11 @@
 #chat .room-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0; font-size: 12px; }
 #chat .room-approval input { background: white; border: 1px solid #dae1df; width: 100%; margin-top: 5px; }
 #chat .room-approval .asv-approval-flags { color: #a74605; }
+
+.rc-manage { position: sticky; bottom: -14px; margin: 8px -14px -14px; padding: 6px 14px; background: white; border-top: 1px solid #e3ebe8; }
+.rc-manage button, .rc-problem button { color: #13664d; font-weight: 500; }
+.rc-problem { padding: 8px 10px; border-radius: 9px; background: #fff5e5; color: #874807; overflow-wrap: anywhere; margin-bottom: 8px; }
+.rc-empty { display: grid; gap: 9px; justify-items: center; text-align: center; padding: 26px 8px; color: #53665e; }
+.rc-empty strong { color: #263832; font-size: 15px; }
+.rc-empty button, .rc-empty button:hover { margin-top: 6px; background: #18795c; color: white; padding: 8px 14px; border-radius: 8px; }
+.rc-checking { display: block; margin: 6px 0; }

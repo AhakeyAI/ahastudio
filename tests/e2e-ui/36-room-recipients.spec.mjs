@@ -8,10 +8,12 @@ import { initProfile } from './support/profile.mjs';
 import { openRoomInfo } from './support/room-info.mjs';
 
 async function setup(ctx, disabled = false) {
+  ctx.env.OPENAI_API_KEY = 'isolated-fixture';
   const events = installRoomProviders(ctx);
   const fixture = join(ctx.root,'fixture.mjs');
-  writeFileSync(fixture,readFileSync(fixture,'utf8').replace('const cwd = process.cwd();',
-    "if (engine !== 'codex') log('driver-start'); const cwd = process.cwd();"));
+  writeFileSync(fixture,readFileSync(fixture,'utf8').replace('local variant 1000', 'openai variant 1000').replace('const cwd = process.cwd();',
+    "if (args.includes('--bare') || args[0] === 'models') log('directory-only'); else if (engine !== 'codex') log('driver-start'); const cwd = process.cwd();"));
+  writeFileSync(fixture,readFileSync(fixture,'utf8').replace("log('initialize',", "log(args.includes('--bare') ? 'directory-init' : 'initialize',"));
   const cwd=join(ctx.root,'first');
   mkdirSync(cwd);
   writeFileSync(join(cwd,'index.html'),'<h1>Local project</h1>');
@@ -78,7 +80,7 @@ spec('36-room-bind','Unbound recipients keep the model and draft, including engi
     const menu=p.locator('.room-config-menu');
     await menu.locator('[role=status]').filter({hasText:'核实收件账号'}).waitFor();
     if(cliId==='pi'){
-      await menu.locator('[title="local/variant"]').waitFor();
+      await menu.locator('[title="openai/variant"]').waitFor();
       assert.equal(await menu.locator('input[type=range]').count(),0);
       assert.equal(events().filter(e=>e.engine==='pi' && e.event==='probe').length,1);
     }

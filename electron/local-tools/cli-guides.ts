@@ -134,6 +134,20 @@ export const CLI_GUIDES: Readonly<Record<LocalCliId, CliGuide>> = {
     update: [],
     note: 'npm 安装需要 Node.js 22 或更新版本。官方文档没有单独的更新命令。',
   },
+  dsh: {
+    docsUrl: 'https://github.com/deepseek-ai/deepseek-harness',
+    installUrl: 'https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli',
+    updateUrl: 'https://www.npmjs.com/package/@deepseek-ai/dsh',
+    install: { win32: [npm('@deepseek-ai/dsh')], darwin: [npm('@deepseek-ai/dsh')], linux: [npm('@deepseek-ai/dsh')] },
+    update: [npm('@deepseek-ai/dsh@latest')],
+    note: 'dsh 是配置宿主。dsh-tui / dst 另需兼容的 dsh，宿主的更新命令不会更新第三方终端界面。',
+  },
+  zcode: {
+    docsUrl: 'https://zcode.z.ai/en/docs/', installUrl: 'https://zcode.z.ai/en/docs/install',
+    updateUrl: 'https://zcode.z.ai/en/docs/install',
+    install: { win32: [], darwin: [], linux: [] }, update: [],
+    note: '请从官方安装或更新 ZCode，并启用 zcode 命令。桌面应用版本与 CLI 版本不同。',
+  },
   qoder: {
     docsUrl: 'https://docs.qoder.com/cli/quickstart',
     installUrl: 'https://docs.qoder.com/cli/installation',
@@ -144,7 +158,7 @@ export const CLI_GUIDES: Readonly<Record<LocalCliId, CliGuide>> = {
       linux: [script('curl -fsSL https://qoder.com/install | bash'), npm('@qoder-ai/qodercli')],
     },
     update: [pkg('npm install -g @qoder-ai/qodercli@latest', 'npm 安装的版本')],
-    note: '支持 qoder 和 qodercli 两种命令名。安装后请点「重新检测」。',
+    note: '支持 qoder 和 qodercli，不与 qoderclicn 混用。安装后请点「重新检测」。',
   },
 };
 

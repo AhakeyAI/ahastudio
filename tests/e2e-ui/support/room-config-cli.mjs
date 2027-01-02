@@ -1,6 +1,6 @@
 // Local protocol peer. Never runs the displayed command or opens an external endpoint.
 import { createInterface } from 'node:readline';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,6 +19,14 @@ if (args.includes('--list-models')) {
 if (args.includes('login')) { console.log('Logged in using ChatGPT'); process.exit(0); }
 if (args.includes('auth')) { out(engine === 'claude' ? { loggedIn: true } : variants ? [{id:'local',connections:[{type:'env'}]}] : []); process.exit(0); }
 const cwd = process.cwd();
+if (engine === 'codex' && process.platform === 'darwin' && args.includes('features.plugins=false') && process.env.CODEX_SQLITE_HOME === cwd) {
+  const home = process.env.CODEX_HOME;
+  const fd = openSync(join(home, 'installation_id'), constants.O_RDWR | constants.O_CREAT, 0o644);
+  if (!fstatSync(fd).size) writeSync(fd, '98995128-7970-41c7-90a3-d188f2b1fe25');
+  closeSync(fd);
+  if (realpathSync(join(home, 'auth.json')) !== realpathSync(join(root, existsSync(join(root,'scope/auth.json')) ? 'scope/auth.json' : 'account-fixture/auth.json'))) process.exit(12);
+  log('pre-initialize', home);
+}
 let threadId = 'local-' + process.pid, turnId, request, threadModel;
 const send = msg => out({ jsonrpc: '2.0', ...msg });
 const notify = (method, params) => send({ method, params: { threadId, turnId, ...params } });
@@ -166,12 +174,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     reply({ data: [{ id: 'fixture-codex', model: 'fixture-codex', displayName: 'Fixture Codex', isDefault: true,
       supportedReasoningEfforts: ['low', 'medium', 'high'].map(reasoningEffort => ({ reasoningEffort })) }], nextCursor: null });
-  } else if (method === 'config/read') reply({ config: {cli_auth_credentials_store:'file',model_provider:'openai'} });
+  } else if (method === 'config/read') reply({ config: {
+    cli_auth_credentials_store:'file', model_provider:null, profile:null, openai_base_url:null,
+    chatgpt_base_url:'https://chatgpt.com/backend-api/', model_providers:{},
+  } });
   else if (method === 'accountSession/list') {
     if (params.refreshWorkspaceMetadata !== false) throw Error('Unexpected workspace refresh');
     reply({activeSessionId:'local',sessions:[{sessionId:'local',isActive:true,userId:'fixture',selectedWorkspaceAccountId:'fixture'}]});
   }
   else if (method === 'account/read') {
+    log('account-check',params.refreshToken);
     if (params.refreshToken !== false) throw Error('Unexpected authentication refresh');
     reply({account:{type:'chatgpt'},userId:'fixture',requiresOpenaiAuth:true,
       workspaceRouting:{chatgptAccountId:'fixture',backendOrigin:'https://chatgpt.com'}});

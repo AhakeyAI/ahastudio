@@ -94,6 +94,7 @@ export function resolveRoomModel(
     drivers: roomDrivers.map((id) => ({
       id,
       installed: available(id),
+      ...(id === 'pi' && env.models?.(id).length ? { connected: true } : {}),
       efforts: driverCapabilities(id).efforts,
     })),
   };

@@ -39,7 +39,9 @@ for (const mode of ['first','resume','receipt','pending','queue','unrelated','wa
         (mode==='warm'?"JSON.parse(readFileSync(join(root,'catalog.json'))).tag":"label") +
         "; log('local',params.refreshWorkspaceMetadata); reply({activeSessionId:'local-'+owner,sessions:[{isActive:true,sessionId:'local-'+owner,userId:'synthetic-'+owner,selectedWorkspaceAccountId:'work-'+owner}]}); } else if (method === 'model/list') {")
       .replace("else if (method === 'model/list') {", "else if (method === 'account/read') {log('account',params.refreshToken);reply({account:{type:'chatgpt'},userId:'synthetic-'+label,requiresOpenaiAuth:true,workspaceRouting:{chatgptAccountId:'work-'+label,backendOrigin:'https://chatgpt.com'}});} else if(method === 'model/list') {")
-      .replace("reply({ config: {cli_auth_credentials_store:'file',model_provider:'openai'} })", defaults ? "reply({config:{model_provider:null}})" : "reply({config:{model_provider:'openai',cli_auth_credentials_store:'" + (mode==='unknown'?'keyring':mode==='auto'?'auto':'file') + "'}})")
+      .replace(/reply\(\{ config: \{\s*cli_auth_credentials_store:[^;]+;/, value => defaults
+        ? "reply({config:{model_provider:null}});"
+        : value.replace("cli_auth_credentials_store:'file'", "cli_auth_credentials_store:'" + (mode==='unknown'?'keyring':mode==='auto'?'auto':'file') + "'"))
       .replace('reply({ turn });', [
         "if(request==='EMPTY'){ const prior = readFileSync(join(root,'previous'),'utf8');",
         "notify('item/completed',{turnId:prior,item:{id:'old',type:'agentMessage',text:'STALE_AFTER_PREVIOUS'}});",

@@ -94,6 +94,7 @@ const api = {
       ...(opts && opts.kinds ? { kinds: opts.kinds } : {}),
       ...(opts && opts.force ? { force: true } : {}),
       ...(opts && opts.manual ? { manual: true } : {}),
+      ...(opts && opts.pickerScope ? { pickerScope: opts.pickerScope } : {}),
     }),
     environment: (opts) => ipcRenderer.invoke('local-tools:environment', opts && opts.refresh ? { refresh: true } : {}),
     updates: () => ipcRenderer.invoke('local-tools:updates', {}),
@@ -537,7 +538,7 @@ const api = {
     drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
     harnesses: () => ipcRenderer.invoke('agent-sessions:harnesses', {}),
     onRoomCatalogInvalidated: (cb) => {
-      const listener = () => cb();
+      const listener = (_, provider, reason, withdrawn) => cb(provider, reason, withdrawn);
       ipcRenderer.on('agent-sessions:room-catalog-invalidated', listener);
       return () => ipcRenderer.removeListener('agent-sessions:room-catalog-invalidated', listener);
     },
@@ -546,7 +547,9 @@ const api = {
     reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),
     setPermission: (opts) => ipcRenderer.invoke('agent-sessions:set-permission', opts),
     approveAutoReviewDenial: (opts) => ipcRenderer.invoke('agent-sessions:approve-auto-review-denial', opts),
-    models: (opts) => ipcRenderer.invoke('agent-sessions:models', opts && opts.id ? { id: opts.id } : {}),
+    models: (opts) => ipcRenderer.invoke('agent-sessions:models', opts?.cancel === true
+      ? { owner: opts.owner, cancel: true }
+      : opts?.id ? { id: opts.id } : opts?.owner ? { owner: opts.owner } : {}),
     rateLimits: () => ipcRenderer.invoke('agent-sessions:rate-limits', {}),
     skills: (opts) => ipcRenderer.invoke('agent-sessions:skills', opts),
     setSkillEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-skill-enabled', opts),

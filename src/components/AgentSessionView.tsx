@@ -460,11 +460,17 @@ export function AgentSessionView({
     setModelName(null);
     if (!direct || !headerModelId || !sessionId) return;
     let live = true;
-    codexCatalogClient.sessionModels(sessionId, info?.provider).then((models) => {
+    const off = window.vibeMeet?.agentSessions?.onRoomCatalogInvalidated?.(id => {
+      if (!id || id === (info?.provider ?? 'codex')) { live = false; setModelName(null); }
+    });
+    const list = !info?.provider || info.provider === 'codex'
+      ? window.vibeMeet.agentSessions?.providerModels?.({ provider: 'codex' })?.then(r => r.ok ? r.models : [])
+      : codexCatalogClient.sessionModels(sessionId, info.provider);
+    list?.then((models) => {
       const match = models.find((entry) => entry.id === headerModelId || entry.model === headerModelId);
       if (live && match) setModelName(match.displayName);
     }, () => {});
-    return () => { live = false; };
+    return () => { live = false; off?.(); };
   }, [direct, headerModelId, sessionId, info?.provider, info?.status]);
   const modelText = headerModelId
     ? `${modelName ?? headerModelId}${direct && info?.effort ? ` · ${effortLabel(info.effort)}` : ''}`

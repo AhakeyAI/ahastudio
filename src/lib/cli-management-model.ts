@@ -202,7 +202,7 @@ export function authView(tool: LocalToolSummary, auth: CliAuthCheck | null | und
   if (!auth || !auth.supported) {
     return { ...base, state: 'unsupported', label: '不支持检测', tone: 'muted', detail: auth?.unsupportedReason ?? null };
   }
-  const finding = auth.finding;
+  const finding = auth.phase === 'done' ? auth.finding : null;
   const facts = {
     method: finding?.method ? AUTH_METHOD_LABELS[finding.method] : null,
     account: finding?.account ?? null,

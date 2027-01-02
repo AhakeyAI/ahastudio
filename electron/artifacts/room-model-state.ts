@@ -15,5 +15,5 @@ export interface RoomModel {
   supportsSteer: boolean;
   network: boolean;
   readOnly: boolean;
-  drivers: { id: RoomProvider; installed: boolean; efforts: boolean }[];
+  drivers: { id: RoomProvider; installed: boolean; connected?: boolean; efforts: boolean }[];
 }

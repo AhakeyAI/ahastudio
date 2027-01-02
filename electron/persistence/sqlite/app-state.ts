@@ -97,12 +97,12 @@ function modelCache<T>(root: string, use: (db: DatabaseSync) => T) {
     const db = connect(path, 'create');
     try {
       protect(path);
-      const schema = 'CREATE TABLE models(provider TEXT PRIMARY KEY, payload TEXT NOT NULL) STRICT';
+      const schema = 'CREATE TABLE models(provider TEXT PRIMARY KEY, payload TEXT NOT NULL, inputStamp TEXT NOT NULL) STRICT';
       const version = db.prepare('PRAGMA user_version').get()?.user_version;
       const objects = db.prepare('SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL').all();
       if (version === 0 && !objects.length) {
-        immediate(db, () => db.exec(`${schema}; PRAGMA user_version=1`));
-      } else if (version !== 1 || objects.length !== 1 || objects[0].sql !== schema) {
+        immediate(db, () => db.exec(`${schema}; PRAGMA user_version=2`));
+      } else if (version !== 2 || objects.length !== 1 || objects[0].sql !== schema) {
         throw new StorageError('CORRUPT', 'Incompatible model cache');
       }
       return use(db);
@@ -364,16 +364,17 @@ export function appRepository(db: DatabaseSync, root: string) {
       db.prepare('UPDATE memory_tidy_up_runs SET ended_at=?,error=? WHERE ended_at IS NULL').run(now, message);
     },
     clearModels() { clearModels(root); },
-    readModels(): Record<string, unknown> {
+    readModels(stamped = false): Record<string, unknown> {
       try { return modelCache(root, cache => {
         checkIntegrity(cache);
-        return Object.fromEntries(cache.prepare('SELECT * FROM models').all().map(r => [String(r.provider), parse(r.payload)]));
+        return Object.fromEntries(cache.prepare('SELECT * FROM models').all().map(r => [String(r.provider),
+          stamped ? { inputStamp: r.inputStamp, models: parse(r.payload) } : parse(r.payload)]));
       }); } catch { return {}; }
     },
-    saveModels({ provider, models }: { provider: string; models: unknown[] }) {
+    saveModels({ provider, models, inputStamp = '' }: { provider: string; models: unknown[]; inputStamp?: string }) {
       const space = statfsSync(root);
       if (space.bavail * space.bsize < 256 * 1024 * 1024) return;
-      modelCache(root, cache => { cache.prepare('INSERT OR REPLACE INTO models VALUES (?,?)').run(provider, JSON.stringify(models)); });
+      modelCache(root, cache => { cache.prepare('INSERT OR REPLACE INTO models VALUES (?,?,?)').run(provider, JSON.stringify(models), inputStamp); });
     },
   };
 }

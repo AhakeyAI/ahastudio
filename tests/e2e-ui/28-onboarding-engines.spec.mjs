@@ -46,8 +46,8 @@ async function start(ctx, ids, signedOut = false, slow = false) {
     assert.deepEqual(await rows.evaluateAll(rows => rows.map(row => row.dataset.engine)), expected);
     assert.equal(await rows.locator('.ro-other input').count(), 0);
     assert.equal(await rows.getByText('已启用', { exact: true }).count(), expected.length);
-    assert.equal(await rows.locator('.ro-scope').count(),
-      expected.filter(id => !['codex', 'claude', 'opencode', 'pi'].includes(id)).length);
+    assert.equal(await rows.locator('.ro-scope').count(), expected.length);
+    assert.equal(await rows.locator('.ro-detected').filter({hasText:'已检出本机路径'}).count(), expected.length);
   };
   const shot = async name => {
     const dir = process.env.AHA_173_IMAGES;
@@ -63,6 +63,43 @@ async function start(ctx, ids, signedOut = false, slow = false) {
   };
   return { app, page, guide, see, calls, shot, install, file, finish, release: () => writeFileSync(gate, '') };
 }
+
+spec('28-twelve', 'V2.29 twelve CLI rows, paths and terminal-only manual choices', async (t, ctx) => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixtures');
+  const ids = [...ten, 'dsh', 'zcode'];
+  const { app, page, guide, see, file, calls, finish } = await start(ctx, ids);
+  await see(ids.slice(0,4));
+  await button(page, '展开其余 8 款').click();
+  await see(ids);
+  for (const id of ids) {
+    const row = guide.locator('[data-engine=' + id + ']');
+    assert.equal(await row.locator('bdi').count(), 0);
+    assert.match(await row.innerText(), /登录|已认证/);
+  }
+  await button(page, '调整引擎、路径与模型').click();
+  for (const [id, label] of [['dsh','DeepSeek Harness'],['zcode','ZCode']]) {
+    const row = guide.locator('[data-engine=' + id + ']');
+    assert.equal(await row.locator('bdi').textContent(), file(id));
+    assert.match(await row.innerText(), /仅支持终端/);
+    assert.equal(await row.getByRole('radio').count(), 0);
+    const selected = join(ctx.root, 'chosen-' + id);
+    writeFileSync(selected,readFileSync(file(id)),{mode:0o755});
+    await dialogs(app).nextOpenDialog({filePaths:[selected]});
+    await button(page, label + ' 选择程序路径').click();
+    await row.locator('bdi').filter({hasText:selected}).waitFor();
+    await row.getByText(/已检出本机路径 · 手选/).waitFor();
+    await button(page, label + ' 恢复自动查找').click();
+    await row.locator('bdi').filter({hasText:file(id)}).waitFor();
+  }
+  await button(page, '稍后再说').click();
+  await button(page, '设置').click();
+  await button(page, 'CLI 与 Agent').click();
+  await page.locator('[data-group=ready] [data-tool-id=zcode]').waitFor();
+  assert.deepEqual(await page.locator('[data-group=ready] [data-tool-id]').evaluateAll(list=>list.map(r=>r.dataset.toolId)),
+    [...catalog, 'dsh', 'zcode']);
+  assert.ok(calls().includes('dsh --version') && calls().includes('zcode --version'));
+  await finish();
+});
 
 for (const n of [4, 6]) spec('28-list-' + n, 'R3 installed engines on first run and reopen: ' + n, async (t, ctx) => {
   if (process.platform === 'win32') return t.skip('POSIX CLI fixtures');

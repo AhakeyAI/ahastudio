@@ -180,6 +180,7 @@ interface PendingRequest {
 
 interface Session {
   roomCatalogKey?: string;
+  modelStamp?: string;
   roomContextId?: string;
   roomTurnKeys?: string[];
   writerSettlement?: Promise<void>;
@@ -321,7 +322,11 @@ export interface AgentSessionManagerDependencies {
     /** The key under which an attachment file the app manages is claimed, or null for any other path. */
     attachmentKey?: (path: string) => string | null;
   };
-  modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
+  modelCache?: {
+    initial: Record<string, unknown>;
+    inputStamp?: (provider: AgentProvider) => string | undefined;
+    save: (provider: string, models: CodexModelOption[], inputStamp?: string) => Promise<void>;
+  };
   /**
    * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
    * message starts, so work it queues runs ahead of that turn's own start.
@@ -427,6 +432,7 @@ export class AgentSessionManager {
   }
   private readonly sessions = new Map<string, Session>();
   private readonly openingTerminal = new Set<string>();
+  private readonly modelStamps = new Map<AgentProvider, string>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
   private readonly timelineListeners = new Set<(change: WorkerTimelineChange) => void>();
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
@@ -2139,6 +2145,16 @@ export class AgentSessionManager {
 
   /** The last model list a provider reported, from any session or the persisted catalog. */
   providerModelList(provider: AgentProvider): CodexModelOption[] {
+    const read = this.deps.modelCache?.inputStamp;
+    if (read) {
+      const stamp = read(provider);
+      if (!stamp) return []; // A startup version probe may still be pending.
+      if (this.modelStamps.get(provider) !== stamp) {
+        this.providerModels.delete(provider);
+        this.modelStamps.delete(provider);
+        return [];
+      }
+    }
     return structuredClone(this.providerModels.get(provider) ?? []);
   }
 
@@ -2157,19 +2173,29 @@ export class AgentSessionManager {
   refreshLiveModels(provider: AgentProvider) {
     for (const session of this.sessions.values()) {
       if (session.info.provider !== provider || !session.driver?.alive || session.driver.closing) continue;
+      if (this.deps.modelCache?.inputStamp && session.modelStamp !== this.deps.modelCache.inputStamp(provider)) continue;
       const models = session.driver.models?.();
       if (!models?.length) continue;
-      this.rememberModels(provider, models);
+      this.rememberModels(provider, models, session.modelStamp);
       return true;
     }
     return false;
   }
 
+  forgetModels(provider: AgentProvider) {
+    this.providerModels.delete(provider);
+    this.modelStamps.delete(provider);
+    void this.deps.modelCache?.save(provider, [], '').catch(() => console.warn('[models] cache removal skipped'));
+  }
+
   /** Keeps a model list read outside a session (Codex's own catalog). */
-  rememberModels(provider: AgentProvider, models: CodexModelOption[]): void {
-    if (!models.length || JSON.stringify(models) === JSON.stringify(this.providerModels.get(provider))) return;
+  rememberModels(provider: AgentProvider, models: CodexModelOption[], launchStamp?: string): void {
+    const stamp = this.deps.modelCache?.inputStamp?.(provider);
+    if (!models.length || (this.deps.modelCache?.inputStamp && (!stamp || stamp !== launchStamp))) return;
+    if (stamp === this.modelStamps.get(provider) && JSON.stringify(models) === JSON.stringify(this.providerModels.get(provider))) return;
+    if (stamp) this.modelStamps.set(provider, stamp);
     this.providerModels.set(provider, structuredClone(models));
-    void this.deps.modelCache?.save(provider, models).catch(() => console.warn('[models] cache write skipped'));
+    void this.deps.modelCache?.save(provider, models, stamp).catch(() => console.warn('[models] cache write skipped'));
   }
 
   /**
@@ -2180,16 +2206,19 @@ export class AgentSessionManager {
   models(id: string): CodexModelOption[] {
     const session = this.sessions.get(id);
     if (!session) return [];
-    const live = session.driver?.models?.();
-    if (live && live.length > 0) return live;
     const provider = session.info.provider;
+    const stamp = this.deps.modelCache?.inputStamp?.(provider);
+    if (this.deps.modelCache?.inputStamp && !stamp) return [];
+    const live = session.modelStamp === stamp && session.driver?.alive ? session.driver.models?.() : undefined;
+    if (live && live.length > 0) return live;
     for (const other of this.sessions.values()) {
-      if (other.info.provider === provider && other.driver?.alive) {
+      if (other.info.provider === provider && other.driver?.alive &&
+          other.modelStamp === stamp) {
         const offered = other.driver.models?.();
         if (offered && offered.length > 0) return offered;
       }
     }
-    return structuredClone(this.providerModels.get(provider) ?? []);
+    return this.providerModelList(provider);
   }
 
   /**
@@ -2320,6 +2349,7 @@ export class AgentSessionManager {
           (session.roomRoot?.path !== info.cwd || !session.roomRoot.valid())) {
         throw Error('项目目录已失效，请重新绑定项目目录');
       }
+      session.modelStamp = this.deps.modelCache?.inputStamp?.(info.provider);
       session.roomCatalogKey = session.roomPolicy && !session.roomDemo
         ? this.deps.roomCatalogKey?.(info.provider, info.cwd) : undefined;
       const driver = this.deps.launch(info.id, info.cwd, events, {
@@ -2380,10 +2410,8 @@ export class AgentSessionManager {
             throw Error('会话无法确认所选模型或思考档位，未发送。请重新核对。');
         }
       }
-      if (offeredModels.length > 0) {
-        this.providerModels.set(info.provider, structuredClone(offeredModels));
-        void this.deps.modelCache?.save(info.provider, offeredModels).catch(() => console.warn('[models] cache write skipped'));
-      }
+      if (offeredModels.length && session.modelStamp === this.deps.modelCache?.inputStamp?.(info.provider))
+        this.rememberModels(info.provider, offeredModels, session.modelStamp);
       // What the provider actually uses, e.g. a default from the person's own config.
       info.model = session.driver.effectiveModel ?? model;
       info.effort = session.driver.provider !== 'codex' && session.driver.effectiveEffort !== undefined
@@ -2697,8 +2725,15 @@ export class AgentSessionManager {
 
   private restoreModels(savedModels: Record<string, unknown> | null): void {
     if (savedModels) {
-      for (const [key, list] of Object.entries(savedModels)) {
+      for (const [key, saved] of Object.entries(savedModels)) {
         const provider = normalizeDriverId(key);
+        let list = saved;
+        if (this.deps.modelCache?.inputStamp) {
+          const entry = saved as { inputStamp?: unknown; models?: unknown } | null;
+          if (provider !== key || typeof entry?.inputStamp !== 'string' || !entry.inputStamp) continue;
+          list = entry.models;
+          this.modelStamps.set(provider, entry.inputStamp);
+        }
         if (provider !== key || !Array.isArray(list)) continue;
         const valid = list.filter((entry): entry is CodexModelOption => (
           Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry) &&

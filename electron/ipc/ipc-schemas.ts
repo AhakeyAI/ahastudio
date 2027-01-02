@@ -15,6 +15,14 @@ export const IPC_REJECTION_MESSAGES: Record<IpcRejection, string> = {
 };
 
 export const MAX_IPC_PATH = 4096;
+export const catalogScope = z.union([
+  z.strictObject({ onboarding: z.literal(true) }),
+  z.strictObject({ instanceId: z.uuid() }),
+  z.strictObject({ workstreamId: z.string().min(1).max(128) }),
+  z.strictObject({ pickedFolder: z.string().min(1).max(4096) }),
+]);
+export type CatalogScope = z.infer<typeof catalogScope>;
+
 const MiB = 1024 * 1024;
 
 /** Any JSON-like value whose serialized form stays under `maxChars`; detailed checks stay in the handler. */

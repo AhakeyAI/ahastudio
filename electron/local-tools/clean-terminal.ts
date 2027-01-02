@@ -9,6 +9,9 @@ import { join } from 'node:path';
 export interface TerminalRequest {
   /** The program to run, as the person would type it (an npm `.cmd` shim is fine); null opens a shell. */
   program: string | null;
+  dependencyPath?: string;
+  codexHome?: string;
+  dshSettings?: Record<string, string>;
   args: readonly string[];
   /** One line shown before the program starts; plain text only. */
   note: string;
@@ -134,6 +137,13 @@ export function openCleanTerminal(request: TerminalRequest, host: TerminalHost):
 
   const lines = ['#!/bin/sh', `cd ${shellQuote(request.home)} || exit 1`, `printf '%s\\n\\n' ${shellQuote(note)}`];
   if (request.program) {
+    // macOS Terminal can already be running and won't inherit the launching process environment.
+    if (host.platform === 'darwin' && request.codexHome !== undefined) lines.push('export CODEX_HOME=' + shellQuote(request.codexHome));
+    if (request.dependencyPath) lines.push('export PATH=' + shellQuote(request.dependencyPath));
+    if (request.dshSettings) for (const key of ['DSH_HOME', 'DSH_TUI_NO_DELEGATE']) {
+      const value = request.dshSettings[key];
+      lines.push(value === undefined ? 'unset ' + key : 'export ' + key + '=' + shellQuote(value));
+    }
     lines.push([shellQuote(request.program), ...request.args].join(' '), 'echo', `printf '%s' ${shellQuote('按回车键关闭窗口')}`, 'read _');
   } else {
     lines.push('exec "${SHELL:-/bin/sh}" -i');

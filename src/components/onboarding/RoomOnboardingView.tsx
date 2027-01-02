@@ -19,12 +19,12 @@ export type RoomGuide = {
   onEnd: (outcome: 'skipped' | 'workstream') => void;
 };
 
-type ToolAction = 'choose' | 'login' | 'check' | 'reset';
+type ToolAction = 'open' | 'choose' | 'login' | 'check' | 'reset';
 type Operation = string | { tool: ToolAction };
 
 type Props = RoomGuide & {
   busy: boolean;
-  onConfigure: (id: RoomEngine) => void;
+  onConfigure: (id?: string) => void;
   inspectFolder: (path: string) => Promise<RoomFolder>;
   openFolder: (folder: RoomFolder, entry?: ArtifactDescriptor, initialMain?: RoomMemberConfig) => Promise<RoomFolder | undefined>;
   openDemo: () => Promise<void>;
@@ -57,10 +57,12 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
   const [loaded, setLoaded] = useState(false);
   const [adjust, setAdjust] = useState<boolean>();
   const [suggestion, suggest] = useState<RoomEngine>();
+  const savedKey = useRef<string | undefined>(undefined);
   const [manual, select] = useState<RoomEngine>();
   const [models, edit] = useState<Partial<Record<RoomEngine, string>>>({});
   const [efforts, setEfforts] = useState<Partial<Record<RoomEngine, string | null>>>({});
   const [saved, setSaved] = useState<AgentModelSetting>();
+  const [folderMain, setFolderMain] = useState<RoomMemberConfig>();
   const [folder, setFolder] = useState<RoomFolder>();
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
@@ -80,8 +82,15 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
       if (!current) return;
       const prior = settings?.agentModels?.coordinator;
       setSaved(prior);
-      const savedChoice = ROOM_ENGINES.find(id => id === (launcherPrefs.getSnapshot().defaultOrchestratorCli ?? prior?.cliId));
-      if (savedChoice) select(current => current ?? savedChoice);
+      // Management changes supersede any draft made before opening that page.
+      const key = JSON.stringify([launcherPrefs.getSnapshot().defaultOrchestratorCli, prior]);
+      if (savedKey.current !== key) {
+        savedKey.current = key;
+        select(undefined);
+        edit({});
+        setEfforts({});
+        setNote('');
+      }
       if (!checked.ok) setError('本机检测未完成，请复检或前往设置。');
       setLoaded(true);
     });
@@ -97,7 +106,11 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
   // Keep the first valid suggestion across background arrivals and transient rechecks.
   const prior = engines.find(engine => engine.id === suggestion);
   const automatic = prior?.enabled && (prior.ready || prior.checking) ? prior : recommended;
-  const selected = manual ? engines.find(engine => engine.id === manual) : automatic;
+  const configured = prefs.defaultOrchestratorCli ?? saved?.cliId;
+  const preserve = !!configured && !manual;
+  const target = manual ?? configured;
+  const selected = target ? engines.find(engine => engine.id === target) : automatic;
+  const targetName = selected?.name ?? tools.tools.find(tool => tool.id === configured)?.label ?? configured;
   useEffect(() => {
     if (loaded && !manual && !pending && automatic?.ready) suggest(automatic.id);
   }, [loaded, manual, pending, automatic?.ready, automatic?.id]);
@@ -127,12 +140,13 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
     }
   }
 
-  function toolAction(id: RoomEngine, kind: ToolAction) {
+  function toolAction(id: string, kind: ToolAction) {
     setAdjust(true);
     void run({ tool: kind }, async () => {
       let result: ActionResult;
       if (kind === 'choose') result = await localToolsStore.choose(id);
       else if (kind === 'reset') result = await localToolsStore.reset(id);
+      else if (kind === 'open') result = await localToolsStore.openTerminal(id, 'open');
       else if (kind === 'login') result = await localToolsStore.openTerminal(id, id === 'pi' ? 'open' : 'login');
       else result = await localToolsStore.recheck(id);
       if (!result.ok) {
@@ -145,10 +159,12 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
   }
 
   function next() {
+    if (preserve) { setStep(2); return; }
     if (!selected?.manual || (!manual && !selected.ready) || roomModelProblem(selected.id, model)) return;
     void run('正在保存…', async () => {
       await saveRoomDefaults(api, launcherPrefs, selected.id, model, saved, effort);
-      select(selected.id);
+      setSaved({ cliId: selected.id, model: model.trim() || null, effort: effort ?? null, mode: 'fixed' });
+      select(undefined);
       setStep(2);
     });
   }
@@ -162,6 +178,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
       const path = await api.pickCwd();
       if (!path) return;
       const target = await inspectFolder(path);
+      setFolderMain(undefined);
       setFolder(target);
     });
   }
@@ -207,6 +224,12 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
                 <p className="ro-status" role="status"><LoadingSpinner /> 正在检测本机引擎与登录状态…</p>
               ) : (
                 <>
+                  {preserve && !selected && (
+                    <div className="ro-summary" data-ready={false}>
+                      <span>已选择：{targetName}（暂不支持讨论室直聊）</span>
+                      <Button size="sm" variant="ghost" onClick={() => onConfigure(configured)}>去设置重新登录</Button>
+                    </div>
+                  )}
                   {selected && (
                     <div className="ro-summary" data-ready={selected.ready}>
                       {selected.ready ? (
@@ -222,8 +245,8 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
                       )}
                     </div>
                   )}
-                  <InitialMain scope={{ onboarding: true }} defaultPick busy={disabled}
-                    value={selected ? { modelConfig: { mode: 'custom', cliId: selected.id, model: model || null, effort } } : undefined}
+                  <InitialMain manage={onConfigure} scope={{ onboarding: true }} defaultPick busy={disabled}
+                    value={selected && !preserve ? { modelConfig: { mode: 'custom', cliId: selected.id, model: model || null, effort } } : undefined}
                     change={({ modelConfig: pick }) => {
                       if (pick?.mode !== 'custom') return;
                       select(pick.cliId);
@@ -243,6 +266,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
                       {selected?.manual && (
                         <ModelField key={selected.id} id={selected.id} value={model} disabled={disabled}
                           change={(value) => {
+                            select(selected.id);
                             edit(prior => ({ ...prior, [selected.id]: value }));
                             setEfforts(prior => ({ ...prior, [selected.id]: null }));
                           }} />
@@ -261,7 +285,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
           {step === 2 && (
             <>
               {folder ? (
-                <RoomFolderChoice folder={folder} blocked={blocked}
+                <RoomFolderChoice initial={folderMain} setInitial={setFolderMain} manage={onConfigure} folder={folder} blocked={blocked}
                   enter={(entry, config) => void run('正在打开项目…', () => enter(folder, entry, config))}
                   cancel={() => { setFolder(undefined); setError(''); }} />
               ) : (
@@ -285,7 +309,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
           {step === 1 ? (
             <>
               <span>{firstRun ? '可在「设置 › CLI 与 Agent」重新打开引导' : '关闭后返回讨论室'}</span>
-              <Button disabled={disabled || !selected?.manual || !!roomModelProblem(selected.id, model)} onClick={next}>
+              <Button disabled={disabled || (!preserve && (!selected?.manual || !!roomModelProblem(selected.id, model)))} onClick={next}>
                 下一步 <ArrowRight size={15} />
               </Button>
             </>
@@ -294,7 +318,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
               <Button variant="ghost" disabled={blocked} onClick={() => {
                 setStep(1); setFolder(undefined); setError(''); setNote('');
               }}><ArrowLeft size={14} />上一步</Button>
-              <span>默认引擎 · {selected?.name}</span>
+              <span>默认引擎 · {targetName}</span>
             </>
           )}
         </div>
@@ -303,20 +327,22 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
   );
 }
 
-export function RoomFolderChoice({ folder, blocked, enter, cancel, cancelLabel = '重新选择' }: {
+export function RoomFolderChoice({ initial, setInitial, manage, folder, blocked, enter, cancel, cancelLabel = '重新选择' }: {
+  manage: (id?: string) => void;
+  initial?: RoomMemberConfig;
+  setInitial: (value: RoomMemberConfig) => void;
   folder: RoomFolder;
   blocked: boolean;
   enter: (entry?: ArtifactDescriptor, initialMain?: RoomMemberConfig) => void;
   cancel: () => void;
   cancelLabel?: string;
 }) {
-  const [initial, setInitial] = useState<RoomMemberConfig>();
   return (
     <div className="ro-folder">
       <b>{folder.existing ? '已绑定项目 · ' + folder.existing.title : folder.name}</b>
       <small>{folder.kind} · {folder.root}</small>
       {folder.overlap && <p>此文件夹与项目「{folder.overlap}」存在父子嵌套，目录重叠可能限制写入。请确认后继续。</p>}
-      {!folder.existing && <InitialMain key={folder.root} scope={{ pickedFolder: folder.root }} value={initial} change={setInitial} />}
+      {!folder.existing && <InitialMain manage={manage} key={folder.root} scope={{ pickedFolder: folder.root }} value={initial} change={setInitial} />}
       {folder.products.length > 1 ? (
         <>
           <p>选择进入项目时要打开的产物</p>

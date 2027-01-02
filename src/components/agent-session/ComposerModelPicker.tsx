@@ -57,10 +57,11 @@ export function EffortSlider({ model, effort, onEffortChange }: {
 
 /** Model list with the chosen model's reasoning levels below it; changes apply from the next message. */
 export function ComposerModelPicker({
-  models, model, fallbackLabel, effort, disabled, open: controlledOpen, onOpenChange, onModelChange, onEffortChange, align = 'start',
+  models, model, fallbackLabel, effort, notice, disabled, open: controlledOpen, onOpenChange, onModelChange, onEffortChange, align = 'start',
 }: {
   align?: 'start' | 'end';
   models: readonly CodexModelOption[];
+  notice?: string;
   model: CodexModelOption | null;
   /** Shown when the session uses a model the catalog does not list. */
   fallbackLabel: string | null;
@@ -91,12 +92,12 @@ export function ComposerModelPicker({
         <button
           type="button"
           className={`asv-tool-btn${open ? ' is-open' : ''}`}
-          disabled={disabled || models.length === 0}
+          disabled={disabled || (!onOpenChange && models.length === 0)}
           aria-haspopup="dialog"
           aria-expanded={open}
           title={disabled
             ? '本轮结束后可以切换模型'
-            : models.length === 0 ? '发送消息恢复会话后将载入可用模型列表' : '模型与推理强度：下一条消息起生效'}
+            : models.length === 0 ? (onOpenChange ? '打开并获取可用模型列表' : '发送消息恢复会话后将载入可用模型列表') : '模型与推理强度：下一条消息起生效'}
           onClick={() => setOpen((value) => !value)}
         >
           <span className="asv-tool-label">{label}</span>
@@ -108,6 +109,7 @@ export function ComposerModelPicker({
       <div className="asv-pop-section">
         <div className="asv-pop-heading">模型</div>
         <div className="asv-pop-list" role="listbox" aria-label="模型">
+          {!models.length && <div className="asv-pop-row-desc" role="status">{notice ?? '尚无可用列表，可关闭后重新打开获取。'}</div>}
           {models.map((entry) => (
             <button
               key={entry.id}

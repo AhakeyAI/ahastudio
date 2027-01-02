@@ -9,6 +9,8 @@ export interface SearchContext {
   /** npm's global prefix when it was learned from `npm config get prefix`. */
   npmPrefix?: string | null;
   systemLocations?: boolean;
+  shellDirs?: readonly string[];
+  safePath?: string;
   /** Precomputed `searchDirs` for a batch of lookups. */
   dirs?: readonly string[];
   /**
@@ -118,11 +120,12 @@ function dedupe(dirs: readonly string[], platform: NodeJS.Platform): string[] {
 export function searchDirs(ctx: SearchContext): string[] {
   const delimiter = ctx.platform === 'win32' ? ';' : ':';
   const inherited = (envValue(ctx.env, 'PATH', ctx.platform) ?? '').split(delimiter);
-  return dedupe([...inherited, ...standardBinDirs(ctx)], ctx.platform);
+  return dedupe([...inherited, ...(ctx.shellDirs ?? []), ...standardBinDirs(ctx)], ctx.platform);
 }
 
 /** PATH for child processes: the inherited entries plus the standard folders, original spelling kept. */
 export function augmentedPathFor(ctx: SearchContext): string {
+  if (ctx.safePath !== undefined) return ctx.safePath;
   const delimiter = ctx.platform === 'win32' ? ';' : ':';
   const parts = (envValue(ctx.env, 'PATH', ctx.platform) ?? '').split(delimiter).filter(Boolean);
   const have = new Set(parts.map((p) => (ctx.platform === 'win32' ? p.toLowerCase() : p)));

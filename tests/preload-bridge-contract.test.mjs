@@ -75,6 +75,8 @@ test('preload routes payload-shaping methods with exact positional and object co
     ['workstream.snapshot empty', () => api.workstream.snapshot(), 'workstream:snapshot', [{}]],
     ['agentSessions.models empty', () => api.agentSessions.models(), 'agent-sessions:models', [{}]],
     ['agentSessions.models id', () => api.agentSessions.models({ id: 'x', junk: 1 }), 'agent-sessions:models', [{ id: 'x' }]],
+    ['agentSessions.models owner', () => api.agentSessions.models({ owner: 'o', junk: 1 }), 'agent-sessions:models', [{ owner: 'o' }]],
+    ['agentSessions.models cancel', () => api.agentSessions.models({ owner: 'o', cancel: true }), 'agent-sessions:models', [{ owner: 'o', cancel: true }]],
     ['agentSessions.list', () => api.agentSessions.list(), 'agent-sessions:list', [{}]],
     ['git.status passthrough', () => api.git.status(passthrough), 'git:status', [passthrough]],
     ['workstream.sendToAgent passthrough', () => api.workstream.sendToAgent(passthrough), 'workstream:send-to-agent', [passthrough]],

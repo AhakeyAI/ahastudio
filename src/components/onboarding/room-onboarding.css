@@ -127,6 +127,7 @@
   min-width: 0;
 }
 .ro-other { padding-left: 23px; }
+.ro-detected { font-size: var(--fs-meta); color: var(--status-success-ink); }
 .ro-scope {
   display: block;
   color: var(--ink-secondary);
@@ -142,8 +143,8 @@
 }
 .ro-enabled[data-enabled="false"] { font-weight: 600; color: var(--ink-secondary); }
 .ro-more { width: 100%; }
-.ro-repairs { font-size: var(--fs-dense); }
-.ro-repairs summary { color: var(--ink-secondary); }
+.ro-extra-repairs, .ro-repairs { font-size: var(--fs-dense); }
+.ro-extra-repairs summary, .ro-repairs summary { color: var(--ink-secondary); }
 .ro-repairs[open] summary { margin-bottom: 6px; }
 .ro-info b {
   color: var(--ink-strong);
@@ -152,16 +153,15 @@
 }
 .ro-info small {
   display: block;
-  direction: rtl;
+  direction: ltr;
   text-align: left;
   font: var(--fs-meta)/1.45 var(--font-mono);
   margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
   color: var(--ink-muted);
 }
-.ro-actions { flex: none; gap: 4px; }
+.ro-actions { flex: 0 1 auto; flex-wrap: wrap; gap: 4px; }
 .ro-problem {
   display: block;
   font-size: var(--fs-meta);

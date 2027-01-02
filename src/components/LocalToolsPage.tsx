@@ -1,6 +1,6 @@
 import { Check, ChevronDown, ChevronRight, Minus, RotateCw, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { CliEnvSettings, CliTerminalAction, CliUpdateCheck, EnvironmentItem, LocalToolSummary } from '../types';
+import type { CliEnvSettings, CliTerminalAction, CliUpdateCheck, EnvironmentItem, LocalCliMeta, LocalToolSummary } from '../types';
 import {
   PERMISSION_CHOICE_LABELS,
   agentArgsSetPermission,
@@ -215,6 +215,7 @@ function SurfaceToggle({
 }
 
 function CliRow({
+  meta,
   row,
   update,
   defaults,
@@ -225,6 +226,7 @@ function CliRow({
   onTerminal,
   children,
 }: {
+  meta?: LocalCliMeta;
   row: CliRowModel;
   update: CliUpdateCheck | null;
   defaults: DefaultAgents;
@@ -236,6 +238,10 @@ function CliRow({
   children?: React.ReactNode;
 }) {
   const { tool, install, version, auth } = row;
+  const connected = auth.state === 'signed-in' || auth.state === 'other-auth';
+  const terminalOnly = row.usage.every(u => u.id === 'terminal' || u.state === 'unsupported');
+  const summary = connected ? [auth.account, auth.plan, auth.method, auth.providers?.map(p => p.name).join('、')].filter(Boolean).join(' · ') : '';
+  const command = meta?.terminalActions.includes('login') ? 'login' : meta?.loginHint ? 'open' : null;
   const badges = defaultBadges(tool.id, defaults.statuses);
   const busy = Boolean(localToolsStore.getSnapshot().busy[tool.id]);
   const enabled = isCliEnabled(tool.id, defaults.prefs);
@@ -270,7 +276,7 @@ function CliRow({
         <div className="cli-mgr-row-info">
           <div className="cli-mgr-row-title">
             <strong>{tool.label}</strong>
-            <TonePill tone={install.tone}>{install.label}</TonePill>
+            <TonePill tone={install.tone}>{row.group === 'missing' ? '未安装' : install.label}</TonePill>
             {!enabled && <TonePill tone="muted">已停用</TonePill>}
             {updateShown && update && update.status !== 'idle' && (
               <TonePill tone={update.status === 'checking' ? 'info' : update.status === 'outdated' ? 'warn' : update.status === 'latest' ? 'ok' : 'warn'}>
@@ -298,9 +304,11 @@ function CliRow({
             <div className="cli-mgr-row-meta">
               <span>版本 {version.label}</span>
               <span aria-hidden>·</span>
-              <span>登录 <span className="cli-mgr-auth" data-tone={auth.tone}>{auth.label}</span></span>
+              <span className="cli-mgr-auth" data-tone={auth.tone}>{auth.state === 'signed-out' ? '未登录' : auth.label}</span>
+              {terminalOnly && <span>仅终端</span>}
             </div>
           )}
+          {summary && <div className="cli-mgr-row-meta">{summary}</div>}
           {preview && (
             <div className="cli-mgr-cmd-preview" title={preview}>
               <code>{preview}</code>
@@ -316,9 +324,16 @@ function CliRow({
               重新选择
             </button>
           )}
-          {(auth.state === 'signed-out' || auth.state === 'expired') && (
-            <button type="button" className="settings-button is-primary" onClick={() => onTerminal('login')}>
-              登录
+          {tool.path && auth.manualNote && auth.canCheck && (
+            <button type="button" className="settings-button" disabled={busy || auth.state === 'checking'}
+              onClick={() => void localToolsStore.recheck(tool.id, ['auth'])}>检查登录</button>
+          )}
+          {tool.path && connected && meta?.terminalActions.includes('switch-account') && (
+            <button type="button" className="settings-button" onClick={() => onTerminal('switch-account')}>切换账号</button>
+          )}
+          {tool.path && !connected && auth.state !== 'checking' && command && (
+            <button type="button" className="settings-button is-primary" disabled={busy} onClick={() => onTerminal(command)}>
+              {tool.id === 'dsh' ? '在终端中打开配置' : '登录'}
             </button>
           )}
           {canSwitchSurface && (
@@ -402,6 +417,7 @@ export function LocalToolsPage({ focusTool }: { focusTool?: string } = {}) {
     return (
       <CliRow
         key={row.tool.id}
+        meta={metaById.get(row.tool.id)}
         row={row}
         update={liveUpdate}
         defaults={defaults}

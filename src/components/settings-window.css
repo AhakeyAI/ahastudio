@@ -1428,6 +1428,7 @@
 }
 
 .cli-mgr-row-meta {
+  overflow-wrap: anywhere;
   display: flex;
   flex-wrap: wrap;
   gap: 4px 6px;
@@ -1439,6 +1440,7 @@
 .cli-mgr-row-actions {
   display: flex;
   flex-wrap: wrap;
+  max-width: 52%;
   justify-content: flex-end;
   gap: 8px;
   flex-shrink: 0;

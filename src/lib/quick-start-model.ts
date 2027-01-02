@@ -15,7 +15,7 @@ import { canLaunchAgent, resolveLaunchPermission, type LauncherAgent } from './l
  */
 
 /** The ten CLIs in the order the guide lists them. */
-export const QUICK_START_CLI_ORDER = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi', 'gemini', 'kimi', 'qwen', 'qoder'] as const;
+export const QUICK_START_CLI_ORDER = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi', 'gemini', 'kimi', 'qwen', 'qoder', 'dsh', 'zcode'] as const;
 
 export type AgentReadiness = 'ready' | 'auth-unknown' | 'needs-login' | 'needs-repair' | 'missing';
 export type AgentSurface = 'desktop' | 'terminal';

@@ -16,6 +16,7 @@ import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnost
 import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
 import { WorkerTimelinePatchCoalescer } from '../orchestration/worker-timeline.js';
 import type { IpcContext } from './context.js';
+import { catalogScope } from './ipc-schemas.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { getSettingsWindow, settingsWindowSenderId } from './settings-window.js';
 
@@ -69,7 +70,8 @@ const goalSchema = z.object({ id, action: goalActionSchema }).strict();
 const feedbackSchema = z.object({ id, reason: z.string().max(4_000).optional() }).strict();
 const unqueueSchema = z.object({ id, messageId: z.string().min(1).max(64) }).strict();
 const catalogSchema = z.object({ id, reload: z.boolean().optional() }).strict();
-const modelsSchema = z.object({ id: id.optional() }).strict();
+const modelsSchema = z.object({ id: id.optional(), owner: z.string().uuid().optional(), cancel: z.boolean().optional() })
+  .strict().refine(input => !(input.id && input.owner) && (!input.cancel || !!input.owner));
 const searchSchema = z.object({ id, query: z.string().max(200) }).strict();
 const skillSwitchSchema = z.object({ id, path: absolutePath, enabled: z.boolean() }).strict();
 const imageSchema = z.object({
@@ -134,19 +136,13 @@ const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'close', 'rename', 'unqueue', 'resume-queue', 'respond', 'answer', 'reclaim', 'set-permission', 'approve-auto-review-denial',
 ]);
 
-const catalogScope = z.union([
-    z.strictObject({ onboarding: z.literal(true) }),
-    z.strictObject({ instanceId: z.uuid() }),
-    z.strictObject({ workstreamId: z.string().min(1).max(128) }),
-    z.strictObject({ pickedFolder: z.string().min(1).max(4096) }),
-  ]);
-
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
   manager: AgentSessionManager,
   options: {
     /** Models, skills, plugins, and file search; without it the composer offers none of them. */
     catalog?: CodexCatalog;
+    workbenchCodexModels?: (signal: AbortSignal) => Promise<CodexModelOption[]>;
     inspectRuntime?: (cwd: string, probe: boolean) => Promise<CodexRuntimeReport>;
     runtimeCwd?: () => string;
     revealRuntimeConfig?: () => void;
@@ -175,7 +171,7 @@ export function registerAgentSessionsIpc(
     /** What the model settings can offer: which CLIs each role may use, and a CLI's models. */
     modelSettings?: {
       harnesses: () => AgentHarness[];
-      models: (provider: LocalCliId, refresh?: boolean, scope?: z.infer<typeof catalogScope>, waitForRefresh?: boolean, discover?: boolean) => Promise<{ notice?: string; models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
+      models: (provider: LocalCliId, refresh?: boolean, scope?: z.infer<typeof catalogScope>, waitForRefresh?: boolean, discover?: boolean, request?: { owner?: string; priority?: boolean; cancel?: boolean; signal?: AbortSignal }) => Promise<{ notice?: string; models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
     };
   } = {},
 ): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
@@ -242,13 +238,41 @@ export function registerAgentSessionsIpc(
       // No attachments folder yet.
     }
   }
+  // Bind the lease to the invoking window. A renderer can disappear without
+  // running React cleanup, or navigate while keeping the same WebContents.
+  const readers = new Map<string, AbortController>();
+  const cancelRead = (sender: Electron.WebContents, owner: string) => {
+    readers.get(sender.id + ':' + owner)?.abort();
+    return { models: [] };
+  };
+  const workbenchRead = async <T>(sender: Electron.WebContents, owner: string | undefined,
+      load: (signal: AbortSignal) => Promise<T>) => {
+    const key = sender.id + ':' + (owner ?? randomUUID());
+    if (readers.has(key)) throw Error('模型列表请求已在进行中。');
+    const reader = new AbortController();
+    const close = () => reader.abort();
+    const navigate = (details: Electron.WebContentsDidStartNavigationEventParams) => {
+      if (details.isMainFrame && !details.isSameDocument) close();
+    };
+    readers.set(key, reader);
+    sender.once('destroyed', close);
+    sender.once('render-process-gone', close);
+    sender.on('did-start-navigation', navigate);
+    try { return await load(reader.signal); }
+    finally {
+      readers.delete(key);
+      sender.off('destroyed', close);
+      sender.off('render-process-gone', close);
+      sender.off('did-start-navigation', navigate);
+    }
+  };
   const secure = <T extends z.ZodTypeAny>(
-    channel: string, schema: T, handler: (input: z.infer<T>) => Promise<Record<string, unknown>> | Record<string, unknown>, settings = false,
+    channel: string, schema: T, handler: (input: z.infer<T>, sender: Electron.WebContents) => Promise<Record<string, unknown>> | Record<string, unknown>, settings = false,
   ) => handleSecure(`agent-sessions:${channel}`, {
     stateWrite: STATE_WRITE_CHANNELS.has(channel),
     schema, authorize: settings ? (event) => authorize(event) === true || event.sender.id === settingsWindowSenderId() : authorize,
     authorizeError: 'Sender is not an authorized application window',
-    handler: async (input) => {
+    handler: async (input, event) => {
       try {
         const id=(input as {id?:string}|null)?.id;
         if(id&&manager.isRoomSession?.(id))throw Error('请从讨论室操作此会话');
@@ -260,7 +284,7 @@ export function registerAgentSessionsIpc(
           const target = (input as { id?: unknown } | null)?.id;
           options.assertWritable?.(typeof target === 'string' ? target : null);
         }
-        return { ok: true, ...(await handler(input)) };
+        return { ok: true, ...(await handler(input, event.sender)) };
       } catch (error) {
         return fail(error);
       }
@@ -272,11 +296,18 @@ export function registerAgentSessionsIpc(
   // Read by the settings window (global defaults) and the Workstream settings tab.
   secure('harnesses', z.object({}).strict(), () => ({ harnesses: options.modelSettings?.harnesses() ?? [] }), true);
   secure('provider-models', z.strictObject({
+    owner: z.string().uuid().optional(), priority: z.boolean().optional(), cancel: z.boolean().optional(),
     provider: z.enum(LOCAL_CLI_IDS), discover: z.boolean().optional(), refresh: z.boolean().optional(), scope: catalogScope.optional(), waitForRefresh: z.boolean().optional(),
-  }).refine(input => (input.scope || (!input.discover && AGENT_DRIVER_IDS.some(id => id === input.provider))) &&
-    !(input.waitForRefresh && (input.refresh || input.discover))), async (input) => (
-    options.modelSettings ? { ...await options.modelSettings.models(input.provider, input.refresh, input.scope, input.waitForRefresh, input.discover) } : { models: [], suggestions: [], efforts: [] }
-  ), true);
+  }).refine(input => (!input.cancel || (input.owner && (input.scope || input.provider === 'codex') && !input.refresh && !input.discover)) && (input.scope || (!input.discover && AGENT_DRIVER_IDS.some(id => id === input.provider))) &&
+    !(input.waitForRefresh && (input.refresh || input.discover))), async (input, sender) => {
+    const workbench = !input.scope && input.provider === 'codex';
+    if (workbench && input.cancel) return cancelRead(sender, input.owner!);
+    const load = async (signal?: AbortSignal) => options.modelSettings
+      ? options.modelSettings.models(input.provider, input.refresh, input.scope, input.waitForRefresh, input.discover,
+        { owner: input.owner, priority: input.priority, cancel: input.cancel, signal })
+      : { models: [], suggestions: [], efforts: [] };
+    return workbench && input.refresh ? workbenchRead(sender, input.owner, load) : load();
+  }, true);
   let inspecting = false;
   secure('runtime', z.object({ id: id.optional(), probe: z.boolean().optional() }).strict(), async (input) => {
     if (!options.inspectRuntime) throw new Error('当前客户端不支持运行环境检查');
@@ -334,10 +365,12 @@ export function registerAgentSessionsIpc(
     return {};
   });
   // Codex lists models from its catalog; other drivers list what their live process offered.
-  secure('models', modelsSchema, async (input) => {
+  secure('models', modelsSchema, async (input, sender) => {
+    if (input.cancel) return cancelRead(sender, input.owner!);
     const info = input.id ? sessionInfo(input.id) : null;
     if (info && info.provider !== 'codex') return { models: info.capabilities.models ? manager.models(info.id) : [] };
-    return { models: await requireCatalog().listModels() };
+    const load = options.workbenchCodexModels;
+    return { models: await (load ? workbenchRead(sender, input.owner, load) : requireCatalog().listModels()) };
   });
   secure('rate-limits', z.object({}).strict(), async () => ({ limits: await requireCatalog().readRateLimits() }));
   secure('skills', catalogSchema, async (input) => {
@@ -507,6 +540,7 @@ export function registerAgentSessionsIpc(
   return {
     checkAttachments,
     dispose: () => {
+      for (const reader of readers.values()) reader.abort();
       offTimeline();
       offSessions();
       patches.dispose();

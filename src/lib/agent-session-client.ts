@@ -103,28 +103,53 @@ export const agentDriversClient = {
   },
 };
 
-let modelsRequest: Promise<CodexModelOption[]> | null = null;
+type CatalogRead = { owner: string; promise: Promise<CodexModelOption[]>; readers: number };
+let modelsRequest: CatalogRead | null = null;
+let modelsGeneration = 0;
+let observing: typeof window.vibeMeet.agentSessions | undefined;
 const skillRequests = new Map<string, { at: number; request: Promise<CodexSkillOption[]> }>();
 const SKILL_CACHE_MS = 60_000;
 
 /** Models and skills for the composer, shared by every open session view. */
 export const codexCatalogClient = {
-  models(): Promise<CodexModelOption[]> {
+  models(signal?: AbortSignal): Promise<CodexModelOption[]> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.models) return Promise.resolve([]);
-    modelsRequest ??= api.models().then((res) => {
-      if (res.ok) return res.models;
-      modelsRequest = null;
-      throw new Error(res.error);
-    }, (error: unknown) => {
-      modelsRequest = null;
-      throw error;
-    });
-    return modelsRequest;
+    if (observing !== api) {
+      observing = api;
+      api.onRoomCatalogInvalidated?.(id => {
+        if (id && id !== 'codex') return;
+        modelsGeneration++;
+        modelsRequest = null;
+      });
+    }
+    if (signal?.aborted) return Promise.resolve([]);
+    if (!modelsRequest) {
+      const owner = crypto.randomUUID();
+      const generation = modelsGeneration;
+      const promise = api.models({ owner }).then(res => {
+        if (generation !== modelsGeneration) return [];
+        if (res.ok) return res.models;
+        throw new Error(res.error);
+      }).finally(() => { if (modelsRequest?.owner === owner) modelsRequest = null; });
+      modelsRequest = { owner, promise, readers: 0 };
+    }
+    // A window shares one host reader. Closing one composer releases only its share.
+    const read = modelsRequest;
+    read.readers++;
+    if (!signal) return read.promise;
+    const leave = () => {
+      if (--read.readers !== 0) return;
+      if (modelsRequest === read) modelsRequest = null;
+      void api.models({ owner: read.owner, cancel: true }).catch(() => {});
+    };
+    signal.addEventListener('abort', leave, { once: true });
+    return read.promise.then(rows => signal.aborted ? [] : rows)
+      .finally(() => signal.removeEventListener('abort', leave));
   },
   /** The models a session's own driver offers: Codex's catalog, or what the live process listed. */
-  sessionModels(sessionId: string, provider: AgentDriverId | undefined): Promise<CodexModelOption[]> {
-    if (!provider || provider === 'codex') return this.models();
+  sessionModels(sessionId: string, provider: AgentDriverId | undefined, signal?: AbortSignal): Promise<CodexModelOption[]> {
+    if (!provider || provider === 'codex') return this.models(signal);
     const api = window.vibeMeet?.agentSessions;
     if (!api?.models) return Promise.resolve([]);
     return api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);

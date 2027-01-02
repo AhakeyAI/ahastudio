@@ -287,7 +287,8 @@ export interface WorkstreamAgentRunnerDeps {
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Models reported by a newly opened sub-agent driver, for populating provider model caches. */
-  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
+  modelInputStamp?: (cliId: string) => string | undefined;
+  onDriverModels?: (cliId: string, models: CodexModelOption[], launchStamp?: string) => void;
   /**
    * Durable sub-agent history (runtime.db): every turn kept in full, read back a page at a time.
    */
@@ -352,6 +353,7 @@ interface QueuedMessage { id: string; text: string }
 interface AgentQueue { workstreamId: string; messages: QueuedMessage[]; claimed: number }
 
 interface AgentRuntime {
+  modelStamp?: string;
   cwd: string;
   auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
   workstreamId: string;
@@ -1339,6 +1341,7 @@ export class WorkstreamAgentRunner {
     });
     const driverPolicy = driverPolicyFor(agent.cliId, policy);
     let driver: AgentSessionDriver;
+    const modelStamp = this.deps.modelInputStamp?.(agent.cliId);
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
@@ -1351,7 +1354,7 @@ export class WorkstreamAgentRunner {
       this.deps.revokeCredentials(agent.id);
       throw error;
     }
-    rt = { workstreamId: workstream.id, cwd: agent.cwd, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, model: agent.model, effort: agent.effort, lastActivity: this.now(), stopping: false, activeTurnId: null };
+    rt = { workstreamId: workstream.id, cwd: agent.cwd, driver, modelStamp, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, model: agent.model, effort: agent.effort, lastActivity: this.now(), stopping: false, activeTurnId: null };
     // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
     this.runtimes.register(agent.id, rt);
     return rt;
@@ -1419,7 +1422,7 @@ export class WorkstreamAgentRunner {
     }
     settleLaunch({ state: 'acked', externalRef: started.sessionId });
     const offeredModels = started.rt.driver.models?.() ?? [];
-    if (offeredModels.length > 0) this.deps.onDriverModels?.(agent.cliId, offeredModels);
+    if (offeredModels.length > 0) this.deps.onDriverModels?.(agent.cliId, offeredModels, started.rt.modelStamp);
     if (started.resumed) started.rt.needsPreamble = false;
     else this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });

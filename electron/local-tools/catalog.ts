@@ -1,6 +1,6 @@
 /** Every local program AhaStudio looks for: the coding-agent CLIs plus the runtimes they need. */
 
-export const LOCAL_CLI_IDS = ['codex', 'claude', 'opencode', 'qoder', 'kimi', 'qwen', 'pi', 'antigravity', 'grok', 'gemini'] as const;
+export const LOCAL_CLI_IDS = ['codex', 'claude', 'opencode', 'qoder', 'kimi', 'qwen', 'pi', 'antigravity', 'grok', 'gemini', 'dsh', 'zcode'] as const;
 export type LocalCliId = typeof LOCAL_CLI_IDS[number];
 export const RUNTIME_TOOL_IDS = ['node', 'git'] as const;
 export type RuntimeToolId = typeof RUNTIME_TOOL_IDS[number];
@@ -32,6 +32,8 @@ export const LOCAL_TOOLS: Readonly<Record<LocalToolId, LocalToolSpec>> = {
   antigravity: { id: 'antigravity', kind: 'cli', label: 'Antigravity', command: 'agy' },
   grok: { id: 'grok', kind: 'cli', label: 'Grok', command: 'grok' },
   gemini: { id: 'gemini', kind: 'cli', label: 'Gemini CLI', command: 'gemini' },
+  dsh: { id: 'dsh', kind: 'cli', label: 'DeepSeek Harness', command: 'dsh-tui', aliases: ['dsh', 'dst'] },
+  zcode: { id: 'zcode', kind: 'cli', label: 'ZCode', command: 'zcode' },
   node: { id: 'node', kind: 'runtime', label: 'Node.js', command: 'node' },
   git: { id: 'git', kind: 'runtime', label: 'Git', command: 'git' },
 };

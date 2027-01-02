@@ -5,7 +5,7 @@ import { dialogs, launchApp, leakCheck, quitApp, spec, waitFor } from './support
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const roomIds = ['codex', 'claude', 'pi', 'opencode'];
-const all = [...roomIds, 'qoder', 'kimi', 'qwen', 'antigravity', 'grok', 'gemini'];
+const all = [...roomIds, 'qoder', 'kimi', 'qwen', 'antigravity', 'grok', 'gemini', 'dsh', 'zcode'];
 
 function fixture(ctx) {
   ctx.env.AHA_E2E_FIXTURE_ONLY = '1';

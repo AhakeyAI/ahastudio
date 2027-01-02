@@ -3,7 +3,11 @@ import { runtimeLog } from '../diagnostics/runtime-logger.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, normalize } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { catalogEnvironment, cleanToolEnv, protectCatalogHome } from '../local-tools/clean-env.js';
 import { localTools, requireMcpNode } from '../local-tools/service.js';
 import { appClientInfo } from '../app-identity.js';
 import type {
@@ -373,9 +377,40 @@ export function codexAppServerArgs(
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
 
+// Codex opens installation_id read/write before initialize. Give only that process a
+// disposable state root. The CLI follows read-only links to the original file authority;
+// the host never opens, enumerates or copies account contents.
+function catalogHome(directory: string, env: NodeJS.ProcessEnv) {
+  const source = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+  if (!isAbsolute(source)) throw Error('无法核实 Codex 授权目录。');
+  const home = realpathSync.native(source);
+  const root = join(directory, 'codex');
+  mkdirSync(root, { mode: 0o700 });
+  const files = ['auth.json', 'config.toml', 'requirements.toml', 'managed_config.toml'].map(name => {
+    const original = join(home, name);
+    const alias = join(root, name);
+    const present = lstatSync(original, { throwIfNoEntry: false });
+    if (present && !present.isFile()) throw Error('无法安全复用 Codex 的文件来源。');
+    if (present) symlinkSync(original, alias);
+    return { original, alias, present: !!present };
+  });
+  env.CODEX_HOME = root;
+  return { home, resolve(reported?: string) {
+    if (!reported || normalize(reported) !== root || realpathSync.native(root) !== root)
+      throw Error('Codex 查询进程返回的授权目录不匹配。');
+    for (const { original, alias, present } of files) {
+      const current = lstatSync(original, { throwIfNoEntry: false });
+      if (present ? (!current?.isFile() || readlinkSync(alias) !== original) :
+          (current || lstatSync(alias, { throwIfNoEntry: false }))) throw Error('Codex 查询期间授权来源已变更。');
+    }
+    return home;
+  } };
+}
+
 export function launchCodexPilot(options: {
   cwd: string;
   diagnostics?: boolean;
+  accountProbe?: boolean;
   roomDirectory?: boolean;
   /** Extra process environment for the worker (the Git guard); direct sessions pass nothing. */
   env?: Record<string, string>;
@@ -404,15 +439,27 @@ export function launchCodexPilot(options: {
   const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
+  const probe = options.roomDirectory || options.accountProbe || options.diagnostics;
+  if (options.roomDirectory || options.accountProbe) args.push('-c', 'features.plugins=false', '-c', 'features.remote_plugin=false',
+    '-c', 'check_for_update_on_startup=false', '-c', 'features.hooks=false');
+  const env: NodeJS.ProcessEnv = options.roomDirectory
+    ? catalogEnvironment(options.cwd, localTools.augmentedPath(), options.env ?? {})
+    : probe ? cleanToolEnv(process.env, localTools.augmentedPath(), options.env)
+      : { ...process.env, PATH: localTools.augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];
   }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ASAR;
-  Object.assign(env, options.env);
-  const executable = codex.launch.file;
-  const argv = [...codex.launch.args, ...args];
+  if (!probe) Object.assign(env, options.env);
+  const launch = { file: codex.launch.file, args: [...codex.launch.args, ...args] };
+  if (options.roomDirectory) {
+    env.CODEX_SQLITE_HOME = options.cwd;
+    launch.args.push('-c', 'log_dir=' + JSON.stringify(options.cwd));
+  }
+  const binding = options.roomDirectory && process.platform === 'darwin' ? catalogHome(options.cwd, env) : undefined;
+  const { file: executable, args: argv } = options.roomDirectory
+    ? protectCatalogHome(launch.file, launch.args, options.cwd, env, binding?.home) : launch;
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
@@ -424,7 +471,7 @@ export function launchCodexPilot(options: {
     options.mcp?.requiredTool ?? null,
     options.diagnostics === true,
     options.mcp?.warmTool ?? null,
-    options.roomDirectory === true,
+    options.roomDirectory === true, binding?.resolve,
   );
 }
 
@@ -512,6 +559,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     /** Non-fatal Aha MCP tool warmed up in `open()` so Codex never caches an empty catalog before Turn 1. */
     private readonly warmMcpTool: string | null = null,
     private readonly roomDirectory = false,
+    private readonly resolveCatalogHome?: (reported?: string) => string,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -818,7 +866,10 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   // receive the thread or prompt must attest to its selected account.
   async roomHome() {
     await this.initialize();
-    return this.initializedHome;
+    // Return no verified home on mismatch. The room must process this as an
+    // authority change and withdraw the old identity, just like a mismatched server.
+    if (!this.resolveCatalogHome) return this.initializedHome;
+    try { return this.resolveCatalogHome(this.initializedHome); } catch { return undefined; }
   }
 
   private async verifyRoomAccount() {

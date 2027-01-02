@@ -1,19 +1,24 @@
 // One place that knows where each local program is and how to start it. Results are cached and
 // shared by settings, launch menus and every process the app starts, so they always agree.
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { safeCliEnvOverlay } from './cli-env.js';
+import { cleanToolEnv } from './clean-env.js';
+import { hydrateShellPath } from './shell-path.js';
+import { accessSync, constants, closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
+import { runProbe } from './probe.js';
+import { parseVersion } from './cli-adapters.js';
 import { programKey, type VersionCheck } from './cli-checks.js';
 import { discoverEngine, isRoomCli, projectFilter, ROOM_CLI_IDS, validMemory, type RoomCli } from './engine-discovery.js';
 import {
   LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalToolId, toolIdForCommand,
-  type LocalToolId, type LocalToolSpec, type RuntimeToolId,
+  type LocalCliId, type LocalToolId, type LocalToolSpec, type RuntimeToolId,
 } from './catalog.js';
 import { launchPlanFor, type LaunchPlanResult, type LaunchProblem } from './launch-plan.js';
 import {
-  augmentedPathFor, dirListing, findCommand, isLaunchableFile, searchDirs,
+  augmentedPathFor, commandCandidates, dirListing, findCommand, isLaunchableFile, searchDirs,
   type DirListing, type FoundBy, type FoundCommand, type SearchContext,
 } from './resolver.js';
 
@@ -30,6 +35,7 @@ export interface LocalToolStatus {
   attemptedPath?: string;
   verifiedVersion?: VersionCheck;
   programId?: string;
+  nodeInterpreter?: string;
   source: ToolSource;
   chosenPath: string | null;
   foundBy: FoundBy | 'chosen' | null;
@@ -58,6 +64,7 @@ export interface LocalToolsServiceOptions {
   /** Ask npm for its global prefix in the background (POSIX only; Windows reads %APPDATA%\npm). */
   probeNpmPrefix?: boolean;
   systemLocations?: boolean;
+  shellPath?: typeof hydrateShellPath;
 }
 
 interface CacheEntry {
@@ -96,8 +103,21 @@ function problemText(spec: LocalToolSpec, problem: ToolProblem, chosen: string |
   }
 }
 
+// Inspect the wrapper only. Native installations need no system Node.js.
+function needsNode(path: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const header = Buffer.alloc(512);
+    const text = header.subarray(0, readSync(fd, header, 0, header.length, 0)).toString();
+    return /^#![^\n]*\bnode\b/.test(text) || /^#![^\n]*sh\b/.test(text) && /\n\s*(?:exec\s+)?node\s/.test(text);
+  } catch { return false; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export class LocalToolsService {
   private readonly env: () => NodeJS.ProcessEnv;
+  private cliEnvProvider?: (id: LocalCliId) => Record<string, string>;
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
   private readonly systemLocations: boolean;
@@ -113,6 +133,11 @@ export class LocalToolsService {
   private readonly inflight = new Map<string, Promise<LocalToolStatus[]>>();
   private configFile: string | null = null;
   private writes: Promise<void> = Promise.resolve();
+  private readonly shellPath?: typeof hydrateShellPath;
+  private shellDirs: string[] = [];
+  private hydrating = false;
+  private hydrated = false;
+  private tuiCheck?: { key: string; pending: boolean; issue?: string; version?: VersionCheck };
   private npmPrefix: string | null = null;
   private npmProbe: 'idle' | 'running' | 'done';
   private lastEmitted: string | null = null;
@@ -122,11 +147,36 @@ export class LocalToolsService {
   private readonly plans = new Map<string, { key: string; result: LaunchPlanResult }>();
 
   constructor(options: LocalToolsServiceOptions = {}) {
+    this.shellPath = options.shellPath;
     this.env = options.env ?? (() => process.env);
     this.platform = options.platform ?? process.platform;
     this.now = options.now ?? Date.now;
     this.systemLocations = options.systemLocations ?? true;
     this.npmProbe = options.probeNpmPrefix === false || this.platform === 'win32' ? 'done' : 'idle';
+  }
+
+  setCliEnvProvider(provider: LocalToolsService['cliEnvProvider'] | null) {
+    this.cliEnvProvider = provider ?? undefined;
+  }
+
+  cliEnvOverlay(id: LocalCliId) {
+    return safeCliEnvOverlay(this.cliEnvProvider?.(id));
+  }
+
+  // Only these non-secret settings determine the launcher's profile and delegation.
+  dshSettings() {
+    const env = this.env();
+    const overlay = this.cliEnvOverlay('dsh');
+    const result: Record<string, string> = {};
+    for (const key of ['DSH_HOME', 'DSH_TUI_NO_DELEGATE']) {
+      const value = overlay[key] ?? env[key];
+      if (value !== undefined) result[key] = value;
+    }
+    return result;
+  }
+
+  syncDshEnvironment() {
+    if (this.tuiCheck) this.emitIfChanged();
   }
 
   /** Loads the person's chosen paths from `configFile` (a per-run file, never part of the Profile). */
@@ -135,6 +185,7 @@ export class LocalToolsService {
     this.chosen.clear();
     this.automatic.clear();
     this.verified.clear();
+    this.tuiCheck = undefined;
     for (const job of this.verifying.values()) job.controller.abort();
     this.verifying.clear();
     this.projectRoots = undefined;
@@ -166,6 +217,19 @@ export class LocalToolsService {
   /** Start after the Profile's project roots are known, before opening any room. */
   async startEngineDiscovery(projectRoots: () => string[]): Promise<void> {
     this.projectRoots = projectRoots;
+    if (!this.hydrated && !this.hydrating && this.platform !== 'win32' && (this.systemLocations || this.shellPath)) {
+      this.hydrating = true;
+      void (this.shellPath ?? hydrateShellPath)(this.env(), this.platform, this.allowedProgram()).then(async dirs => {
+        if (!dirs.length) return;
+        this.shellDirs = dirs;
+        await Promise.allSettled([...this.verifying.values()].map(job => job.done));
+        await this.scanClis('npm-prefix');
+      }).catch(() => {}).finally(() => {
+        this.hydrated = true;
+        this.hydrating = false;
+        this.emitIfChanged();
+      });
+    }
     await this.scanClis();
   }
 
@@ -208,10 +272,10 @@ export class LocalToolsService {
 
   private allowedProgram() {
     const roots = this.projectRoots?.() ?? [];
-    if (this.filter?.roots === roots) return this.filter.allowed;
+    if (this.filter && this.filter.roots.length === roots.length && this.filter.roots.every((v, i) => roots[i] === v)) return this.filter.allowed;
     const env = this.env();
     const allowed = projectFilter(this.platform, roots, env.HOME || env.USERPROFILE || homedir());
-    this.filter = { roots, allowed };
+    this.filter = { roots: [...roots], allowed };
     return allowed;
   }
 
@@ -224,7 +288,7 @@ export class LocalToolsService {
     const allowed = (file: string) => this.allowedProgram()(file);
     const node = this.get('node', { fresh: true }).path;
     const done = discoverEngine(id, {
-      ctx: this.context(), chosen, remembered: this.automatic.get(id), allowed, now: this.now,
+      ctx: this.context(true), chosen, remembered: this.automatic.get(id), allowed, now: this.now,
       node: node && (this.chosen.has('node') || allowed(node)) ? node : null, signal: controller.signal,
     }).then(async status => {
       if (controller.signal.aborted || chosen !== (this.chosen.get(id) ?? null)) return;
@@ -252,7 +316,7 @@ export class LocalToolsService {
     const chosen = this.chosen.get(id) ?? null;
     // A cached miss belongs to the last scan. Reads can arrive between scheduling
     // the next scan and starting its probes, or while a shared probe is running.
-    const pending = this.scanScheduled || this.verifying.has(id);
+    const pending = this.scanScheduled || this.verifying.has(id) || (this.hydrating && !chosen);
     if (status && status.chosenPath === chosen) {
       if (!status.path && !pending) return status;
       if (status.path && status.programId === programKey(status) && isLaunchableFile(status.path, this.platform)
@@ -265,9 +329,18 @@ export class LocalToolsService {
       problem: 'checking', problemText: '正在检测程序，请稍后重试。' };
   }
 
-  private context(): SearchContext {
+  private context(forLaunch = false): SearchContext {
     if (this.npmProbe === 'idle' && (!this.configFile || this.projectRoots)) this.startNpmProbe();
-    return { env: this.env(), platform: this.platform, npmPrefix: this.npmPrefix, systemLocations: this.systemLocations };
+    const ctx: SearchContext = { env: this.env(), platform: this.platform, npmPrefix: this.npmPrefix, systemLocations: this.systemLocations };
+    if (!this.projectRoots) return ctx;
+    // Direct lookup checks every actual hit against current roots and realpath below.
+    // Resolve the entire execution PATH only at launch boundaries, not on every UI snapshot.
+    if (!forLaunch) return { ...ctx, shellDirs: this.shellDirs };
+    const allowed = this.allowedProgram();
+    const delimiter = this.platform === 'win32' ? ';' : ':';
+    const dirs = searchDirs({ ...ctx, shellDirs: this.shellDirs })
+      .filter(dir => allowed(dir) && allowed(dir + (this.platform === 'win32' ? '\\.path' : '/.path')));
+    return { ...ctx, dirs, shellDirs: this.shellDirs, safePath: dirs.join(delimiter) };
   }
 
   private fingerprint(ctx: SearchContext): string {
@@ -277,12 +350,12 @@ export class LocalToolsService {
       const index = FINGERPRINT_KEYS.indexOf(key.toUpperCase());
       if (index >= 0 && values[index] === null) values[index] = value ?? '';
     }
-    return values.map((value) => value ?? '').concat(ctx.npmPrefix ?? '').join('\u0000');
+    return values.map((value) => value ?? '').concat(ctx.npmPrefix ?? '', ...(ctx.shellDirs ?? [])).join('\u0000');
   }
 
   private takeSnapshot(listings?: Map<string, DirListing>): Snapshot {
     const base = this.context();
-    const ctx: SearchContext = { ...base, dirs: searchDirs(base) };
+    const ctx: SearchContext = { ...base, dirs: base.dirs ?? searchDirs(base) };
     // With project roots available, check only literal candidate names. Never enumerate
     // a user's project just because its directory is present in PATH.
     if (listings && !this.projectRoots) {
@@ -332,10 +405,10 @@ export class LocalToolsService {
     const env = { ...this.env() };
     const ctx = { env, platform: this.platform, npmPrefix: null, systemLocations: this.systemLocations };
     const allowed = this.allowedProgram();
-    env.PATH = searchDirs(ctx).filter(dir => allowed(dir + '/npm')).join(':');
+    env.PATH = searchDirs(ctx).filter(dir => allowed(dir) && allowed(dir + '/npm')).join(':');
     const npm = findCommand('npm', ctx, file => allowed(file) && isLaunchableFile(file, this.platform));
     if (!npm) { this.npmProbe = 'done'; return; }
-    execFile(npm.path, ['config', 'get', 'prefix'], { cwd: env.HOME || homedir(), encoding: 'utf8', timeout: 5_000, env, windowsHide: true }, (error, stdout) => {
+    execFile(npm.path, ['config', 'get', 'prefix'], { cwd: env.HOME || homedir(), encoding: 'utf8', timeout: 5_000, env: cleanToolEnv(env, env.PATH), windowsHide: true }, (error, stdout) => {
       this.npmProbe = 'done';
       const prefix = error ? '' : String(stdout).trim();
       if (!isAbsolute(prefix) || !existsSync(prefix)) return;
@@ -348,7 +421,7 @@ export class LocalToolsService {
   /** Where `command` is found automatically; `fresh` skips a cached "not found". */
   private find(command: string, fresh = false, aliases?: readonly string[]): FoundCommand | null {
     const ctx = this.snapshot?.ctx ?? this.context();
-    const allowed = this.projectRoots && toolIdForCommand(command) ? this.allowedProgram() : undefined;
+    const allowed = this.projectRoots ? this.allowedProgram() : undefined;
     const usable = (file: string) => isLaunchableFile(file, this.platform) && (!allowed || allowed(file));
     const fingerprint = this.snapshot?.fingerprint ?? this.fingerprint(ctx);
     const cached = this.cache.get(command);
@@ -416,8 +489,111 @@ export class LocalToolsService {
       path, source: chosenPath ? 'chosen' : 'auto', chosenPath, foundBy, launch,
       problem, problemText: problem ? problemText(spec, problem, chosenPath, path) : null, checkedAt,
     };
+    if (path && spec.kind === 'cli') {
+      let reason: string | undefined;
+      if (id === 'qoder') {
+        let target = path;
+        try { target = realpathSync.native(path); } catch { /* checked by the launch plan */ }
+        if ([path, target, ...(launch?.args ?? [])].some(p => /(?:^|[\\/])qoderclicn(?:[.-]|$)/i.test(p)))
+          reason = 'qoderclicn 与 Qoder CLI 的命令不同，请选择 qoder 或 qodercli。';
+      }
+      if (id === 'dsh' || id === 'zcode') {
+        const tui = id === 'dsh' && (executable === 'dsh-tui' || executable === 'dst');
+        const node = this.status('node', options).path;
+        const useNode = () => {
+          if (!node || !/^node(?:\.exe)?$/i.test(basename(node)) || dirname(node).includes(this.platform === 'win32' ? ';' : ':'))
+            reason = '此启动脚本需要可通过 node 命令运行的 Node.js，请选择 node 程序后复检。';
+          else status.nodeInterpreter = node;
+        };
+        if (problem === 'node-missing' || needsNode(path) || (node && launch?.file === node)) useNode();
+        if (tui && !reason) {
+          // An env-node launcher already runs with the selected interpreter first.
+          // A script host may itself require this prefix. Re-resolve after adding it.
+          let host = this.tuiHost(status);
+          if (host && !status.nodeInterpreter && needsNode(host.path)) {
+            useNode();
+            if (!reason) host = this.tuiHost(status);
+          }
+          if (!host) reason = '此终端界面需要 dsh 宿主，请安装兼容版本后复检。';
+          else if (!reason && launch && this.projectRoots) {
+            const check = this.checkTui(status, host);
+            if (check.pending) return { ...status, launch: null, path: null, attemptedPath: path, problem: 'checking', problemText: '正在核对终端依赖…' };
+            status.verifiedVersion = check.version;
+            reason = check.issue;
+          }
+        }
+      }
+      if (reason) return { ...status, launch: null, path: null, attemptedPath: path, problem: 'program-invalid', problemText: reason };
+    }
     if (this.projectRoots && spec.kind === 'cli' && launch) status.programId = programKey(status) ?? undefined;
     return status;
+  }
+
+  // dsh-TUI uses PATH lookup, not our extra known installation locations.
+  private tuiDependency(name: 'dsh' | 'pnpm', env: NodeJS.ProcessEnv, dirs: string[]) {
+    for (const { path, foundBy } of commandCandidates(name, { env, platform: this.platform, dirs })) {
+      if (foundBy !== 'path') break;
+      if (!isLaunchableFile(path, this.platform)) continue;
+      // Don't validate a later program if a project-owned one would shadow it.
+      if (!this.projectRoots || this.allowedProgram()(path)) return path;
+      break;
+    }
+  }
+
+  private tuiHost(status: LocalToolStatus) {
+    const path = this.augmentedPath(status);
+    const dirs = path.split(this.platform === 'win32' ? ';' : ':');
+    const env = { ...this.env(), ...this.dshSettings() };
+    const host = this.tuiDependency('dsh', env, dirs);
+    if (host) return { path: host, searchPath: path, dirs, env };
+  }
+
+  // dsh-TUI answers --version before bootstrapping. Never run the launcher without that flag.
+  private checkTui(status: LocalToolStatus, host: NonNullable<ReturnType<LocalToolsService['tuiHost']>>) {
+    const { env, dirs, searchPath: path } = host;
+    const home = env.HOME || env.USERPROFILE || homedir();
+    const profile = join(env.DSH_HOME || join(home, '.dsh'), 'profiles', 'dsh-tui', 'node_modules', '@deepseek-harness-tui', 'dsh-tui', 'package.json');
+    let ready = false;
+    // A relative DSH_HOME follows the eventual terminal cwd. Do not mistake
+    // a profile under the application's own cwd for a bootstrapped one.
+    if (isAbsolute(profile)) {
+      try { accessSync(profile, constants.R_OK); ready = statSync(profile).isFile(); } catch { /* first run */ }
+    }
+    // A nondelegating 0.22.2 launcher also bootstraps when the profile has no version.
+    const noDelegate = env.DSH_TUI_NO_DELEGATE === '1';
+    if (ready && noDelegate) {
+      try { ready = statSync(profile).size < 256 * 1024 && JSON.parse(readFileSync(profile, 'utf8')).version !== undefined; }
+      catch { ready = false; }
+    }
+    const pnpm = ready ? undefined : this.tuiDependency('pnpm', env, dirs);
+    const key = JSON.stringify([programKey(status), profile, ready, env.DSH_TUI_NO_DELEGATE, path,
+      programKey({ ...status, path: host.path }),
+      pnpm && programKey({ ...status, path: pnpm })]);
+    if (this.tuiCheck?.key === key) return this.tuiCheck;
+    const check: NonNullable<typeof this.tuiCheck> = { key, pending: true };
+    this.tuiCheck = check;
+    const probe = (launch: NonNullable<LocalToolStatus['launch']>) =>
+      runProbe({ file: launch.file, args: [...launch.args, '--version'] }, { cwd: home, timeoutMs: 3500,
+        env: cleanToolEnv(env, path, { NO_COLOR: '1', NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false' }) });
+    void probe(status.launch!).then(async result => {
+      const parsed = parseVersion(result);
+      check.version = { ...parsed, phase: 'done', durationMs: result.durationMs, checkedAt: this.now(), command: status.command + ' --version' };
+      if (!parsed.version) {
+        check.issue = result.timedOut ? 'dsh-TUI 版本检测超时，请复检。' : '无法核对 dsh-TUI 的版本，请复检。';
+        return;
+      }
+      if (ready || parsed.version !== '0.22.2') return;
+      const plan = pnpm && this.launchPlan(pnpm, this.status('node', {}).path, undefined);
+      if (plan && plan.ok && [plan.plan.file, ...plan.plan.args].every(this.allowedProgram())) {
+        const version = parseVersion(await probe(plan.plan)).version;
+        if (version && Number(version.split('.')[0]) >= 10) return;
+      }
+      check.issue = 'dsh-TUI 0.22.2 首次启动需要 pnpm 10 或更高版本，请自行安装后复检。';
+    }).catch(() => { check.issue = '无法核对 dsh-TUI 的启动依赖，请复检。'; }).finally(() => {
+      check.pending = false;
+      if (this.tuiCheck === check) this.emitIfChanged();
+    });
+    return check;
   }
 
   list(): LocalToolStatus[] {
@@ -467,9 +643,17 @@ export class LocalToolsService {
     return this.find(command)?.path ?? null;
   }
 
+  /** Cache identity follows the actual, deduplicated and filtered process PATH. */
+  pathIdentity(): string {
+    return this.augmentedPath();
+  }
+
   /** PATH for child processes: inherited entries plus standard install folders. */
-  augmentedPath(): string {
-    return augmentedPathFor(this.context());
+  augmentedPath(status?: LocalToolStatus): string {
+    const path = augmentedPathFor(this.context(true));
+    if (!status?.nodeInterpreter) return path;
+    const separator = this.platform === 'win32' ? ';' : ':';
+    return [...new Set([dirname(status.nodeInterpreter), ...path.split(separator)])].join(separator);
   }
 
   /** Looks everything up again off the cached results; concurrent identical requests share one run. */
@@ -479,6 +663,7 @@ export class LocalToolsService {
     const running = this.inflight.get(key);
     if (running) return running;
     const job = (async () => {
+      if (targets.includes('dsh')) this.tuiCheck = undefined;
       const listings = new Map<string, DirListing>();
       const engines = targets.filter(isRoomCli);
       if (this.projectRoots && engines.length) {
@@ -545,7 +730,7 @@ export class LocalToolsService {
 
   private emitIfChanged(): void {
     const tools = this.list();
-    const key = JSON.stringify(tools.map(tool => [tool.id, tool.path, tool.chosenPath, tool.attemptedPath,
+    const key = this.pathIdentity() + JSON.stringify(tools.map(tool => [tool.id, tool.path, tool.chosenPath, tool.attemptedPath,
       tool.source, tool.problem, tool.launch, tool.programId]));
     if (key === this.lastEmitted) return;
     this.lastEmitted = key;

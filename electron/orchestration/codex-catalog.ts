@@ -132,11 +132,12 @@ export class CodexCatalog {
     return this.models.value.map(option => option.model);
   }
 
-  async listModels(force = false): Promise<CodexModelOption[]> {
+  async listModels(force = false, signal?: AbortSignal): Promise<CodexModelOption[]> {
     if (!force && this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
     const models: CodexModelOption[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < MAX_MODEL_PAGES; page++) {
+      signal?.throwIfAborted();
       const result = object(await this.query('model/list', cursor ? { cursor } : {}));
       for (const entry of array(result.data).map(object)) {
         if (entry.hidden === true || !text(entry.id)) continue;

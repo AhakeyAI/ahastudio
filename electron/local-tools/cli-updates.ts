@@ -204,6 +204,11 @@ async function lookupLatestForCli(
       return fetchNpmLatest(deps.fetch, '@moonshot-ai/kimi-code');
     case 'qwen':
       return fetchNpmLatest(deps.fetch, '@qwen-code/qwen-code');
+    case 'dsh':
+      if (!/(?:^|[\\/])dsh(?:\.(?:cmd|bat|exe|com))?$/i.test(realPath ?? '')) throw Error('独立终端版本请向其发行方确认');
+      return fetchNpmLatest(deps.fetch, '@deepseek-ai/dsh');
+    case 'zcode':
+      throw Error('请通过 ZCode 应用检查更新');
     case 'qoder':
       return fetchNpmLatest(deps.fetch, '@qoder-ai/qodercli');
   }
@@ -215,6 +220,7 @@ function emptyUpdate(id: LocalCliId): CliUpdateCheck {
 
 function friendlyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
+  if (/^(独立终端版本请向其发行方确认|请通过 ZCode 应用检查更新)$/.test(msg)) return msg;
   if (/AbortError|TimeoutError|timed? ?out/i.test(msg)) return '查询超时';
   if (/HTTP 403|rate limit/i.test(msg)) return '请求受限，请稍后再试';
   if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|fetch failed|network/i.test(msg)) return '网络不可用';

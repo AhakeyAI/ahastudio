@@ -12,6 +12,12 @@ const BRAND_ICONS: Record<string, typeof OpenAIIcon> = {
 };
 
 export function TerminalProfileIcon({ id, size = 16 }: { id?: string; size?: number }) {
+  if (id === 'dsh' || id === 'zcode') return (
+    <span className="terminal-profile-icon" aria-hidden="true"
+      style={{ width: size, height: size, fontSize: size * .72, fontWeight: 700, color: 'var(--accent)' }}>
+      {id === 'dsh' ? 'D' : 'Z'}
+    </span>
+  );
   const BrandIcon = id ? BRAND_ICONS[id] : undefined;
   if (BrandIcon) return <span className="terminal-profile-icon" style={{ width: size, height: size }} aria-hidden="true">
     <BrandIcon size={size} />

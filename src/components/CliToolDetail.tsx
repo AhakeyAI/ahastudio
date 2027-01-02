@@ -1,5 +1,5 @@
 import { Copy } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   CliEnvSettings,
   CliTerminalAction,
@@ -179,14 +179,24 @@ function CliEnvEditor({
 }
 
 function CodexAccountSection() {
+  const revision = useRef(0);
   const [summary, setSummary] = useState<CodexAccountSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  useEffect(() => window.vibeMeet.agentSessions?.onRoomCatalogInvalidated?.(id => {
+    if (id && id !== 'codex') return;
+    revision.current++;
+    setSummary(null);
+    setError(null);
+    setLoading(false);
+  }), []);
   const read = async () => {
     setLoading(true);
     setSummary(null);
     setError(null);
+    const request = ++revision.current;
     const result = await localToolsStore.codexAccount();
+    if (request !== revision.current) return;
     setLoading(false);
     if (result.ok) setSummary(result.summary);
     else setError(result.error);
@@ -334,7 +344,9 @@ export function CliToolDetail({
   const terminalButtons = (['login', 'switch-account', 'logout', 'usage'] as const).filter((action) => actions.has(action));
   const upd = updateView(tool, checks?.version, update);
   const hasPermConfig = isPermissionAgentId(tool.id) && Boolean(window.vibeMeet?.agentPermissions);
-  const hasEnvConfig = Boolean(tool.path && window.vibeMeet?.cliEnv);
+  // A saved profile override can itself be the reason dsh-TUI has no launch path.
+  const repairDsh = tool.id === 'dsh' && Object.keys(cliEnv?.dsh ?? {}).length > 0;
+  const hasEnvConfig = Boolean((tool.path || repairDsh) && window.vibeMeet?.cliEnv);
 
   return (
     <div className="cli-mgr-detail-body">
@@ -469,7 +481,7 @@ export function CliToolDetail({
                 </button>
               ))}
               {meta?.loginHint && actions.has('open-terminal') && !terminalButtons.includes('login') && (
-                <button type="button" className="settings-button" onClick={() => onTerminal('open')}>在终端中登录</button>
+                <button type="button" className="settings-button" onClick={() => onTerminal('open')}>{tool.id === 'dsh' ? '在终端中打开配置' : '在终端中登录'}</button>
               )}
             </div>
           )}

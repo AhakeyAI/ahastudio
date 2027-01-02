@@ -1,3 +1,4 @@
+import { maskEmail, summaryLabel } from '../local-tools/cli-adapters.js';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -10,6 +11,10 @@ const inconsistent = '无法核实 Codex 当前账号，活动登录与工作区
 const changed = 'Codex 授权环境发生变化，请打开模型选择器核对，再主动发送。';
 const object = (raw: unknown) => raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
 const valid = (raw: unknown): raw is string => typeof raw === 'string' && !!raw.trim();
+
+const backend = 'https://chatgpt.com/backend-api';
+const officialBackend = (value: unknown) => value === backend || value === backend + '/';
+const allowedBackend = (value: unknown) => value == null || value === '' || officialBackend(value);
 
 // Metadata is only a revocation signal. Never open auth.json, enumerate its
 // directory or put the path, the metadata, or any account identifier in a scope.
@@ -38,7 +43,8 @@ type Generation = {
 export class CodexRoomAuth {
   private readonly salt = randomBytes(32);
   private active?: Generation;
-  constructor(private readonly invalidate: () => void) {}
+  constructor(private readonly invalidate: () => void,
+    private readonly summary?: (email: string | null, plan: string | null) => void) {}
 
   get observed() { return !!this.active; }
 
@@ -66,11 +72,12 @@ export class CodexRoomAuth {
   // Query only the app-server already being used for this directory lookup or
   // the real room operation. Do not create a probe thread or request a refresh.
   async confirm(expected: string, cwd: string, current: () => string | undefined, query: RoomAccountQuery,
-      serverHome: string | undefined, phase: 'directory' | 'listed' | 'dispatch') {
+      serverHome: string | undefined, phase: 'directory' | 'listed' | 'dispatch', signal?: AbortSignal) {
     const g = this.active;
     const stillCurrent = () => current() === expected && this.active === g;
     if (!g || expected !== g.id || !stillCurrent()) throw Error(changed);
     if (g.problem || (phase === 'dispatch' && g.needsCatalog)) throw Error(g.problem ?? changed);
+    let email: string | null = null, plan: string | null = null;
     let token: string | undefined;
     let history: string | undefined;
     let problem = unsupported;
@@ -80,23 +87,29 @@ export class CodexRoomAuth {
       const configValue = object(await query('config/read', {cwd})).config;
       if (!configValue || typeof configValue !== 'object' || Array.isArray(configValue)) throw Error(unsupported);
       const config = object(configValue);
-      const raw = object(await query('configRequirements/read', {})).requirements;
+      const requirements = await query('configRequirements/read', {});
+      const raw = requirements === null ? null : object(requirements).requirements;
       const required = object(raw);
       // Managed requirements take precedence. An absent/unsupported method
       // cannot prove the effective store. Never force a different store.
-      // Defaults are version-specific, never inferred from a file being present.
-      // codex-rs/core/src/config/mod.rs and config/src/types.rs at this exact tag.
-      const knownDefaults = g.version === '0.180.0-alpha.5.1';
-      const store = required.cliAuthCredentialsStore ?? config.cli_auth_credentials_store ?? (knownDefaults ? 'file' : undefined);
-      const provider = required.modelProvider ?? config.model_provider ?? (knownDefaults ? 'openai' : undefined);
+      // Only the pinned legacy shape may omit the store or both provider signals.
+      // Later servers can report a null provider alongside an explicit file store
+      // and the official ChatGPT backend. The active login and routing must still agree.
+      const legacy = g.version === '0.180.0-alpha.5.1';
+      const store = required.cliAuthCredentialsStore ?? config.cli_auth_credentials_store ?? (legacy ? 'file' : undefined);
+      const officialDefault = config.model_provider === null && config.profile === null &&
+        config.openai_base_url === null && config.model_providers !== null &&
+        typeof config.model_providers === 'object' && !Array.isArray(config.model_providers) &&
+        (officialBackend(config.chatgpt_base_url) || officialBackend(required.chatgptBaseUrl));
+      const provider = required.modelProvider ?? config.model_provider ?? (legacy || officialDefault ? 'openai' : undefined);
       if ((raw === null || (typeof raw === 'object' && !Array.isArray(raw))) &&
           store === 'file' && provider === 'openai' && !config.profile &&
           (required.allowedLoginMethods == null || (Array.isArray(required.allowedLoginMethods) &&
             required.allowedLoginMethods.includes('chatgpt'))) &&
           (required.allowedModelProviders == null || (Array.isArray(required.allowedModelProviders) &&
             required.allowedModelProviders.includes('openai'))) &&
-          !object(required.modelProviders).openai && !required.chatgptBaseUrl &&
-          !object(config.model_providers).openai && !config.openai_base_url && !config.chatgpt_base_url) {
+          !object(required.modelProviders).openai && allowedBackend(required.chatgptBaseUrl) &&
+          !object(config.model_providers).openai && !config.openai_base_url && allowedBackend(config.chatgpt_base_url)) {
         // The pinned server can discover workspace routing over the network
         // even for account/read(refreshToken:false). Use that only at listing.
         // accountSession/list(false) reads saved/cached metadata, checks the
@@ -111,6 +124,9 @@ export class CodexRoomAuth {
         if (phase !== 'dispatch') {
           const snapshot = object(await query('account/read', {refreshToken:false}));
           const workspace = object(snapshot.workspaceRouting);
+          const account = object(snapshot.account);
+          email = typeof account.email === 'string' && account.email ? maskEmail(account.email) : null;
+          plan = summaryLabel(account.planType);
           if (snapshot.requiresOpenaiAuth !== true || object(snapshot.account).type !== 'chatgpt' ||
               !valid(snapshot.userId) || !valid(workspace.chatgptAccountId) ||
               !valid(workspace.backendOrigin) || !['https://chatgpt.com','https://chatgpt.com/'].includes(workspace.backendOrigin))
@@ -133,6 +149,7 @@ export class CodexRoomAuth {
       // Never propagate the server message or any account fields to clients.
       retry = error instanceof Error && /timeout|timed out|超时/i.test(error.message);
     }
+    signal?.throwIfAborted();
     if (!stillCurrent()) throw Error(changed);
     if (!token || (g.account && g.account !== token)) {
       this.active = { ...g, account:undefined, history:undefined, id:randomUUID(), needsCatalog:true, problem:token || retry ? undefined : problem };
@@ -141,6 +158,9 @@ export class CodexRoomAuth {
     }
     g.account = token;
     g.history = history;
-    if (phase === 'listed') g.needsCatalog = false;
+    if (phase === 'listed') {
+      g.needsCatalog = false;
+      this.summary?.(email, plan);
+    }
   }
 }

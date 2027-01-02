@@ -30,7 +30,8 @@ import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { CodexRoomAuth, codexLoginStamp } from './orchestration/codex-room-auth.js';
-import { RoomCatalog, catalogRestrictions, inCatalogDirectory } from './artifact-host/room-catalog.js';
+import { catalogRestriction, probeCatalog } from './artifact-host/catalog-probes.js';
+import { RoomCatalog, inCatalogDirectory } from './artifact-host/room-catalog.js';
 import { registerDialogIpc, verifyPickedFolder } from './ipc/dialog.js';
 import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onAgentPermissionsChanged, onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
@@ -92,7 +93,6 @@ import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-mem
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
 import { AGENT_DRIVER_IDS, normalizeDriverId, type AgentDriverId } from './agent-drivers/driver-capabilities.js';
-import { probePiModels } from './agent-drivers/pi/pi-models.js';
 import { effortLevels } from './agent-runtime/model-settings.js';
 import { WORKER_LAUNCH_OPTION_CATALOG } from './orchestration/worker-launch-catalog.js';
 import { OrchestrationError } from './orchestration/orchestration-types.js';
@@ -100,8 +100,10 @@ import type { CodexModelOption } from './orchestration/codex-catalog.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { LOCAL_CLI_IDS, type LocalCliId } from './local-tools/catalog.js';
+import { catalogStamp } from './local-tools/catalog-stamp.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
 import { setLocalCliEnvProvider } from './local-cli.js';
+import type { CatalogScope } from './ipc/ipc-schemas.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { registerOnboardingIpc } from './ipc/onboarding.js';
 import { createOnboardingHost } from './onboarding.js';
@@ -117,6 +119,9 @@ const DIST_DIR = join(APP_ROOT, 'dist');
 const PRELOAD_PATH = join(__dirname, 'preload.cjs');
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
 const DEV_ORIGIN = DEV_SERVER_URL ? new URL(DEV_SERVER_URL).origin : null;
+
+// Shell startup files can themselves launch AhaStudio. Stop before touching a Profile.
+if (process.env.AHA_SHELL_HYDRATING === '1') process.exit(0);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -915,8 +920,12 @@ async function startApp() {
     .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
   await workstreamStore.load({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
   let projectRoots: string[] | undefined;
+  let checkLaunchPath: (() => void) | undefined;
   app.once('will-quit', workstreamStore.onChanged((id, reason) => {
-    if (reason === 'state' || reason.startsWith('workstream:')) projectRoots = undefined;
+    if (reason === 'state' || reason.startsWith('workstream:')) {
+      projectRoots = undefined;
+      checkLaunchPath?.();
+    }
     if (reason === 'workstream:created' && workstreamStore.getWorkstream(id)?.repos.length)
       localTools.scheduleCliScan();
   }));
@@ -981,7 +990,8 @@ async function startApp() {
   });
   const agentOverlaps = new FileOverlapTracker();
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
-  let rememberDriverModels: ((cliId: string, models: CodexModelOption[]) => void) | null = null;
+  let workerStamp: ((cliId: string) => string | undefined) | undefined;
+  let rememberDriverModels: ((cliId: string, models: CodexModelOption[], stamp?: string) => void) | null = null;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
     storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
@@ -1055,7 +1065,8 @@ async function startApp() {
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
-    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
+    modelInputStamp: id => workerStamp?.(id),
+    onDriverModels: (cliId, models, stamp) => rememberDriverModels?.(cliId, models, stamp),
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
   });
@@ -1156,7 +1167,8 @@ async function startApp() {
     snapshotManager,
     userData: userDataRoot,
     overlaps: agentOverlaps,
-    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
+    modelInputStamp: id => workerStamp?.(id),
+    onDriverModels: (cliId, models, stamp) => rememberDriverModels?.(cliId, models, stamp),
     history: subAgentTimelines,
     historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
@@ -1290,6 +1302,22 @@ async function startApp() {
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : agentSessions.roomWorkstream(sessionId) ?? null;
   };
   const roomWriters = new Set<string>();
+  let catalogChecks: ReturnType<typeof registerLocalToolsIpc>['checks'] | undefined;
+  const catalogEpoch = new Map<LocalCliId, string>();
+  const modelStamp = (provider: LocalCliId, programId: string | undefined, version: string | null | undefined, env: Record<string,string>) =>
+    catalogStamp(programId, version, localTools.pathIdentity(), env, process.env,
+      [catalogEpoch.get(provider), provider === 'codex' ? codexLoginStamp(env)?.stamp : undefined]);
+  const inputStamp = (provider: LocalCliId, worker = false) => {
+    const tool = localTools.get(provider);
+    const checked = catalogChecks?.snapshot([provider])[0];
+    const version = checked?.programId === tool.programId && checked?.version.phase === 'done'
+      ? checked.version.issue ? undefined : checked.version.version
+      : tool.verifiedVersion?.version;
+    return modelStamp(provider, tool.programId, version, worker ? {} : safeCliEnvOverlay(getCliEnv(provider)));
+  };
+  // Passive reads (including restored SQLite rows) cannot establish continuity.
+  // Only a completed, same-process Codex check can issue a workbench cache stamp.
+  let workbenchProof: { inputStamp: string; contextId: string; cacheKey: string } | undefined;
   const agentSessions: InstanceType<typeof AgentSessionManager> = new AgentSessionManager({
     roomAccountCheck: (expected, cwd) => (read, home) => roomAuth.confirm(expected, cwd, currentCodexSession, read, home, 'dispatch'),
     roomCatalogKey: (provider, cwd) => roomCatalog.identity(provider, cwd),
@@ -1366,7 +1394,11 @@ async function startApp() {
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
     brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
     brainInstructions: () => buildMemoryProtocol('direct'),
-    modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
+    modelCache: {
+      initial: await db.readModels(true),
+      inputStamp: provider => provider === 'codex' ? verifiedCodexStamp() : inputStamp(provider),
+      save: (provider, models, inputStamp) => db.saveModels({ provider, models, inputStamp }),
+    },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
       attachmentKey: (path) => attachmentKey(attachmentsRoot, path),
@@ -1386,9 +1418,11 @@ async function startApp() {
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
-  rememberDriverModels = (cliId, models) => {
+  // Sandboxed workers inherit the host environment, without direct-session overrides.
+  workerStamp = id => id === 'pi' || id === 'claude' ? inputStamp(id, true) : undefined;
+  rememberDriverModels = (cliId, models, stamp) => {
     if ((AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) {
-      agentSessions.rememberModels(cliId as AgentDriverId, models);
+      agentSessions.rememberModels(cliId as AgentDriverId, models, stamp);
     }
   };
   stopPartialSessions = () => agentSessions.dispose();
@@ -1658,18 +1692,27 @@ async function startApp() {
     onRequest: async () => ({ decision: 'decline' as const }),
   };
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
-  const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  const createCodexCatalog = (accountProbe = false) => new CodexCatalog(() => launchCodexPilot({
+    cwd: app.getPath('home'), events: noSessionEvents, accountProbe, env: safeCliEnvOverlay(getCliEnv('codex')),
+  }));
   const codexCatalog = createCodexCatalog();
   const queries = new Set<InstanceType<typeof CodexCatalog>>();
   const accounts = Object.fromEntries(LOCAL_CLI_IDS.map(id => [id, 0]));
-  const restrictions: Partial<Record<LocalCliId, string>> = catalogRestrictions;
   // No account identifier is available to prove continuity across app restarts.
   // Keep history, but never resume an earlier process's authorization scope.
   const roomBoot = randomUUID();
+  type CatalogInvalidation = 'launch-path' | { checksRevision: number };
+  const notifyCatalog = (provider: LocalCliId, reason?: CatalogInvalidation, withdrawn?: string) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed() && (win === mainWindow || win.webContents.id === settingsWindowSenderId()))
+        win.webContents.send('agent-sessions:room-catalog-invalidated', provider, reason, withdrawn);
+    }
+  };
   const roomAuth = new CodexRoomAuth(() => {
+    toolRegistration.checks.setCodexSummary(null, null);
     rooms.refreshPermissions();
-    ipcCtx.liveWindow()?.webContents.send('agent-sessions:room-catalog-invalidated');
-  });
+    notifyCatalog('codex');
+  }, (email, plan) => toolRegistration.checks.setCodexSummary(email, plan));
   const codexContext = (programId?: string) => {
     const auth = toolRegistration.checks.codexRoomAuth(programId);
     const source = JSON.stringify([roomBoot, programId, getSettings().codexEnvRevision, auth.generation]);
@@ -1688,14 +1731,24 @@ async function startApp() {
     const authState = auth?.phase === 'done' ? auth.finding?.state : undefined;
     const signedOut = authState === 'expired' || authState === 'signed-out';
     const revision = accounts[provider]!;
-    const checking = check?.version.phase === 'checking' && !tool.verifiedVersion;
-    return { programId: tool.programId, revision, authVersion,
+    const retained = provider === 'antigravity' && check?.programId === tool.programId &&
+      check.version.phase === 'checking' && check.version.version && !check.version.issue;
+    const checking = check?.version.phase === 'checking' && !tool.verifiedVersion && !retained;
+    const version = check?.programId === tool.programId && (check.version.phase === 'done' || retained) && !check.version.issue
+      ? check.version.version ?? undefined : tool.verifiedVersion?.version ?? undefined;
+    const env = safeCliEnvOverlay(getCliEnv(provider));
+    const stamp = tool.nodeInterpreter
+      ? catalogStamp(tool.programId, version, localTools.augmentedPath(tool), env)
+      : modelStamp(provider, tool.programId, version, env);
+    return { programId: tool.programId, revision, authVersion, version, command: tool.command, inputStamp: stamp,
       contextId: context?.contextId ?? JSON.stringify([roomBoot, revision, authVersion, check?.version.version]),
       authProblem: context?.problem ?? (signedOut ? '尚未登录或登录已过期，请在终端确认并复查。' : undefined),
-      authUnknown: authState !== 'signed-in' && authState !== 'other-auth',
-      restriction: restrictions[provider] ?? (checking ? '正在核对程序版本…' :
-        check?.version.issue ? '程序版本检查失败，请在设置中复检。' : undefined),
-      launch: tool.launch, env: safeCliEnvOverlay(getCliEnv(provider)) };
+      authMethod: auth?.phase === 'done' ? auth.finding?.method ?? undefined : undefined,
+      storedProvider: auth?.phase === 'done' && auth.finding?.providers?.some(p => p.via !== 'env'),
+      authUnknown: authState !== 'signed-in' && authState !== 'other-auth' && !roomAuth.historyOwner(context?.contextId),
+      restriction: checking ? '正在核对程序版本…' : check?.version.issue ? '程序版本检查失败，请在设置中复检。' :
+        catalogRestriction(provider, version, tool.command),
+      launch: tool.launch, env };
   };
   const currentCodexSession = () => {
     const origin = catalogOrigin('codex');
@@ -1708,14 +1761,17 @@ async function startApp() {
   }, 1000);
   authWatch.unref();
   app.once('will-quit',() => clearInterval(authWatch));
-  const roomCatalog: RoomCatalog = new RoomCatalog(catalogOrigin, (cwd, origin) =>
+  const roomCatalog: RoomCatalog = new RoomCatalog(catalogOrigin, (cwd, origin, _provider, signal) =>
     inCatalogDirectory(cwd, async directory => {
+      signal.throwIfAborted();
       if (catalogOrigin('codex')?.programId !== origin.programId) throw Error('程序已变化');
       if (!origin.contextId || origin.contextId !== currentCodexSession()) throw Error('授权环境已变化');
       const pilot = launchCodexPilot({ cwd: directory, env: origin.env, events: noSessionEvents, roomDirectory: true });
+      const abort = () => { void pilot.close(); };
+      signal.addEventListener('abort', abort, { once: true });
       const query = new CodexCatalog(() => pilot);
       const verify = async (phase: 'directory' | 'listed') => roomAuth.confirm(origin.contextId!, directory, currentCodexSession,
-        (method,params) => pilot.query(method, params), await pilot.roomHome(), phase);
+        (method,params) => pilot.query(method, params), await pilot.roomHome(), phase, signal);
       queries.add(query);
       try {
         await verify('directory');
@@ -1723,28 +1779,161 @@ async function startApp() {
         await verify(models.length ? 'listed' : 'directory');
         return { models, partial: query.truncated };
       } finally {
+        signal.removeEventListener('abort', abort);
         queries.delete(query);
         await query.dispose();
         await pilot.close();
       }
-    }), Date.now, async (cwd, origin, provider) => {
-      if (cwd && provider === 'pi') {
+    }), Date.now, async (cwd, origin, provider, signal) => {
+      if (cwd && (provider === 'pi' || provider === 'claude' || provider === 'opencode')) {
         const live = agentSessions.roomLiveModels(provider, roomCatalog.identity(provider, cwd));
         if (live.length) return { models: live };
       }
-      if (provider === 'claude' || provider === 'opencode')
-        return { models: cwd ? agentSessions.roomLiveModels(provider, roomCatalog.identity(provider, cwd)) : [] };
-      if (provider !== 'pi') throw Error('当前不支持独立列模');
-      return inCatalogDirectory('', async directory => {
-        if (catalogOrigin('pi')?.programId !== origin.programId) throw Error('程序已变化');
-        return { models: await probePiModels({ cwd: directory, env: origin.env, roomDiscovery: true }) };
-      });
-    }, () => rooms.refreshPermissions());
+      return probeCatalog(provider, origin, signal, localTools.augmentedPath(localTools.get(provider)));
+    }, withdrawn => {
+      rooms.refreshPermissions();
+      if (withdrawn) notifyCatalog('antigravity', undefined, withdrawn);
+    });
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
-  let piModelsProbe: Promise<CodexModelOption[]> | null = null;
+  // A workbench refresh has no room authority. Keep it out of the long-lived history pilot.
+  type WorkbenchQuery = {
+    key: string; readers: number; controller: AbortController; result: Promise<CodexModelOption[]>;
+  };
+  // Keep a cancelled task until its process and directory have been reaped.
+  // A reopen can already start a replacement with the same source key.
+  const workbenchQueries = new Set<WorkbenchQuery>();
+  const joinWorkbenchQuery = (task: WorkbenchQuery, reader: AbortSignal) => {
+    task.readers++;
+    return new Promise<CodexModelOption[]>((resolve, reject) => {
+      const leave = () => {
+        if (--task.readers === 0) task.controller.abort();
+        resolve([]);
+      };
+      reader.addEventListener('abort', leave, { once: true });
+      task.result.then(resolve, reject).finally(() => reader.removeEventListener('abort', leave));
+      if (reader.aborted) leave();
+    });
+  };
+  const closingCatalogs = new AbortController();
+  const codexSourceIssue = '无法核实 Codex 文件授权、活动账号或工作区。临时查询不能继承钥匙串或其他授权来源，未采用模型列表。';
+  const codexListIssue = 'Codex 未返回可核实的模型列表，请重新打开选择器重试。';
+  const fileSubscription = (origin: NonNullable<ReturnType<typeof catalogOrigin>>) =>
+    !origin.authProblem && (!origin.authMethod || origin.authMethod === 'subscription') && !!codexLoginStamp(origin.env);
+  function verifiedCodexStamp(): string | undefined {
+    if (!workbenchProof) return;
+    const current = catalogOrigin('codex');
+    if (current && !current.restriction && fileSubscription(current) &&
+        current.contextId === workbenchProof.contextId && current.inputStamp === workbenchProof.inputStamp)
+      return workbenchProof.cacheKey;
+  }
+  const withdrawWorkbenchCodex = () => {
+    if (!workbenchProof) return;
+    workbenchProof = undefined;
+    agentSessions.forgetModels('codex');
+    notifyCatalog('codex');
+  };
+  const workbenchModels = async (provider: 'codex' | 'pi', reader = closingCatalogs.signal) => {
+    reader.throwIfAborted();
+    const origin = catalogOrigin(provider);
+    if (provider === 'codex' && origin && !fileSubscription(origin)) {
+      withdrawWorkbenchCodex();
+      throw Error(codexSourceIssue);
+    }
+    if (!origin || origin.restriction || (provider === 'codex' && !origin.inputStamp)) throw Error(origin?.restriction ?? '程序已停用或尚未就绪。');
+    const key = JSON.stringify([provider, origin.inputStamp, origin.contextId]);
+    for (const task of workbenchQueries) {
+      if (task.key === key && !task.controller.signal.aborted) return joinWorkbenchQuery(task, reader);
+    }
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, closingCatalogs.signal, AbortSignal.timeout(15_000)]);
+    const sameSource = () => {
+      const current = catalogOrigin(provider);
+      return current && !current.restriction && current.inputStamp === origin.inputStamp &&
+        current.contextId === origin.contextId && (provider !== 'codex' || fileSubscription(current));
+    };
+    const previous = workbenchProof;
+    const flight = (async () => {
+      const models = provider === 'pi'
+        ? (await probeCatalog(provider, origin, signal, localTools.augmentedPath())).models
+        : await inCatalogDirectory('', async directory => {
+          signal.throwIfAborted();
+          if (inputStamp(provider) !== origin.inputStamp) throw Error('程序已变化');
+          const pilot = launchCodexPilot({ cwd: directory, env: origin.env, events: noSessionEvents, roomDirectory: true });
+          const abort = () => { void pilot.close(); };
+          signal.addEventListener('abort', abort, { once: true });
+          const query = new CodexCatalog(() => pilot);
+          try {
+            // A workbench check must not certify a room. Bind file-backed ChatGPT
+            // queries to their own identity, on this same short-lived process.
+            const auth = new CodexRoomAuth(() => {});
+            const current = () => auth.context(origin.contextId!, codexLoginStamp(origin.env), origin.version).id;
+            const expected = current();
+            const verify = async () => {
+              signal.throwIfAborted();
+              if (!sameSource()) throw Error(codexSourceIssue);
+              const home = await pilot.roomHome();
+              await auth.confirm(expected, directory, current, (method, params) => {
+                signal.throwIfAborted();
+                return pilot.query(method, params);
+              }, home, 'directory', signal);
+            };
+            await verify();
+            const rows = await query.listModels(true, signal).catch(() => { throw Error(codexListIssue); });
+            await verify();
+            return rows;
+          }
+          finally {
+            signal.removeEventListener('abort', abort);
+            await query.dispose();
+            await pilot.close();
+          }
+        });
+      if (signal.aborted || !sameSource()) throw Error('目录获取超时或配置已变更，请刷新。');
+      if (provider === 'codex') {
+        if (!models.length || !origin.inputStamp) throw Error(codexListIssue);
+        // A new receipt invalidates persisted rows and any older in-flight metadata.
+        const cacheKey = origin.inputStamp + ':' + randomUUID();
+        workbenchProof = { inputStamp: origin.inputStamp, contextId: origin.contextId, cacheKey };
+        agentSessions.rememberModels(provider, models, cacheKey);
+      } else agentSessions.rememberModels(provider, models, origin.inputStamp);
+      return models;
+    })().catch(error => {
+      // Leaving a picker is not evidence that an earlier verified directory changed.
+      if (controller.signal.aborted || closingCatalogs.signal.aborted) return [];
+      if (provider !== 'codex') throw error;
+      if (previous === workbenchProof) withdrawWorkbenchCodex();
+      // Do not expose CLI output, credentials, paths or account details.
+      throw Error(error instanceof Error && error.message === codexListIssue ? codexListIssue : codexSourceIssue);
+    }).finally(() => workbenchQueries.delete(task));
+    const task: WorkbenchQuery = { key, controller, readers: 0, result: flight };
+    workbenchQueries.add(task);
+    return joinWorkbenchQuery(task, reader);
+  };
+  const resolveCatalogScope = async (provider: LocalCliId, scope: CatalogScope) => {
+    if (!rooms.allowsCatalog(provider, 'instanceId' in scope ? scope.instanceId : undefined))
+      throw Error('讨论室已切换或引擎已停用');
+    if ('onboarding' in scope) return '';
+    if ('pickedFolder' in scope) {
+      await verifyPickedFolder(ipcCtx, scope.pickedFolder);
+      return scope.pickedFolder;
+    }
+    if ('instanceId' in scope) {
+      if (!artifactHost?.ownsRoom(scope.instanceId) || artifactHost.detachedCwd(scope.instanceId))
+        throw Error('讨论室已失效');
+      const item = artifactHost.descriptor(scope.instanceId);
+      if (item.kind === 'web-static' && !item.capabilities.snapshotSwitchable) throw Error('演示房禁止查询');
+      return item.workspaceRoot;
+    }
+    const project = workstreamStore.getWorkstream(scope.workstreamId);
+    const root = project?.repos[0]?.rootPath;
+    if (!root || workstreamService.isDeleting(scope.workstreamId) || !relocation.valid(root))
+      throw Error('项目已失效');
+    return root;
+  };
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
+    workbenchCodexModels: signal => workbenchModels('codex', signal),
     drivers: driverRegistry,
     runtimeCwd: () => resolveRuntimeCwd(workspace, app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
@@ -1768,48 +1957,30 @@ async function startApp() {
           efforts: driverCapabilities(id).efforts, readOnly: driverCapabilities(id).policies.includes('read-only'),
         };
       }),
-      models: async (provider, refresh = false, scope, waitForRefresh, discover) => {
-        if (!scope && provider === 'codex' && !refresh) {
-          // The workbench can still see its live provider metadata. Rooms always supply their own scope.
-          return { models: agentSessions.providerModelList(provider), suggestions: [], efforts: effortLevels(provider, null, []) };
+      models: async (provider, refresh = false, scope, waitForRefresh, discover, request) => {
+        if (!scope && provider === 'codex') {
+          // A workbench editor refresh must not establish room authority either.
+          let models: CodexModelOption[] = [];
+          let notice: string | undefined;
+          if (refresh) {
+            try { models = await workbenchModels(provider, request?.signal); }
+            catch (error) { notice = error instanceof Error ? error.message : codexSourceIssue; }
+          } else {
+            models = agentSessions.providerModelList(provider);
+            if (!models.length) notice = '尚无已核实的 Codex 目录，请主动刷新以核对文件授权与账号。';
+          }
+          return { models, notice, suggestions: [], efforts: effortLevels(provider, null, []) };
         }
-        if (provider === 'codex' || scope) {
-          const result = await roomCatalog.read(provider, async () => {
-            if (!scope) return app.getPath('home');
-            if (!rooms.allowsCatalog(provider, 'instanceId' in scope ? scope.instanceId : undefined))
-              throw Error('讨论室已切换或引擎已停用');
-            if ('onboarding' in scope) return '';
-            if ('pickedFolder' in scope) {
-              await verifyPickedFolder(ipcCtx, scope.pickedFolder);
-              return scope.pickedFolder;
-            }
-            if ('instanceId' in scope) {
-              if (!artifactHost?.ownsRoom(scope.instanceId) || artifactHost.detachedCwd(scope.instanceId))
-                throw Error('讨论室已失效');
-              const item = artifactHost.descriptor(scope.instanceId);
-              if (item.kind === 'web-static' && !item.capabilities.snapshotSwitchable) throw Error('演示房禁止查询');
-              return item.workspaceRoot;
-            }
-            const project = workstreamStore.getWorkstream(scope.workstreamId);
-            const root = project?.repos[0]?.rootPath;
-            if (!root || workstreamService.isDeleting(scope.workstreamId) || !relocation.valid(root))
-              throw Error('项目已失效');
-            return root;
-          }, refresh, waitForRefresh, discover);
-          return result;
+        if (scope) {
+          return roomCatalog.read(provider, () => resolveCatalogScope(provider, scope),
+            refresh, waitForRefresh, discover, request);
         }
         // The unscoped workbench API remains independent of room catalogs.
         if (provider !== normalizeDriverId(provider)) throw Error('不支持的模型来源');
         let notice: string | undefined;
         if (refresh && provider === 'pi') {
-          if (!localTools.get('pi').launch) throw Error('Pi 未安装或已停用');
-          piModelsProbe ??= probePiModels({
-            cwd: app.getPath('home'),
-            env: safeCliEnvOverlay(getCliEnv('pi')),
-          }).finally(() => { piModelsProbe = null; });
-          const probed = await piModelsProbe;
+          const probed = await workbenchModels('pi');
           if (!probed.length) throw Error('Pi 未返回模型，请检查 CLI 后重试');
-          agentSessions.rememberModels('pi', probed);
         } else if (refresh && (provider === 'claude' || provider === 'opencode')) {
           if (!agentSessions.refreshLiveModels(provider)) notice = '已保留缓存，启动会话后自动同步模型列表';
         }
@@ -2082,7 +2253,8 @@ async function startApp() {
       endpoint: controlPlane,
     });
     shutdownPhases.enter('stop-agents-and-sessions');
-    return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped, ...Array.from([...accountCatalogs, ...queries], catalog => catalog.dispose())]).then(async results => {
+    closingCatalogs.abort();
+    return Promise.allSettled([sessions, platform, Promise.allSettled([...workbenchQueries].map(task => task.result)), roomCatalog.dispose(), codexCatalog.dispose(), tidyStopped, ...Array.from([...accountCatalogs, ...queries], catalog => catalog.dispose())]).then(async results => {
       const shutdownErrors: unknown[] = [];
       for (const result of results) if (result.status === 'rejected') shutdownErrors.push(result.reason);
       // Every timeline producer has stopped: hand over buffered output tails, then drain history.
@@ -2202,11 +2374,31 @@ async function startApp() {
   };
   app.once('will-quit', observeGitWrites(root => rooms.written(root)));
   app.once('will-quit', onAgentPermissionsChanged(() => rooms.refreshPermissions()));
-  const lastPrograms = new Map<string, string | undefined>();
+  const invalidateSource = (id: LocalCliId, reason?: 'account' | CatalogInvalidation) => {
+    accounts[id] = (accounts[id] ?? 0) + 1;
+    if (id === 'codex') workbenchProof = undefined;
+    roomCatalog.invalidate(id);
+    if (reason === 'account') {
+      catalogEpoch.set(id, randomUUID());
+      if (AGENT_DRIVER_IDS.some(driver => driver === id)) agentSessions.forgetModels(id as AgentDriverId);
+    }
+    notifyCatalog(id, reason === 'account' ? undefined : reason);
+  };
+  let lastPath = localTools.pathIdentity();
+  checkLaunchPath = () => {
+    const current = localTools.pathIdentity();
+    if (lastPath === current) return;
+    lastPath = current;
+    // The effective PATH can change without a new program or checks event.
+    for (const id of LOCAL_CLI_IDS) invalidateSource(id, 'launch-path');
+    rooms.refreshPermissions();
+  };
+  const lastPrograms = new Map<string, string | undefined>(localTools.list().map(t => [t.id, t.programId]));
   app.once('will-quit', localTools.onChange(tools => {
+    checkLaunchPath?.();
     for (const { id, programId } of tools) {
       if (id === 'node' || id === 'git') continue;
-      if (lastPrograms.has(id) && lastPrograms.get(id) !== programId) accounts[id] = (accounts[id] ?? 0) + 1;
+      if (lastPrograms.get(id) !== programId) invalidateSource(id);
       lastPrograms.set(id, programId);
     }
     rooms.refreshPermissions();
@@ -2383,8 +2575,10 @@ async function startApp() {
 
   registerSettingsIpc({
     cliEnvChanged: () => {
+      localTools.syncDshEnvironment();
       toolRegistration.checks.syncCodexEnvironment();
-      for (const id of LOCAL_CLI_IDS) accounts[id] = (accounts[id] ?? 0) + 1;
+      toolRegistration.checks.syncProviderEnvironments();
+      for (const id of LOCAL_CLI_IDS) invalidateSource(id);
       rooms.refreshPermissions();
     },
     windowsSpeech: (op, id) => rooms.windowsSpeech(op, id),
@@ -2397,7 +2591,24 @@ async function startApp() {
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
   });
   const toolRegistration = registerLocalToolsIpc({
-    codexAuth: { revision: () => getSettings().codexEnvRevision, env: () => getCliEnv('codex') },
+    agySignedOut: async scope => roomCatalog.agySignedOut(await resolveCatalogScope('antigravity', scope)),
+    reuseCodexStatus: () => rooms.allowsCatalog('codex')
+      ? !!roomAuth.historyOwner(currentCodexSession())
+      : toolRegistration.checks.sameCodexStatusSource(),
+    codexIdentity: programId => codexContext(programId).contextId,
+    accountChanged: id => { invalidateSource(id, 'account'); rooms.refreshPermissions(); },
+    providerEnv: getCliEnv,
+    codexAuth: {
+      revision: () => getSettings().codexEnvRevision, env: () => getCliEnv('codex'),
+      statusStamp: () => {
+        // Discovery precedes checks.request. The scheduler can still hold the
+        // previous backend version behind an unchanged launcher at this point.
+        const { programId, verifiedVersion } = localTools.get('codex');
+        if (verifiedVersion?.phase !== 'done' || verifiedVersion.issue || !verifiedVersion.version) return;
+        const env = safeCliEnvOverlay(getCliEnv('codex'));
+        return codexLoginStamp(env) && modelStamp('codex', programId, verifiedVersion.version, env);
+      },
+    },
     isPersonSender: isAppWindowSender,
     drivers: () => driverRegistry.list(),
     controlPlaneReady: () => swarmEndpointReady,
@@ -2405,7 +2616,7 @@ async function startApp() {
     mcpServerReady,
     terminalScriptDir: paths.terminalScripts,
     codexAccount: () => {
-      const catalog = createCodexCatalog();
+      const catalog = createCodexCatalog(true);
       accountCatalogs.add(catalog);
       return {
         readAccount: () => catalog.readAccount(),
@@ -2416,12 +2627,22 @@ async function startApp() {
       };
     },
   });
+  catalogChecks = toolRegistration.checks;
   let lastRoomAuth = '';
-  app.once('will-quit', toolRegistration.checks.onChange(() => {
+  const catalogVersions = new Map<LocalCliId, string | null>();
+  app.once('will-quit', toolRegistration.checks.onChange((snapshot, checksRevision) => {
+    for (const { id, version } of snapshot) {
+      if (id === 'git' || id === 'node' || version.phase !== 'done') continue;
+      const next = version.issue ? null : version.version;
+      if (catalogVersions.has(id) && catalogVersions.get(id) !== next)
+        invalidateSource(id, id === 'antigravity' ? { checksRevision } : undefined);
+      catalogVersions.set(id, next);
+    }
     const auth = JSON.stringify([toolRegistration.checks.codexRoomAuth(localTools.get('codex').programId),
       ...toolRegistration.checks.snapshot(['claude', 'opencode', 'pi']).map(c => [c.auth?.phase, c.auth?.checkedAt, c.version.phase, c.version.version])]);
     if (lastRoomAuth !== auth) {
       lastRoomAuth = auth;
+      if (workbenchProof && !verifiedCodexStamp()) withdrawWorkbenchCodex();
       rooms.refreshPermissions();
     }
   }));

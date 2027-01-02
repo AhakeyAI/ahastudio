@@ -349,6 +349,10 @@ export function RoomSidebar({
   const stopCommand = !intent && selected.working && draftStop(text, addressed);
   const blocked = stopping || stopCommand ? undefined : recipients.find(id => state.memberConfigs[id]?.dispatchBlock);
   const dispatchBlock = blocked && member(blocked)?.name + ' · ' + state.memberConfigs[blocked].dispatchBlock;
+  const affected = blocked ? state.memberConfigs[blocked] : config;
+  const loginIssue = !state.demo && !affected.model.checking &&
+    (affected.model.blockedSource || affected.model.disabled || affected.model.error ||
+      (affected.dispatchBlock && !/正在核对|正在检测/.test(affected.dispatchBlock)));
   const submit = async () => {
     if (d.recording || sending.current || uploading.current) return;
     if (text.length > 1200) return fail('草稿超过 1200 字，请分段发送。');
@@ -685,9 +689,12 @@ export function RoomSidebar({
       <RoomCards state={state} send={send} notify={fail} onTeam={onTeam} />
       <div className="composer">
         {pending && <RoomApprovals key={pending.pending[0]?.approvalId ?? pending.denial?.id} approvals={pending} send={send} />}
-        {(dispatchBlock || issue) && (
+        {(dispatchBlock || issue || loginIssue) && (
           <div id="error" role="alert">
-            {dispatchBlock || issue}
+            {dispatchBlock || issue || affected.model.error || affected.dispatchBlock || '所选引擎已停用。'}
+            {loginIssue && <button type="button" onClick={() => settings('cli-agents', affected.model.blockedSource ?? affected.model.provider)}>
+              去设置重新登录
+            </button>}
             {dispatchBlock && !/此授权方式暂不能|请到设置中重新检测|请改选已核准的引擎/.test(dispatchBlock) && !state.demo && <button type="button" onClick={() => catalogTrigger.current?.click()}>
               打开模型选择器核对
             </button>}
@@ -918,7 +925,7 @@ export function RoomSidebar({
                 >
                   <RoomIcon name="plus" />
                 </button>
-                <RoomComposerConfigPopover triggerRef={catalogTrigger} key={id + selected.id} scope={{ instanceId: id }} name={selected.name} model={config.model}
+                <RoomComposerConfigPopover manage={toolId => settings('cli-agents', toolId)} issue={config.dispatchBlock} triggerRef={catalogTrigger} key={id + selected.id} scope={{ instanceId: id }} name={selected.name} model={config.model}
                   permission={config.permission} effective={config.effectivePermission.permissionMode}
                   confirmed={config.permissionConfirmed} locked={state.locked} busy={selected.working} demo={state.demo}
                   roomLock={selected.id !== 'main' || selected.working ? config.readOnlyReason : state.roomLock}

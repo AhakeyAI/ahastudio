@@ -126,6 +126,7 @@ export function RoomShell({
   const [projects, setProjects] = useState<Workstream[]>([]);
   const [active, setActive] = useState<Workstream>();
   const [tab, setTab] = useState('');
+  const [folderMain, setFolderMain] = useState<RoomMemberConfig>();
   const [pendingFolder, setPendingFolder] = useState<RoomFolder>();
   const [directory, setDirectory] = useState<RoomProject[]>([]);
   const [roomId, setRoomId] = useState('');
@@ -650,6 +651,7 @@ export function RoomShell({
       if (!folder) {
         const path = await api.pickCwd();
         if (!path) return;
+        setFolderMain(undefined);
         setPendingFolder(await inspectFolder(path));
         return;
       }
@@ -766,15 +768,16 @@ export function RoomShell({
   );
   return (
     <main className={'room-shell art-room-scope' + (fold ? ' folded' : '')} data-layout="project-surface">
-      {choice && <ProductDialog choice={choice} busy={busy} cancel={() => setChoice(undefined)}
+      {choice && <ProductDialog manage={id => onSettings('cli-agents', id)} choice={choice} busy={busy} cancel={() => setChoice(undefined)}
         choose={(input, sharedWith, config) => choose(choice.project, choice.room, input, sharedWith, config)}
         enter={r => enter(choice.project, r)} />}
       {pendingFolder && (
-        <Dialog open onOpenChange={(open) => { if (!open && !busy) setPendingFolder(undefined); }}>
+        <Dialog open={!covered} onOpenChange={(open) => { if (!open && !busy) setPendingFolder(undefined); }}>
           <DialogContent busy={busy} className="room-folder-dialog" showCloseButton={false}>
             <DialogTitle>打开项目</DialogTitle>
             <DialogDescription>请确认项目目录和要预览的产物。</DialogDescription>
-            <RoomFolderChoice folder={pendingFolder} blocked={busy} enter={(entry, config) => void add(entry, config)}
+            <RoomFolderChoice initial={folderMain} setInitial={setFolderMain}
+              manage={id => onSettings('cli-agents', id)} folder={pendingFolder} blocked={busy} enter={(entry, config) => void add(entry, config)}
               cancel={() => setPendingFolder(undefined)} cancelLabel="取消" />
           </DialogContent>
         </Dialog>

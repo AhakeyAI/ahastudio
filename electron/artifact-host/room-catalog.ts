@@ -1,6 +1,6 @@
 import { roomRecipientIssue } from '../agent-runtime/room-recipient.js';
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { statSync } from 'node:fs';
@@ -11,17 +11,24 @@ import { MODEL_TTL_MS, type CodexModelOption } from '../orchestration/codex-cata
 type Source = LocalCliId;
 type Entry = {
   models: CodexModelOption[]; at?: number; scopeKey?: string; problem?: string; partial?: boolean;
-  pending?: { done: Promise<void>; finish: () => void };
+  /** One receipt per discovery reader, consumed by its follow-up IPC even on a very fast return. */
+  freshFor?: Set<string>;
+  pending?: { done: Promise<void>; finish: () => void; abort: () => void; owners: Set<string> };
 };
 type Result = { models: CodexModelOption[]; partial?: boolean };
 export interface CatalogOrigin {
   programId: string;
   revision: number;
+  command?: string;
+  version?: string;
+  inputStamp?: string;
   authVersion?: number | null;
   contextId?: string;
   authProblem?: string;
   restriction?: string;
   authUnknown?: boolean;
+  authMethod?: string;
+  storedProvider?: boolean;
   launch: { file: string; args: string[] };
   env: Record<string, string>;
 }
@@ -30,7 +37,7 @@ const empty = (notice: string, available = true, programId?: string) => ({
   authVersion: null as number | null,
   models: [] as CodexModelOption[], suggestions: [], efforts: [], notice, available,
 });
-type CatalogView = ReturnType<typeof empty> & { scopeKey?: string; pending?: boolean; fetchedAt?: number; stale?: boolean };
+type CatalogView = ReturnType<typeof empty> & { loginRequired?: boolean; scopeKey?: string; withdrawalKey?: string; pending?: boolean; fetchedAt?: number; stale?: boolean };
 const login = '尚未登录，请在程序中自行登录后刷新。';
 const denied = '当前项目或程序已变化，请重新打开并刷新。';
 
@@ -50,16 +57,16 @@ export function geminiRows(output: string): CodexModelOption[] {
   return models;
 }
 
-// Listing and dispatch are independent capabilities. Do not run an unverified
-// CLI (even on an explicit refresh), or fall back to a similarly named driver.
+// Safe fallback until a verified version and launch plan have been bound.
 export const catalogRestrictions = {
-  antigravity: '仅工作台可用。agy models 启动时的隔离尚未验证，Gemini 暂不可选择或发送。',
-  kimi: '仅终端可用。Kimi 的目录会话尚未验证启动隔离与清理。',
-  qoder: '仅终端可用。尚未验证所选 Qoder CLI 的独立列模与工具隔离。',
-  qwen: '仅终端可用。尚未验证此版本的列模命令与扩展隔离。',
-  grok: '仅工作台可用。尚未验证 Grok 的启动隔离和只读保障。',
-  gemini: '仅终端可用。独立 Gemini CLI 未验证无会话列模，与 Antigravity 分开。',
-} as const;
+  antigravity: '尚未验证 agy 版本。', kimi: '尚未验证 Kimi 版本。',
+  qoder: '尚未验证所选 Qoder CLI 版本。', grok: '尚未验证 Grok 版本。',
+  dsh: '尚未验证 DeepSeek Harness 版本。', zcode: '尚未验证 ZCode 版本。',
+  qwen: '尚未验证 Qwen Code 版本。', gemini: '独立 Gemini CLI 尚未验证无会话列模或可完整销毁的临时会话。',
+};
+
+export class CatalogProblem extends Error {}
+export interface CatalogRequest { owner?: string; priority?: boolean; cancel?: boolean }
 
 function usableRows(result: Result, provider: Source) {
   const models: CodexModelOption[] = [];
@@ -82,29 +89,86 @@ function projectIdentity(cwd: string) {
 
 // Empty cwd denotes the pre-project scope only inside the catalog. No
 // subprocess inherits the desktop cwd or an unrelated project's contents.
-export async function inCatalogDirectory<T>(cwd: string, query: (directory: string) => Promise<T>) {
-  if (cwd) return query(cwd);
-  const directory = await mkdtemp(join(tmpdir(), 'aha-models-'));
+export async function inCatalogDirectory<T>(_cwd: string, query: (directory: string) => Promise<T>) {
+  // Project identity belongs only to the host cache. No project is ever a probe cwd.
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'aha-models-'));
   try { return await query(directory); }
-  finally { await rm(directory, { recursive: true, force: true }); }
+  finally { await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }); }
 }
 
-type Query = (cwd: string, origin: CatalogOrigin, provider: Source) => Promise<Result>;
+type Query = (cwd: string, origin: CatalogOrigin, provider: Source, signal: AbortSignal) => Promise<Result>;
 const valid = (entry: Entry, now: number) => entry.at !== undefined && !entry.problem && now - entry.at < MODEL_TTL_MS;
-const liveOnly = (id: Source) => id === 'claude' || id === 'opencode';
+const hasLiveCatalog = (id: Source) => id === 'claude' || id === 'opencode';
 
 export class RoomCatalog {
   private entries = new Map<string, Entry>();
+  private agyEpoch = randomUUID();
+  private active = 0;
+  private readonly queued: { start: () => void; priority: boolean }[] = [];
+  private readonly tasks = new Set<Promise<boolean>>();
+  private readonly readers = new Map<string, AbortController>();
+  private disposed = false;
   constructor(
     private readonly origin: (id: Source) => CatalogOrigin | undefined,
     private readonly codex: Query,
     private readonly now = Date.now,
     private readonly other?: Query,
-    private readonly changed?: () => void,
+    private readonly changed?: (withdrawnAgy?: string) => void,
+    private readonly limit: 2 | 3 = 3,
   ) {}
 
+  // Ownership is per mounted picker/source. Closing one viewer must not abort another viewer's flight.
+  cancel(owner: string) {
+    this.readers.get(owner)?.abort();
+    this.readers.delete(owner);
+    for (const entry of this.entries.values()) {
+      entry.freshFor?.delete(owner);
+      const pending = entry.pending;
+      if (pending?.owners.delete(owner) && !pending.owners.size) pending.abort();
+    }
+  }
+
+  invalidate(provider: Source) {
+    if (provider === 'antigravity') this.agyEpoch = randomUUID();
+    for (const [key, entry] of this.entries) {
+      if (JSON.parse(key)[0] !== provider) continue;
+      entry.pending?.abort();
+      this.entries.delete(key);
+    }
+  }
+
+  async dispose() {
+    this.disposed = true;
+    for (const entry of this.entries.values()) entry.pending?.abort();
+    for (const reader of this.readers.values()) reader.abort();
+    this.readers.clear();
+    await Promise.allSettled([...this.tasks]);
+  }
+
+  private acquire(signal: AbortSignal, priority: boolean) {
+    if (this.active < this.limit) {
+      this.active++;
+      return;
+    }
+    return new Promise<boolean>(resolve => {
+      const job = { priority, start: () => {
+        signal.removeEventListener('abort', cancel);
+        this.active++;
+        resolve(true);
+      } };
+      const cancel = () => {
+        const index = this.queued.indexOf(job);
+        if (index >= 0) this.queued.splice(index, 1);
+        resolve(false);
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      const index = priority ? this.queued.findIndex(q => !q.priority) : -1;
+      this.queued.splice(index < 0 ? this.queued.length : index, 0, job);
+    });
+  }
+
   private key(provider: Source, cwd: string, origin: CatalogOrigin) {
-    return JSON.stringify([provider, projectIdentity(cwd), origin.programId, origin.revision, origin.contextId, origin.authVersion]);
+    return JSON.stringify([provider, projectIdentity(cwd), origin.programId, origin.revision, origin.contextId, origin.authVersion, origin.inputStamp, origin.version]);
   }
 
   // Opaque outside the main process. A live driver's metadata is reusable only
@@ -113,6 +177,12 @@ export class RoomCatalog {
     const origin = this.origin(provider);
     if (!origin || origin.authProblem || origin.restriction || origin.authVersion === -1) return;
     try { return this.key(provider, cwd, origin); } catch { return; }
+  }
+
+  // Only explicit sign-out is sticky. Timeouts and other probe failures remain retryable.
+  agySignedOut(cwd: string) {
+    const key = this.identity('antigravity', cwd);
+    return !!key && this.entries.get(key)?.problem === login;
   }
 
   evidence(cwd: string, provider: Source) {
@@ -143,7 +213,7 @@ export class RoomCatalog {
   // A validated room handshake can contribute scoped capabilities without
   // sending a probe, even after its short-lived driver has been retired.
   observe(provider: Source, cwd: string, key: string, rows: CodexModelOption[]) {
-    if (!(liveOnly(provider) || provider === 'pi') || !cwd || key !== this.identity(provider, cwd)) return;
+    if (!(hasLiveCatalog(provider) || provider === 'pi') || !cwd || key !== this.identity(provider, cwd)) return;
     if (this.entries.get(key)?.pending) return;
     const result = usableRows({ models: rows }, provider);
     if (!result.models.length) return;
@@ -156,7 +226,7 @@ export class RoomCatalog {
     this.entries.set(key, entry);
     if (this.entries.size > 64) {
       const oldest = this.entries.keys().next().value!;
-      this.entries.get(oldest)?.pending?.finish();
+      this.entries.get(oldest)?.pending?.abort();
       this.entries.delete(oldest);
     }
     if (this.changed && !entry.pending) this.expire(key, entry);
@@ -168,74 +238,114 @@ export class RoomCatalog {
     }, MODEL_TTL_MS + 5).unref();
   }
 
-  async read(provider: Source, resolve: () => Promise<string>, refresh = false, waitForRefresh = false, discover = false, completed?: Entry): Promise<CatalogView> {
+  async read(provider: Source, resolve: () => Promise<string>, refresh = false, waitForRefresh = false, discover = false, request: CatalogRequest = {}, completed?: Entry): Promise<CatalogView> {
     const name = LOCAL_TOOLS[provider].label;
+    const { owner } = request;
+    if (owner && request.cancel) { this.cancel(owner); return empty(denied, false); }
+    const reader = owner ? new AbortController() : undefined;
+    if (reader && owner) this.readers.set(owner, reader);
     try {
       const cwd = await resolve();
+      if (reader?.signal.aborted || this.disposed) return empty(denied, false);
       const origin = this.origin(provider);
       if (!origin) return empty(name + ' 未安装、已停用或尚未通过程序检查。', false);
       const { programId, authVersion, authProblem, restriction } = origin;
-      const unavailable = (reason: string) => ({ ...empty(name + ' · ' + reason, false, programId), authVersion: authVersion ?? null });
+      const limited = provider === 'antigravity' ? ' · 仅可查看模型，讨论室直聊待下批解锁' :
+        hasLiveCatalog(provider) || provider === 'pi' || provider === 'codex' ? '' : ' · 仅可查看，暂不可设为讨论室默认。';
+      const unavailable = (reason: string) => ({ ...empty(name + ' · ' + reason + limited, false, programId), authVersion: authVersion ?? null });
       if (authVersion === -1) return unavailable('正在核对登录状态，请稍后重试。');
-      if (authProblem) return unavailable(authProblem);
+      if (authProblem) return { ...unavailable(authProblem), loginRequired: true };
       const key = this.key(provider, cwd, origin);
+      // scopeKey identifies one successful result. All its siblings in the
+      // same project/program/login generation must withdraw together, even
+      // after a refresh or cache eviction. Never expose the host key itself.
+      const withdrawalKey = provider === 'antigravity'
+        ? createHmac('sha256', this.agyEpoch).update(key).digest('hex') : undefined;
       const old = this.entries.get(key);
-      if (restriction) return { ...unavailable(restriction), ...(old?.at !== undefined ? {
-        models: old.models, stale: true, fetchedAt: old.at, notice: name + ' · 上次缓存，仅供参考。' + restriction,
-      } : {}) };
+      if (restriction) return unavailable(restriction);
+      if (old?.pending && (discover || waitForRefresh)) old.pending.owners.add(owner ?? 'host');
       if (waitForRefresh && old?.pending) {
         await old.pending.done;
+        if (owner) old.freshFor?.delete(owner);
         // Re-resolve after the wait. Never hand the caller a detached entry.
-        return this.read(provider, resolve, false, false, false, old);
+        return this.read(provider, resolve, false, false, false, {}, old);
       }
       let entry = old ?? { models: [] };
-      let fresh = false;
-      if ((refresh && !(discover && old?.pending)) || (discover && !old?.pending && (!old || !valid(old, this.now())))) {
-        old?.pending?.finish();
+      let fresh = !!(waitForRefresh && owner && entry.freshFor?.delete(owner));
+      const signedOut = provider === 'antigravity' && old?.problem === login;
+      if (!signedOut && (refresh || (discover && !old?.pending && (!old || !valid(old, this.now()))))) {
+        old?.pending?.abort();
         let finish!: () => void;
         const done = new Promise<void>(resolve => { finish = resolve; });
-        const pending = { done, finish };
-        entry = { ...entry, pending };
+        const controller = new AbortController();
+        const { signal } = controller;
+        const pending = { done, finish, owners: new Set([owner ?? 'host']), abort: () => {
+          controller.abort();
+          if (this.entries.get(key) === entry) this.entries.delete(key);
+          finish();
+        } };
+        entry = { ...entry, pending, freshFor: undefined };
         this.remember(key, entry);
         this.changed?.();
         const run = async () => {
+          let withdrawnAgy: string | undefined;
+          let acquired = false;
+          let deadline: ReturnType<typeof setTimeout> | undefined;
           try {
+            const queued = this.acquire(signal, !!request.priority || refresh);
+            acquired = queued ? await queued : true;
+            if (signal.aborted || !acquired) return false;
+            if (queued && (this.entries.get(key) !== entry || key !== this.identity(provider, await resolve()) || signal.aborted)) {
+              pending.abort();
+              return false;
+            }
+            deadline = setTimeout(() => controller.abort(), 20_000);
+            deadline.unref();
             let result: Result | undefined;
             let problem: string | undefined;
             try {
               const query = provider === 'codex' ? this.codex : this.other;
               if (!query) throw Error('unsupported');
-              result = usableRows(await query(cwd, origin, provider), provider);
+              result = usableRows(await query(cwd, origin, provider, signal), provider);
+              if (signal.aborted) throw Error('timeout');
             } catch (e) {
               const message = e instanceof Error ? e.message : '';
-              problem = message === login ? login : /timeout|timed out|超时/i.test(message) ? '目录获取失败（超时），请重试。' : '目录获取失败，请重试。';
+              result = undefined;
+              problem = signal.aborted ? '目录获取失败（超时），请重试。' : e instanceof CatalogProblem ? message : message === login ? login : /timeout|timed out|超时/i.test(message) ? '目录获取失败（超时），请重试。' : '目录获取失败，请重试。';
             }
             if (key !== this.identity(provider, await resolve()) || this.entries.get(key) !== entry) {
               if (this.entries.get(key) === entry) this.entries.delete(key);
               return false;
             }
             if (result?.models.length) {
+              pending.owners.delete('host');
+              entry.freshFor = pending.owners;
               Object.assign(entry, result, { at: this.now(), problem: undefined, scopeKey: randomUUID() });
               this.expire(key, entry);
             } else {
-              entry.problem = problem ?? (liveOnly(provider) ? (cwd ? '本项目没有可同步目录的活动会话。' : '无可同步的同源活动会话。') :
-                provider === 'antigravity' ? '本次目录没有可识别的 Gemini。' : '未返回模型。');
-              if (provider === 'antigravity' || problem === login) {
-                entry.models = [];
-                entry.at = undefined;
-              }
+              entry.problem = problem ?? (provider === 'antigravity' ? '本次目录没有可识别的 Gemini。' : '未返回模型。');
+              if (problem === login) withdrawnAgy = withdrawalKey;
+              entry.models = [];
+              entry.scopeKey = undefined;
             }
             return true;
           } catch {
             if (this.entries.get(key) === entry) this.entries.delete(key);
             return false;
           } finally {
+            clearTimeout(deadline);
+            if (acquired) {
+              this.active--;
+              this.queued.shift()?.start();
+            }
             delete entry.pending;
             finish();
-            this.changed?.();
+            this.changed?.(withdrawnAgy);
           }
         };
         const task = run();
+        this.tasks.add(task);
+        void task.then(() => this.tasks.delete(task));
         // Opening a picker renders the existing snapshot immediately. Only an
         // explicit force request waits here; passive waiters share the generation.
         if (refresh) {
@@ -245,14 +355,16 @@ export class RoomCatalog {
       }
       const expired = entry.at !== undefined && this.now() - entry.at >= MODEL_TTL_MS;
       const status = entry.pending ? (entry.at === undefined ? '正在查询…' : '正在刷新…上次缓存') :
-        entry.at === undefined ? entry.problem || '尚无可信目录，请打开选择器查询。' :
-        fresh || (completed === entry && !entry.problem && !expired) ? '本次返回' :
-          (entry.problem ?? '') + (expired ? '缓存已过期，请刷新。' : '上次缓存');
-      const notice = name + ' · ' + status + (entry.partial ? '（仅列出部分结果）' : '') +
-        (origin.authUnknown ? ' · 登录状态未知' : '') +
-        (liveOnly(provider) || provider === 'pi' ? ' · ' + roomRecipientIssue(provider) : '');
-      return { ...empty(notice, true, programId), authVersion: authVersion ?? null, models: entry.models,
-        scopeKey: entry.scopeKey, pending: !!entry.pending, fetchedAt: entry.at, stale: expired || !!entry.problem || !!entry.pending };
+        entry.problem || (entry.at === undefined ? '尚无可信目录，请打开选择器查询。' :
+          expired ? '缓存已过期，请刷新。' : fresh || completed === entry ? '本次返回' : '上次缓存');
+      const confirmed = (provider === 'codex' || provider === 'antigravity') && !entry.pending && valid(entry, this.now()) && entry.models.length;
+      const notice = name + ' · ' + status + (entry.partial && !entry.problem ? '（仅列出部分结果）' : '') +
+        (origin.authUnknown && !confirmed && !entry.problem ? ' · 登录状态未知' : '') +
+        (entry.problem ? '' : hasLiveCatalog(provider) || provider === 'pi' ? ' · 仅供预选，暂不可直聊。' + roomRecipientIssue(provider) : limited);
+      return { ...empty(notice, true, programId), authVersion: authVersion ?? null, models: expired || entry.pending || entry.problem ? [] : entry.models,
+        ...(entry.problem === login ? { loginRequired: true } : {}),
+        withdrawalKey, scopeKey: entry.scopeKey, pending: !!entry.pending, fetchedAt: entry.at, stale: expired || !!entry.problem || !!entry.pending };
     } catch { return empty(denied, false); }
+    finally { if (owner && this.readers.get(owner) === reader) this.readers.delete(owner); }
   }
 }

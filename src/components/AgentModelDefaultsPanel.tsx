@@ -7,7 +7,8 @@ import { AgentModelDialog, AgentModelRows } from './AgentModelEditor';
 import { Button } from './ui';
 
 /** Global model defaults of the three roles, for Workstreams without their own choice. */
-export function AgentModelDefaultsPanel({ settings, onSave }: {
+export function AgentModelDefaultsPanel({ settings, onSave, manage }: {
+  manage: (id?: string) => void;
   settings: OrchestrationSettings;
   onSave: (patch: OrchestrationSettingsPatch) => Promise<boolean>;
 }) {
@@ -24,7 +25,7 @@ export function AgentModelDefaultsPanel({ settings, onSave }: {
           <Button variant="outline" size="sm" onClick={() => setEditing('coordinator')}>编辑</Button>
         </div>
         <p>协调者、Task agent 和 Swarm 成员默认使用的 CLI、模型和思考等级。每个 Workstream 可以在右侧「设置」标签里单独修改，只影响它自己。</p>
-        <InitialMain key={JSON.stringify(models.coordinator)} scope={{ onboarding: true }} defaultPick
+        <InitialMain manage={manage} key={JSON.stringify(models.coordinator)} scope={{ onboarding: true }} defaultPick
           change={async ({ modelConfig: pick }) => {
             if (pick?.mode !== 'custom') return false;
             const coordinator = { cliId: pick.cliId, model: pick.model ?? null, effort: pick.effort ?? null, mode: 'fixed' as const };

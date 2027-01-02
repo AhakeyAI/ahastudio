@@ -99,7 +99,8 @@ export type ProductChoice = {
   project: Workstream; room?: DiscussionRoom; files?: ArtifactOpen[];
   shared?: { input: ArtifactOpen; matches: DiscussionRoom[] };
 };
-export function ProductDialog({ choice, busy, cancel, choose, enter }: {
+export function ProductDialog({ choice, busy, cancel, choose, enter, manage }: {
+  manage: (id?: string) => void;
   choice: ProductChoice; busy: boolean; cancel: () => void;
   choose: (file?: ArtifactOpen, sharedWith?: string[], initialMain?: RoomMemberConfig) => void; enter: (r: DiscussionRoom) => void;
 }) {
@@ -112,7 +113,7 @@ export function ProductDialog({ choice, busy, cancel, choose, enter }: {
       <DialogDescription>{shared
         ? shared.input.entry + ' · 另开一室将共用同一份文件，不会创建副本。各室分别保存讨论和页签。'
         : '选定后，主产物将固定在本室。要讨论其他产物，请从左侧切换或新建讨论室。'}</DialogDescription>
-      {!room && !shared && <InitialMain key={choice.project.id} scope={{ workstreamId: choice.project.id }} value={initial} change={setInitial} />}
+      {!room && !shared && <InitialMain manage={id => { cancel(); manage(id); }} key={choice.project.id} scope={{ workstreamId: choice.project.id }} value={initial} change={setInitial} />}
       <div className="discussion-products">
         {shared ? shared.matches.map(r => <Button key={r.id} disabled={busy} variant="outline" onClick={() => enter(r)}>
           <span>{r.title}</span>进入原室

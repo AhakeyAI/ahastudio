@@ -651,8 +651,8 @@ export interface AgentSessionsApi {
   /** Which CLIs each role of the model settings may use. */
   harnesses?: () => AgentSessionResult<{ harnesses: AgentHarness[] }>;
   /** A CLI's models without opening a conversation. */
-  onRoomCatalogInvalidated?: (cb: () => void) => () => void;
-  providerModels?: (opts: { provider: CatalogSource; discover?: boolean; refresh?: boolean; scope?: ModelCatalogScope; waitForRefresh?: boolean }) => AgentSessionResult<ProviderModels>;
+  onRoomCatalogInvalidated?: (cb: (id?: CatalogSource, reason?: 'launch-path' | { checksRevision: number }, withdrawn?: string) => void) => () => void;
+  providerModels?: (opts: { provider: CatalogSource; owner?: string; priority?: boolean; cancel?: boolean; discover?: boolean; refresh?: boolean; scope?: ModelCatalogScope; waitForRefresh?: boolean }) => AgentSessionResult<ProviderModels>;
   /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
   handoff?: (opts: { id: string }) => AgentSessionResult<{ ptyId: string; cliId: AgentDriverId; cwd: string }>;
   /** Takes a handed-off session back once its terminal has exited. */
@@ -672,7 +672,7 @@ export interface AgentSessionsApi {
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
   /** Codex's catalog, or with `id` the models that session's driver offered. */
-  models: (opts?: { id?: string }) => AgentSessionResult<{ models: CodexModelOption[] }>;
+  models: (opts?: { id?: string; owner?: string; cancel?: boolean }) => AgentSessionResult<{ models: CodexModelOption[] }>;
   rateLimits?: () => AgentSessionResult<{ limits: CodexRateLimits }>;
   skills: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ skills: CodexSkillOption[] }>;
   setSkillEnabled: (opts: { id: string; path: string; enabled: boolean }) => AgentSessionResult;
@@ -1089,7 +1089,7 @@ export interface VibeMeetApi {
     reset: (id: string) => Promise<LocalToolsResult>;
     onChanged: (cb: (tools: LocalToolSummary[]) => void) => () => void;
     meta?: () => Promise<({ ok: true } & LocalToolsMeta) | LocalToolsFail>;
-    checks?: (opts?: { ids?: string[]; kinds?: ('version' | 'auth')[]; force?: boolean; manual?: boolean }) => Promise<{ ok: true; checks: LocalToolChecks[]; revision?: number } | LocalToolsFail>;
+    checks?: (opts?: { ids?: string[]; kinds?: ('version' | 'auth')[]; force?: boolean; manual?: boolean; pickerScope?: ModelCatalogScope }) => Promise<{ ok: true; agySignedOut?: boolean; checks: LocalToolChecks[]; revision?: number } | LocalToolsFail>;
     environment?: (opts?: { refresh?: boolean }) => Promise<{ ok: true; environment: EnvironmentItem[]; revision?: number } | LocalToolsFail>;
     updates?: () => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
     checkUpdates?: (opts?: { ids?: string[]; force?: boolean }) => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
@@ -1629,9 +1629,12 @@ export interface AgentHarness {
   readOnly: boolean;
 }
 
-export type CatalogSource = AgentDriverId | 'qoder' | 'kimi' | 'gemini' | 'qwen';
+export type CatalogSource = AgentDriverId | 'qoder' | 'kimi' | 'gemini' | 'qwen' | 'dsh' | 'zcode';
 export type ModelCatalogScope = { onboarding: true } | { instanceId: string } | { workstreamId: string } | { pickedFolder: string };
 export interface ProviderModels {
+  loginRequired?: boolean;
+  /** Shared by all displayed results of the same revocable catalog generation. */
+  withdrawalKey?: string;
   scopeKey?: string;
   programId?: string;
   authVersion?: number | null;

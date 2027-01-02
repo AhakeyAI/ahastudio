@@ -42,16 +42,16 @@ export function projectFilter(platform: NodeJS.Platform, roots: readonly string[
       const rel = path.relative(root, normalized);
       if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) return true;
     }
-    return /(?:^|[\\/])node_modules[\\/]\.bin(?:[\\/]|$)/i.test(file);
+    return /(?:^|[\\/])node_modules[\\/]\.bin(?:[\\/]|$)/i.test(normalized);
   }
   return (file: string) => {
     if (!path.isAbsolute(file) || (platform === 'win32' && !/^[A-Z]:[\\/]/i.test(file)) || inside(file)) return false;
     const target = real(file);
-    if (inside(target)) return false;
+    if (inside(target) || (key(target) !== key(home) && existsSync(path.join(target, '.git')))) return false;
     // A PATH entry may point into a checkout that has not been opened in this Profile.
     for (const start of new Set([file, target])) {
       let parent = path.dirname(start);
-      for (let n = 0; n < 8 && parent !== path.dirname(parent) && key(parent) !== key(home); n++) {
+      while (parent !== path.dirname(parent) && key(parent) !== key(home)) {
         if (parent === '/opt/homebrew' || parent === '/usr/local') break;
         if (existsSync(path.join(parent, '.git'))) return false;
         parent = path.dirname(parent);

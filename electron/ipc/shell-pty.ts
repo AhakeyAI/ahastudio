@@ -208,6 +208,8 @@ async function safeStatLocalPath(resolvedPath: string): Promise<{ isDirectory: b
 
 /** Permission flags (then the person's custom arguments) for a CLI pane the person opens. */
 export function terminalPermissionLaunchArgs(cliId: OrchestrationCliId, settings = getAgentPermissions()) {
+  // These terminal-only programs have no verified permission flag recipe.
+  if (cliId === 'dsh' || cliId === 'zcode') return { args: [], notice: null };
   return planTerminalPermissionLaunch({
     agent: cliId, settings, platform: process.platform,
     isRoot: typeof process.getuid === 'function' && process.getuid() === 0, env: [process.env],

@@ -7,6 +7,7 @@ import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import { EffortSlider } from '../agent-session/ComposerModelPicker';
 import { effortLabel } from '../../lib/composer-tokens';
 import { useProviderModels } from '../../hooks/useProviderModels';
+import { localToolsStore } from '../../lib/local-tools-store';
 import { launcherPrefs } from '../../lib/launcher-catalog';
 import { stageOverlayCoordinator } from '../../lib/artifacts/stage-overlay-coordinator';
 import { readOnlyNotice } from './RoomModelSettings';
@@ -17,6 +18,7 @@ import './room-config.css';
 const names = {
   codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude Code', opencode: 'OpenCode',
   kimi: 'Kimi', qoder: 'Qoder CLI', qwen: 'Qwen Code', pi: 'Pi', grok: 'Grok', gemini: 'Gemini CLI',
+  dsh: 'DeepSeek Harness', zcode: 'ZCode',
 } satisfies Record<CatalogSource, string>;
 const engines = Object.keys(names) as CatalogSource[];
 const canRun = (id: CatalogSource): id is RoomProvider =>
@@ -24,6 +26,8 @@ const canRun = (id: CatalogSource): id is RoomProvider =>
 const labels = { ask: '请求批准', auto: '替我批准', 'full-access': '完全访问' };
 const shields = { ask: ShieldQuestion, auto: Shield, 'full-access': ShieldAlert };
 type Props = {
+  manage: (id?: string) => void;
+  issue?: string | null;
   scope: ModelCatalogScope;
   triggerRef?: React.Ref<HTMLButtonElement>;
   defaultPick?: boolean;
@@ -125,6 +129,27 @@ function PermissionMenu({ tier, choose, disabled, lock, pi, unconfirmed, detail,
   </Dropdown.Root>;
 }
 
+// Local evidence is only for display. It cannot authorize a room turn.
+function usePickerTools(scope: ModelCatalogScope, demo?: boolean) {
+  const state = useSyncExternalStore(localToolsStore.subscribe, localToolsStore.getSnapshot);
+  const key = JSON.stringify(scope);
+  const [gate, setGate] = useState<{ key: string; ready: boolean; deniedAgy?: string }>();
+  useEffect(() => {
+    if (demo) return;
+    let mounted = true;
+    void localToolsStore.checkClis(['codex', 'claude', 'opencode'], scope).then(result => {
+      if (mounted) setGate({ key, ready: result.ok, deniedAgy: result.deniedAgy });
+    });
+    return () => { mounted = false; };
+  }, [demo, key]);
+  const tools = new Map(state.tools.map(tool => [tool.id, tool]));
+  const login = (id: CatalogSource) => {
+    const check = state.checks[id];
+    return check?.programId === tools.get(id)?.programId ? check?.auth : undefined;
+  };
+  return { tools, ready: gate?.key === key ? gate.ready : undefined, deniedAgy: gate?.deniedAgy, login, terminals: state.terminals, manual: state.manualTerminals };
+}
+
 function ConfigEditor(props: Props & { close: () => void }) {
   const { model: current, busy, demo, close, initial, scope } = props;
   useLayoutEffect(() => stageOverlayCoordinator.acquireHide('room-config'), []);
@@ -142,19 +167,63 @@ function ConfigEditor(props: Props & { close: () => void }) {
   const [saving, setSaving] = useState(false);
   const [error, fail] = useState('');
   const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
-  const active = (id: CatalogSource) => canRun(id) && !demo && current.drivers.some(d => d.id === id && d.installed) &&
-    !prefs.disabledClis.includes(id);
-  const enabled = (id: CatalogSource) => !demo && !prefs.disabledClis.includes(id) ? id : null;
+  const { tools, ready, deniedAgy, login, terminals, manual } = usePickerTools(scope, demo);
   const [priority] = useState<CatalogSource>(current.blockedSource ?? current.provider);
-  const catalogs = {
-    codex: useProviderModels(enabled('codex'), scope, priority === 'codex'), claude: useProviderModels(enabled('claude'), scope, priority === 'claude'),
-    pi: useProviderModels(enabled('pi'), scope, priority === 'pi'), opencode: useProviderModels(enabled('opencode'), scope, priority === 'opencode'),
-    antigravity: useProviderModels(enabled('antigravity'), scope, priority === 'antigravity'), kimi: useProviderModels(enabled('kimi'), scope, priority === 'kimi'),
-    qoder: useProviderModels(enabled('qoder'), scope, priority === 'qoder'), qwen: useProviderModels(enabled('qwen'), scope, priority === 'qwen'),
-    grok: useProviderModels(enabled('grok'), scope, priority === 'grok'), gemini: useProviderModels(enabled('gemini'), scope, priority === 'gemini'),
+  const [rejected, reject] = useState<Partial<Record<CatalogSource, { key: string; reason: string }>>>({});
+  const identity = (id: CatalogSource) => JSON.stringify([tools.get(id)?.programId, login(id)?.checkedAt]);
+  const failure = (id: CatalogSource) => rejected[id]?.key === identity(id) ? rejected[id]?.reason : undefined;
+  const enabled = (id: CatalogSource) => {
+    if (!ready || demo || failure(id) || !tools.get(id)?.path || prefs.disabledClis.includes(id) || terminals[id]) return false;
+    const auth = login(id);
+    if (auth?.phase === 'checking') return false;
+    const state = auth?.phase === 'done' ? auth.finding?.state : undefined;
+    if (state === 'expired' || state === 'signed-out') return false;
+    if (id === 'antigravity') return deniedAgy !== identity(id) && (state === 'signed-in' || (!state && !manual[id]));
+    return state === 'signed-in' || state === 'other-auth' || current.drivers.some(d => d.id === id && d.connected);
   };
+  // Keep hook order fixed. A hidden source owns no reader or catalog IPC.
+  function useCatalog(id: CatalogSource) {
+    return useProviderModels(enabled(id) ? id : null, scope, priority === id, login(id)?.checkedAt, tools.get(id)?.programId);
+  }
+  const catalogs = {
+    codex: useCatalog('codex'), claude: useCatalog('claude'), pi: useCatalog('pi'), opencode: useCatalog('opencode'),
+    antigravity: useCatalog('antigravity'), kimi: useCatalog('kimi'), qoder: useCatalog('qoder'), qwen: useCatalog('qwen'),
+    dsh: useCatalog('dsh'), zcode: useCatalog('zcode'), grok: useCatalog('grok'), gemini: useCatalog('gemini'),
+  };
+  const agy = catalogs.antigravity;
+  // A failed probe releases this reader. Only new login/program evidence
+  // or a new explicit opening can retry in the same scope.
+  useEffect(() => {
+    for (const id of engines) {
+      const data = catalogs[id];
+      if (!data || data.refreshing || failure(id)) continue;
+      if (data.loginRequired || (id === 'antigravity' && data.available && !data.models.length && data.stale)) {
+        const key = identity(id);
+        reject(prev => ({ ...prev, [id]: { key, reason: data.notice || '无法确认登录状态' } }));
+      }
+    }
+  });
+  const ordered = engines.filter(id => demo ? id === 'codex' :
+    enabled(id) && !catalogs[id]?.loginRequired && (id !== 'antigravity' || !!(agy?.models.length && !agy.stale)));
+  const checking = !demo && (ready === undefined || engines.some(id => !prefs.disabledClis.includes(id) &&
+    (tools.get(id)?.problem === 'checking' || login(id)?.phase === 'checking')) ||
+    (enabled('antigravity') && (!agy || agy.refreshing || agy.authVersion === -1)));
+  const active = (id: CatalogSource) => canRun(id) && !demo && ordered.includes(id) && current.drivers.some(d => d.id === id && d.installed);
   const viewing = preview ?? provider;
-  const options = catalogs[viewing];
+  const visible = ordered.includes(viewing);
+  const tool = tools.get(viewing);
+  const options = visible ? catalogs[viewing] : null;
+  const notice = options?.notice;
+  const original = current.blockedSource ?? current.provider;
+  const originalAuth = login(original);
+  const missing = !ordered.includes(original) && !checking;
+  const originalProblem = !demo && !current.checking && (current.error ||
+    ((current.disabled || prefs.disabledClis.includes(original)) && '已停用') ||
+    failure(original) || (missing && (tools.get(original)?.problemText ||
+      (originalAuth?.finding?.state !== 'signed-in' && originalAuth?.finding?.detail) || '登录未确认或目录不可用')) ||
+    (catalogs[original]?.loginRequired && '登录已失效') ||
+    (props.issue && !/正在核对|正在检测/.test(props.issue) && props.issue));
+  function manage(id?: string) { close(); props.manage(id); }
   const query = search.trim().toLowerCase();
   const rows = (id: typeof engines[number]) => {
     const catalog = catalogs[id];
@@ -166,7 +235,7 @@ function ConfigEditor(props: Props & { close: () => void }) {
     })) : [];
     return list.filter(m => [names[id], id, m.id, m.label, m.key].some(v => v.toLowerCase().includes(query)));
   };
-  const listed: readonly (typeof engines[number])[] = query ? engines : [viewing];
+  const listed: readonly (typeof engines[number])[] = query ? ordered : visible ? [viewing] : [];
   const match = options?.stale || (options?.refreshing && !model) ? undefined : options?.models.find(m => model ? m.model === model : m.isDefault);
   const levels = match ? match.efforts : (options?.efforts ?? []).map(value => ({ value, description: '' }));
   const lock = preview ? names[preview] + ' 暂不可用' : restriction(props, provider);
@@ -198,33 +267,42 @@ function ConfigEditor(props: Props & { close: () => void }) {
   }
   const blocked = !!(busy || demo || saving);
   return <>
+    {originalProblem && <div className="rc-problem" role="alert">{!String(originalProblem).includes(names[original]) && names[original] + ' · '}{originalProblem}
+      <button type="button" onClick={() => manage(original)}>去设置重新登录</button></div>}
     {!props.defaultPick && <PermissionMenu close={close} tier={actual} choose={choose} disabled={blocked} lock={lock} pi={provider === 'pi'}
       unconfirmed={!chosen && provider === current.provider && props.confirmed === false}
       detail={busy ? '回复结束后可切换' : actual !== tier ? '上轮实际为' + labels[actual] + '，偏好为' + labels[tier] : ''} />}
+    {checking && <small className="rc-checking">正在核对引擎连接…</small>}
+    {!ordered.length ? !checking && <div className="rc-empty">
+      <strong>暂无已连接的引擎</strong>
+      <span>登录或检查本机引擎后，即可在这里选择模型。</span>
+      <button type="button" onClick={() => manage()}>前往设置登录引擎</button>
+    </div> : <>
     <div className="rc-search"><Search size={15} /><input value={search} placeholder="搜索所有模型和智能体..."
       onChange={event => filter(event.target.value)} />
       <button type="button" title={'刷新 ' + names[viewing] + ' 模型列表'} aria-label="刷新模型列表"
         aria-busy={!!options?.refreshing} disabled={!options || options.available === false || options.refreshing} onClick={() => void options?.reload()}>
         <RefreshCw size={15} /></button></div>
-    {options?.notice && <small role="status">{options.notice}{viewing === 'codex' && '（查询可能联网）'}</small>}
+    {notice && <small role="status">{notice}{viewing === 'codex' && !tool?.problem && '（查询可能联网）'}</small>}
     <div className="rc-browser">
-      <div className="rc-engines">{engines.map(id => {
-        const unavailable = !enabled(id);
+      <div className="rc-engines">{ordered.map(id => {
         const data = catalogs[id];
         return <button type="button" key={id} data-engine={id}
-          aria-pressed={id === viewing} disabled={blocked || unavailable} onClick={() => {
+          aria-pressed={id === viewing} disabled={blocked} onClick={() => {
             if (!canRun(id) || !active(id)) { browse(id); filter(''); }
             else if (id === provider) { browse(undefined); filter(''); }
             else select(id);
           }}>
           <TerminalProfileIcon id={id} size={17} /><span>{names[id]}
-            <small>{unavailable ? demo ? '演示房锁定' : '已停用' : !data || data.refreshing ? '查询中…' :
-              !data.available ? '受限' : data.stale ? '待核对' : data.models.length ? data.models.length + ' 个模型' : '暂无目录'}</small>
+            <small>{demo ? '演示房锁定' :
+              !data || data.refreshing ? '查询中…' : !data.available || data.loginRequired ? '受限' :
+              data.stale ? '待核对' : data.models.length ? data.models.length + ' 个模型' : '暂无目录'}</small>
           </span>
         </button>;
       })}</div>
       <div className="rc-models">
-        {!query && !preview && <button type="button" disabled={blocked} onClick={() => select(provider)}>引擎默认{!model && <Check size={14} />}</button>}
+        {!query && !visible && <small>请从左侧选择已连接的引擎。原配置已保留。</small>}
+        {!query && !preview && visible && <button type="button" disabled={blocked} onClick={() => select(provider)}>引擎默认{!model && <Check size={14} />}</button>}
         {listed.flatMap(id => rows(id).map(m => <button key={id + ':' + m.id} type="button"
           disabled={blocked || !active(id) || catalogs[id]?.stale || catalogs[id]?.refreshing} title={m.id}
           onClick={() => { if (canRun(id)) select(id, m.id); }}>
@@ -236,7 +314,7 @@ function ConfigEditor(props: Props & { close: () => void }) {
         {query && !listed.some(id => rows(id).length) && <small>暂无匹配，请核对来源和模型 ID。</small>}
       </div>
     </div>
-    {preview ? <small>{names[preview]} 当前不可选用，保留原配置。</small> : <>
+    {!visible ? null : preview ? <small>{names[preview]} 当前不可选用，保留原配置。</small> : <>
     {!match && (model || effort) && <small>保留输入，发送前须核对项目中的模型与档位。</small>}
     <input className="rc-id" aria-label="模型 ID" maxLength={128} value={model} disabled={blocked}
       placeholder={provider === 'pi' ? 'provider/model（留空使用默认模型）' : '输入模型 ID，留空使用引擎默认'}
@@ -250,14 +328,17 @@ function ConfigEditor(props: Props & { close: () => void }) {
     {issue && <small role="alert">{issue}</small>}
     </>}
     {!demo && <div className="rc-actions">
-      {!preview && !initial && <button type="button" disabled={blocked} onClick={() => void apply(true)}>跟随全局默认</button>}
+      {visible && !preview && !initial && <button type="button" disabled={blocked} onClick={() => void apply(true)}>跟随全局默认</button>}
       <button type="button" onClick={close}>取消</button>
       <button type="button" disabled={blocked || !!preview || !!changed || !active(provider)} onClick={() => void apply()}>应用</button>
     </div>}
+    </>}
+    {!demo && <div className="rc-manage"><button type="button" onClick={() => manage()}>管理引擎与登录 →</button></div>}
   </>;
 }
 
-export function InitialMain({ value, change, scope, defaultPick, busy }: {
+export function InitialMain({ value, change, scope, defaultPick, busy, manage }: {
+  manage: Props['manage'];
   scope: ModelCatalogScope;
   value?: RoomMemberConfig;
   change: (next: RoomMemberConfig) => void | Promise<boolean>;
@@ -293,7 +374,7 @@ export function InitialMain({ value, change, scope, defaultPick, busy }: {
   } : defaults.model);
   return <div className="rc-initial"><span>{defaultPick ? '讨论室默认模型' : '主 Agent 权限与模型'}
       <small>打开会查询缺失或过期的列表，可能联网</small></span>
-    {model && defaults ? <RoomComposerConfigPopover scope={scope} name="林夏" model={model} permission={value?.permission ?? 'auto'}
+    {model && defaults ? <RoomComposerConfigPopover manage={manage} scope={scope} name="林夏" model={model} permission={value?.permission ?? 'auto'}
       roomLock="" locked={defaults.locked} initial defaultPick={defaultPick} busy={busy}
       save={async config => (await change(config)) !== false} />
       : <small>{error ? '读取失败，将使用全局默认' : '正在读取默认设置…'}</small>}</div>;

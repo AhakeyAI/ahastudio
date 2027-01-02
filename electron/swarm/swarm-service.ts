@@ -115,7 +115,8 @@ export interface SwarmServiceDeps {
   /** Live process events of every member's turns, for the renderer's member session view. */
   onMemberTimeline?: (change: WorkerTimelineChange) => void;
   /** Models reported by a newly opened member driver, for populating provider model caches. */
-  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
+  modelInputStamp?: (cliId: string) => string | undefined;
+  onDriverModels?: (cliId: string, models: CodexModelOption[], launchStamp?: string) => void;
   /** Durable member history (runtime.db); without it member timelines live in memory only. */
   history?: DurableTimelines;
   /** The Workstream that owns a Swarm, recorded with its members' history (null: the default one). */
@@ -170,6 +171,7 @@ export interface AddMemberInput {
 }
 
 interface MemberRuntime {
+  modelStamp?: string;
   auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
   /** A host stop or a transport loss began; the slot frees only on the OS exit (`WriterFence`). */
   stopping: boolean;
@@ -1995,6 +1997,7 @@ export class SwarmService {
     const permission = this.driverPermission(session, member);
     const network = memberNetwork(session, member);
     let driver: AgentSessionDriver;
+    const modelStamp = this.deps.modelInputStamp?.(member.cliId);
     try {
       driver = this.deps.launchDriver({
         ...(resumeId ? { resumeSessionId: resumeId } : {}),
@@ -2008,7 +2011,7 @@ export class SwarmService {
       this.tokens.revoke(token);
       throw error;
     }
-    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0, stopping: false, lastActivity: this.now() };
+    rt = { driver, token, modelStamp, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0, stopping: false, lastActivity: this.now() };
     this.runtime.register(member.id, rt);
     return rt;
   }
@@ -2061,7 +2064,7 @@ export class SwarmService {
     }
     settleLaunch({ state: 'acked', externalRef: started.sessionId });
     const offeredModels = started.rt.driver.models?.() ?? [];
-    if (offeredModels.length > 0) this.deps.onDriverModels?.(member.cliId, offeredModels);
+    if (offeredModels.length > 0) this.deps.onDriverModels?.(member.cliId, offeredModels, started.rt.modelStamp);
     if (this.disposed || this.gitHeld.has(member.id) || this.store.getMember(member.id)?.state === 'killed') {
       if (this.runtime.isCurrent(member.id, started.rt)) await this.stopRuntime(member.id).catch(() => undefined);
       return null;

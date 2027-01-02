@@ -131,6 +131,12 @@ export function runProbe(command: ProbeCommand, options: ProbeOptions): Promise<
     };
     child.stdout?.on('data', collect(out, 'out'));
     child.stderr?.on('data', collect(err, 'err'));
+    if (platform !== 'win32' && child.pid && !options.spawnImpl) {
+      // Shell startup files can leave a background child holding our pipes on a normal exit.
+      child.once('exit', () => {
+        try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* group already gone */ }
+      });
+    }
     child.once('error', (error) => finish(null, (error as NodeJS.ErrnoException).code ?? error.message));
     child.once('close', (code) => finish(code, null));
   });

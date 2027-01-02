@@ -9,6 +9,7 @@ import { captureFailure } from '../artifact-host/room-microphone.js';
 import { z } from 'zod';
 import type { IpcContext } from './context.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
+import { settingsWindowSenderId } from './settings-window.js';
 import { verifyPickedFolder } from './dialog.js';
 import type { ArtifactViewHost } from '../artifact-host/artifact-view-host.js';
 import { sceneTarget } from '../artifacts/probe-guard.js';
@@ -61,9 +62,11 @@ export function registerArtifactsIpc(
   relocation:import('../artifact-host/room-relocate.js').RoomRelocate,
 ) {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  const settings = mainWindowSenderPolicy(settingsWindowSenderId);
   function handle<S extends z.ZodType>(channel: string, schema: S, run: (input: z.infer<S>) => unknown) {
     handleSecure(channel, {
-      authorize,
+      // The separate settings card also reads the default model. All room actions remain main-only.
+      authorize: channel === 'artifacts:room-defaults' ? event => authorize(event) === true || settings(event) === true : authorize,
       authorizeError: 'Sender is not the main window',
       schema,
       stateWrite: true,

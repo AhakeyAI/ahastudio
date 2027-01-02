@@ -229,7 +229,8 @@ test('Codex login follows only the effective environment and discards late statu
   assert.equal(runner.calls.length,0);
   const [info] = checks.request(['codex'],['auth']);
   const context = () => checks.codexRoomAuth(info.programId);
-  assert.deepEqual(runner.calls[0].options.env,{TEST_PROFILE:'earlier',HOME:root,PATH:'trusted',NO_COLOR:'1'});
+  assert.deepEqual(runner.calls[0].options.env,{TEST_PROFILE:'earlier',HOME:root,PATH:'trusted',NO_COLOR:'1',
+    MISE_OFFLINE:'1',MISE_AUTO_INSTALL:'0',AQUA_DISABLE_LAZY_INSTALL:'true',COREPACK_ENABLE_NETWORK:'0',NPM_CONFIG_OFFLINE:'true'});
   const first = context().generation;
   profile = 'effective';
   revision = 'r2';
@@ -258,6 +259,36 @@ test('Codex login follows only the effective environment and discards late statu
   await waitFor(()=>!checks.busy(),'new logout');
   assert.match(context().problem,/未确认/);
   assert.equal(checks.snapshot(['codex'])[0].version.phase,'done');
+});
+
+test('R05 Codex status merges pending readers and discards a response from a replaced source', async t => {
+  const root = await tempRoot(t, 'aha-codex-source-');
+  const tools = fakeSource({ codex: found('codex', await program(root, programName('codex'))) });
+  const runner = deferredRunner();
+  let stamp = 'original';
+  const checks = new ToolChecksService({
+    tools, run: runner.run, home: () => root,
+    codexAuth: { revision: () => undefined, env: () => ({}), statusStamp: () => stamp },
+  });
+  t.after(() => checks.dispose());
+  const request = () => checks.request(['codex'], ['auth'])[0].auth;
+  assert.equal(request().phase, 'checking');
+  assert.equal(request().phase, 'checking');
+  assert.equal(runner.calls.length, 1);
+  stamp = 'replaced';
+  runner.calls[0].resolve(result('Logged in using ChatGPT'));
+  await waitFor(() => !checks.busy(), 'superseded check');
+  const auth = checks.snapshot(['codex'])[0].auth;
+  assert.equal(auth.finding, null);
+  assert.equal(auth.checkedAt, null);
+  assert.equal(checks.sameCodexStatusSource(), false);
+  assert.equal(runner.calls.length, 1, 'no automatic restart');
+  request();
+  runner.calls[1].resolve(result('Logged in using ChatGPT'));
+  await waitFor(() => !checks.busy(), 'fresh check');
+  assert.equal(checks.sameCodexStatusSource(), true);
+  stamp = undefined;
+  assert.equal(checks.sameCodexStatusSource(), false);
 });
 
 test('checks: at most two at once, identical requests share a run, B1 results stay usable meanwhile', async (t) => {
@@ -824,4 +855,37 @@ test('ipc: new channels are person-only, strictly validated, and the renderer ne
   assert.equal(gone.ok, false);
   assert.match(gone.error, /已不存在/);
   assert.equal(terminals.length, before, 'a missing chosen program is never swapped for the one on PATH');
+});
+
+test('R02 Mac default login exports the effective home without copying other CLI variables',async t=>{
+  const requests=[];
+  const {call}=ipcFixture(t,{ platform:'darwin', codexAuth:{ revision:()=>undefined, env:()=>({TEST_PRIVATE:'SYNTHETIC_PRIVATE'}) },
+    openTerminal:req=>{requests.push(req);return {closed:null};} });
+  assert.equal((await call('open-terminal',{id:'codex',action:'login'})).ok,true);
+  const [request]=requests;
+  assert.equal(request.codexHome,process.env.CODEX_HOME??join(process.env.HOME||request.home,'.codex'));
+  assert.equal(request.env.CODEX_HOME,request.codexHome);
+  assert.equal(request.env.TEST_PRIVATE,undefined);
+});
+
+test('B08 agy login, switch, logout, terminal close and recheck revoke views without granting online checks',async t=>{
+  const invalidated=[];
+  let close;
+  const {call,runs}=ipcFixture(t,{ accountChanged:id=>invalidated.push(id),
+    openTerminal:()=>({closed:new Promise(resolve=>{close=resolve;})}) });
+  for(const action of ['login','switch-account','logout','open']){
+    const start=invalidated.length;
+    assert.equal((await call('open-terminal',{id:'antigravity',action,confirmed:true})).ok,true);
+    assert.equal(invalidated.length,start+1);
+    close();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(invalidated.length,start+2);
+  }
+  await call('checks',{ids:['antigravity'],kinds:['version','auth'],force:true});
+  assert.equal(invalidated.length,8,'a version rescan does not check the agy login');
+  assert.ok(invalidated.every(id=>id==='antigravity'));
+  assert.equal(runs.filter(r=>r.args.includes('--status')).length,0);
+  await call('checks',{ids:['antigravity'],kinds:['auth'],force:true,manual:true});
+  assert.equal(invalidated.length,9);
+  assert.equal(runs.filter(r=>r.args.includes('--status')).length,1);
 });

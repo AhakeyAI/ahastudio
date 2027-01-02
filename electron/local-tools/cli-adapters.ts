@@ -75,6 +75,11 @@ export function maskEmail(value: string): string {
   return `${local!.charAt(0)}***@${host!.charAt(0)}***${tail}`;
 }
 
+export function summaryLabel(value: unknown): string | null {
+  return typeof value === 'string' && /^[\p{L}\d ._()+-]{1,40}$/u.test(value)
+    && !/sk-|token|secret|password|[a-z\d]{22}/i.test(value) ? value : null;
+}
+
 function maskText(value: string): string {
   const text = value.trim();
   if (text.length <= 2) return '***';
@@ -195,12 +200,12 @@ export function parseClaudeAuth(result: ProbeResult, now = Date.now()): AuthFind
   const method = str(value.authMethod)?.toLowerCase() ?? '';
   const email = str(value.email);
   const account = email ? maskEmail(email) : null;
-  const plan = str(value.subscriptionType);
+  const plan = summaryLabel(value.subscriptionType);
   const expires = typeof value.loginExpiresAt === 'number' ? value.loginExpiresAt
     : typeof value.loginExpiresAt === 'string' ? Date.parse(value.loginExpiresAt) : NaN;
   if (Number.isFinite(expires) && expires < now) return finding('expired', '登录已过期，请重新登录。', { account });
   if (provider && provider.toLowerCase() !== 'firstparty') {
-    const name = CLAUDE_PROVIDERS[provider.toLowerCase()] ?? provider;
+    const name = CLAUDE_PROVIDERS[provider.toLowerCase()] ?? summaryLabel(provider) ?? '其他平台';
     return finding('other-auth', `通过第三方平台（${name}）认证。`, { method: 'cloud' });
   }
   if (method.includes('api_key') || method.includes('apikey')) return finding('other-auth', '使用 API Key 认证。', { method: 'api-key' });
@@ -219,7 +224,7 @@ export function parseAntigravityAuth(result: ProbeResult): AuthFinding {
   const signed = /^\s*Signed in as:?\s+(\S+?)(?:\s+\(([^)]*)\))?\.?\s*$/m.exec(text);
   if (result.exitCode === 0 && signed) {
     const who = signed[1]!;
-    return finding('signed-in', signed[2] ? `已登录（${signed[2]}）。` : '已登录。', {
+    return finding('signed-in', summaryLabel(signed[2]) ? `已登录（${signed[2]}）。` : '已登录。', {
       method: 'subscription', account: who.includes('@') ? maskEmail(who) : maskText(who),
     });
   }
@@ -255,7 +260,7 @@ export function parseOpenCodeAuth(result: ProbeResult): AuthFinding {
     const method = str(first.method)?.toLowerCase() ?? '';
     const via: AuthProvider['via'] = first.type === 'env' ? 'env'
       : method.includes('oauth') ? 'login' : method.includes('api') ? 'api-key' : 'other';
-    providers.push({ name: name.slice(0, 60), via });
+    providers.push({ name: summaryLabel(name) ?? '其他供应商', via });
   }
   if (providers.length === 0) return finding('signed-out', 'OpenCode 还没有配置任何模型供应商。', { method: 'providers', providers: [] });
   return finding('other-auth', `已配置 ${providers.length} 个模型供应商。`, { method: 'providers', providers });
@@ -314,10 +319,20 @@ export const CLI_ADAPTERS: Readonly<Record<LocalCliId, CliAdapter>> = {
     unsupportedReason: 'Qwen Code 没有提供非交互的登录状态命令。',
     loginHint: '打开后在 Qwen Code 中输入 /auth 选择认证方式。', terminal: {},
   },
+  dsh: {
+    id: 'dsh', version, accountModel: 'providers', appUsage: false, auth: null,
+    unsupportedReason: 'DeepSeek Harness 由各配置管理认证，没有统一登录检测。',
+    loginHint: '仅安装 dsh 宿主时，请按帮助选择已配置的运行方式。', terminal: {},
+  },
+  zcode: {
+    id: 'zcode', version, accountModel: 'single', appUsage: false, auth: null,
+    unsupportedReason: '此 ZCode CLI 未提供独立的登录状态命令。', loginHint: null,
+    terminal: { login: ['login'], logout: ['logout'] },
+  },
   qoder: {
     id: 'qoder', version, accountModel: 'single', appUsage: false, auth: null,
     unsupportedReason: '尚未在本机验证 Qoder CLI 的状态命令，暂不自动检查。',
-    loginHint: '打开后在 Qoder CLI 中输入 /login 登录。', terminal: {},
+    loginHint: null, terminal: { login: ['login'] },
   },
 };
 

@@ -358,3 +358,31 @@ test('store: a delayed miss cannot finish a newer discovery or replace a chosen 
   assert.deepEqual(store.getSnapshot().tools, host.tools);
   store.dispose();
 });
+
+test('B06 Codex loads on every reopen, merges only the matching in-flight generation and rejects late answers', async t => {
+  const original = globalThis.window;
+  t.after(() => { globalThis.window = original; });
+  let notify;
+  const requests = [];
+  globalThis.window = { vibeMeet:{ agentSessions:{
+    onRoomCatalogInvalidated(fn) { notify = fn; return () => {}; },
+    models: () => new Promise(resolve => requests.push(model => resolve({ok:true, models:[{model}]}))),
+  } } };
+  const { codexCatalogClient: client } = await import(emit('agent-session-client'));
+  const open = id => client.sessionModels(id,'codex');
+  const a=open('one'), joined=open('two');
+  assert.equal(requests.length,1);
+  requests[0]('A');
+  assert.deepEqual(await a,await joined);
+  const b=open('one');
+  requests[1]('B');
+  assert.equal((await b)[0].model,'B');
+  const late=open('two');
+  notify('codex');
+  const newer=open('one');
+  requests[2]('stale');
+  assert.deepEqual(await late,[]);
+  assert.equal(open('two'),newer);
+  requests[3]('current');
+  assert.equal((await newer)[0].model,'current');
+});

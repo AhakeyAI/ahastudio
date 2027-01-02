@@ -6,10 +6,12 @@ import { statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalToolId } from './catalog.js';
+import { LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalCliId, type LocalToolId } from './catalog.js';
 import { CLI_ADAPTERS, parseVersion, VERSION_TIMEOUT_MS, type AuthFinding, type CheckIssue } from './cli-adapters.js';
 import { safeCliEnvOverlay } from './cli-env.js';
 import { cleanToolEnv } from './clean-env.js';
+import { hasOpenCodeDatabase } from './opencode-source.js';
+import { catalogStamp } from './catalog-stamp.js';
 import { runProbe, type ProbeCommand, type ProbeOptions, type ProbeResult } from './probe.js';
 import type { LocalToolStatus } from './service.js';
 
@@ -51,7 +53,8 @@ export interface ToolChecks {
 
 export interface ChecksToolsSource {
   get(id: LocalToolId): LocalToolStatus;
-  augmentedPath(): string;
+  augmentedPath(status?: LocalToolStatus): string;
+  dshSettings?(): Record<string, string>;
   onChange(listener: (tools: LocalToolStatus[]) => void): () => void;
   onCliScan?(listener: () => void): () => void;
 }
@@ -61,7 +64,8 @@ export interface ToolChecksOptions {
   run?: (command: ProbeCommand, options: ProbeOptions) => Promise<ProbeResult>;
   env?: () => NodeJS.ProcessEnv;
   /** Same per-program defaults as direct dispatch. Only the opaque revision belongs in the scheduler. */
-  codexAuth?: { revision(): string | undefined; env(): Record<string, string> };
+  codexAuth?: { revision(): string | undefined; env(): Record<string, string>; statusStamp?(): string | undefined };
+  providerEnv?: (id: 'claude' | 'opencode') => Record<string, string> | undefined;
   home?: () => string;
   now?: () => number;
   concurrency?: number;
@@ -121,7 +125,7 @@ export function programKey(status: LocalToolStatus): string | null {
   if (!status.path) return null;
   // An npm upgrade can replace the entry script without changing its shim.
   const launch = status.launch ? [status.launch.file, ...status.launch.args] : [];
-  const files = new Set([status.path, ...launch.filter(isAbsolute)]);
+  const files = new Set([status.path, ...launch.filter(isAbsolute), ...(status.nodeInterpreter ? [status.nodeInterpreter] : [])]);
   const stamps = [...files].map(file => {
     try {
       const stat = statSync(file);
@@ -131,7 +135,7 @@ export function programKey(status: LocalToolStatus): string | null {
     }
   });
   // The identifier also crosses IPC and keys room reuse. Never put the actual path in room history.
-  return createHash('sha256').update([status.path, ...launch, ...stamps].join('\u0000')).digest('hex');
+  return createHash('sha256').update([status.path, ...launch, ...(status.nodeInterpreter ? [status.nodeInterpreter] : []), ...stamps].join('\u0000')).digest('hex');
 }
 
 export class ToolChecksService {
@@ -140,6 +144,9 @@ export class ToolChecksService {
   private readonly env: () => NodeJS.ProcessEnv;
   private readonly codexAuth?: ToolChecksOptions['codexAuth'];
   private codexRevision?: string;
+  private codexStatusStamp?: string;
+  private readonly providerEnv?: ToolChecksOptions['providerEnv'];
+  private readonly providerRevisions = new Map<string,string>();
   private readonly home: () => string;
   private readonly now: () => number;
   private readonly concurrency: number;
@@ -159,6 +166,7 @@ export class ToolChecksService {
     this.run = options.run ?? runProbe;
     this.env = options.env ?? (() => process.env);
     this.codexAuth = options.codexAuth;
+    this.providerEnv = options.providerEnv;
     this.codexRevision = this.codexAuth?.revision();
     this.home = options.home ?? homedir;
     this.now = options.now ?? Date.now;
@@ -250,6 +258,30 @@ export class ToolChecksService {
     if (this.resetCodexEnvironment()) this.request(['codex'], ['auth']);
   }
 
+  private providerOverlay(id: LocalToolId) {
+    return id === 'claude' || id === 'opencode' ? safeCliEnvOverlay(this.providerEnv?.(id)) : {};
+  }
+
+  // Invalidate only authentication, leaving local version evidence intact.
+  // Re-run only an automatic check previously requested for this source.
+  syncProviderEnvironments() {
+    if (this.disposed) return;
+    for (const id of ['claude', 'opencode'] as const) {
+      const stamp = catalogStamp(id, 'auth', this.tools.augmentedPath(), this.providerOverlay(id), this.env())!;
+      const previous = this.providerRevisions.get(id);
+      if (previous === stamp) continue;
+      this.providerRevisions.set(id, stamp);
+      if (!previous || !this.automaticAuth.has(id)) continue;
+      const entry = this.entry(id);
+      const pending = entry.slots.auth;
+      pending.generation++;
+      pending.controller?.abort();
+      entry.slots.auth = { ...slot(), generation: pending.generation };
+      entry.auth = emptyAuth(id);
+      this.request([id], ['auth']);
+    }
+  }
+
   private resetCodexEnvironment(): boolean {
     const revision = this.codexAuth?.revision();
     if (revision === this.codexRevision || this.disposed) return false;
@@ -264,6 +296,35 @@ export class ToolChecksService {
     slot.queued = false;
     entry.auth = emptyAuth('codex');
     return true;
+  }
+
+  // Only for a local status TTL hit on a generic rescan. This is not room authority.
+  sameCodexStatusSource() {
+    const { auth, slots } = this.entry('codex');
+    return slots.auth.phase === 'done' && auth?.finding?.state === 'signed-in' &&
+      auth.finding.method === 'subscription' && !!this.codexStatusStamp &&
+      this.codexStatusStamp === this.codexAuth?.statusStamp?.();
+  }
+
+  // Display-only metadata from an already verified lookup. Never grant a
+  // login state, change its generation, or renew the TTL on this path.
+  setCodexSummary(account: string | null, plan: string | null) {
+    const entry = this.entry('codex');
+    const auth = entry.auth, finding = auth?.finding;
+    if (!auth || entry.slots.auth.phase !== 'done' || finding?.state !== 'signed-in' ||
+        (finding.account === account && finding.plan === plan)) return;
+    entry.auth = { ...auth, finding: { ...finding, account, plan } };
+    this.scheduleEmit();
+  }
+
+  forgetLogin(id: LocalCliId) {
+    const entry = this.entry(id);
+    const pending = entry.slots.auth;
+    pending.generation++;
+    pending.controller?.abort();
+    entry.slots.auth = { ...slot(), generation: pending.generation };
+    entry.auth = emptyAuth(id);
+    this.scheduleEmit();
   }
 
   // A login status tells us the method, never a stable account identifier.
@@ -318,6 +379,7 @@ export class ToolChecksService {
   request(ids: readonly LocalToolId[], kinds: readonly CheckKind[], options: { force?: boolean; manual?: boolean } = {}): ToolChecks[] {
     if (this.disposed) return this.snapshot(ids);
     if (ids.includes('codex') && kinds.includes('auth')) this.resetCodexEnvironment();
+    if ((ids.includes('claude') || ids.includes('opencode')) && kinds.includes('auth')) this.syncProviderEnvironments();
     for (const id of ids) {
       const status = this.tools.get(id);
       const entry = this.sync(id, status);
@@ -342,6 +404,11 @@ export class ToolChecksService {
             && (status.kind === 'runtime' || entry.version.version)) continue;
           if (kind === 'auth' && entry.auth?.phase === 'done' && entry.auth.checkedAt !== null
             && this.now() - entry.auth.checkedAt < this.authTtlMs) continue;
+        }
+        if (id === 'codex' && kind === 'auth') {
+          // A fresh check must not publish the last login alongside a new version.
+          entry.auth = emptyAuth(id);
+          this.codexStatusStamp = undefined;
         }
         s.generation++;
         s.controller?.abort();
@@ -381,8 +448,10 @@ export class ToolChecksService {
     const s = entry.slots[job.kind];
     const status = this.tools.get(job.id);
     const codexLogin = job.id === 'codex' && job.kind === 'auth';
+    const statusStamp = codexLogin ? this.codexAuth?.statusStamp?.() : undefined;
     const current = () => {
       if (codexLogin) this.syncCodexEnvironment();
+      else if (job.kind === 'auth' && (job.id === 'claude' || job.id === 'opencode')) this.syncProviderEnvironments();
       return s.generation === job.generation && !this.disposed;
     };
     if (!current()) return;
@@ -402,10 +471,14 @@ export class ToolChecksService {
         spawnError: status.problemText ?? '无法以无终端方式启动', durationMs: 0,
       };
     } else {
-      const env = codexLogin ? { ...this.env(), ...safeCliEnvOverlay(this.codexAuth?.env()) } : this.env();
+      const overlay = codexLogin ? safeCliEnvOverlay(this.codexAuth?.env()) : job.kind === 'auth' ? this.providerOverlay(job.id) : {};
+      const env = { ...this.env(), ...overlay, ...(job.id === 'dsh' ? this.tools.dshSettings?.() : {}) };
+      // Do not let a first auth list materialize a persistent store that would
+      // turn an environment-only installation into an ambiguous file source.
+      if (job.id === 'opencode' && job.kind === 'auth' && !hasOpenCodeDatabase(env)) env.OPENCODE_DB = ':memory:';
       const attempt = (ms: number) => this.run({ file: base.file, args: [...base.args, ...args] }, {
         timeoutMs: ms,
-        env: cleanToolEnv(env, this.tools.augmentedPath(), { NO_COLOR: '1', ...(adapter?.probeEnv ?? {}) }),
+        env: cleanToolEnv(env, this.tools.augmentedPath(status), { NO_COLOR: '1', ...(adapter?.probeEnv ?? {}) }),
         cwd: this.home(),
         signal: controller.signal,
       });
@@ -426,6 +499,13 @@ export class ToolChecksService {
       const parsed = parseVersion(result);
       entry.version = { ...entry.version, command: [status.command, ...args].join(' '), phase: 'done', ...parsed, checkedAt, durationMs: result.durationMs };
     } else if (entry.auth && adapter?.auth) {
+      if (codexLogin) {
+        if (statusStamp !== this.codexAuth?.statusStamp?.()) {
+          this.forgetLogin('codex');
+          return;
+        }
+        this.codexStatusStamp = statusStamp;
+      }
       entry.auth = { ...entry.auth, phase: 'done', finding: adapter.auth.parse(result), checkedAt, durationMs: result.durationMs };
     }
     s.phase = 'done';

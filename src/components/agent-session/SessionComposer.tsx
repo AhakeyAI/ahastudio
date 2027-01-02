@@ -438,22 +438,37 @@ function useComposerCatalog(
   sessionStatus: AgentSessionInfo['status'] | undefined,
 ) {
   const [models, setModels] = useState<CodexModelOption[]>([]);
+  const [modelNotice, setModelNotice] = useState<string>();
   const [skills, setSkills] = useState<CodexSkillOption[] | null>(capabilities.skills ? null : []);
   const { models: listsModels, skills: hasSkills } = capabilities;
+  const generation = useRef(0);
+  const pending = useRef<AbortController>();
+  const cancelModels = useCallback(() => {
+    if (!pending.current) return;
+    generation.current++;
+    pending.current.abort();
+    pending.current = undefined;
+  }, []);
   useEffect(() => {
-    setModels([]);
-  }, [sessionId, provider]);
-  useEffect(() => {
-    if (!sessionId || !listsModels) return;
-    let live = true;
-    void codexCatalogClient.sessionModels(sessionId, provider).then((list) => {
-      if (live && (list.length > 0 || sessionStatus === 'idle' || !provider || provider === 'codex')) {
-        setModels(list);
-      }
-    }, () => {});
-    return () => {
-      live = false;
+    const invalidate = (changed = false) => {
+      cancelModels();
+      generation.current++;
+      setModels([]);
+      setModelNotice(changed && provider === 'codex' ? 'Codex 账号或授权环境已变化，请重新打开以核实文件授权。' : undefined);
     };
+    invalidate();
+    const unsubscribe = window.vibeMeet?.agentSessions?.onRoomCatalogInvalidated?.(id => {
+      if (!id || id === (provider ?? 'codex')) invalidate(true);
+    });
+    return () => { cancelModels(); generation.current++; unsubscribe?.(); };
+  }, [sessionId, provider, listsModels, cancelModels]);
+  // The host can read live metadata passively. Codex starts a process only on open.
+  useEffect(() => {
+    if (!sessionId || !listsModels || !provider || provider === 'codex') return;
+    const current = ++generation.current;
+    void codexCatalogClient.sessionModels(sessionId, provider).then(list => {
+      if (generation.current === current) setModels(list);
+    }, () => {});
   }, [sessionId, provider, listsModels, sessionStatus]);
   const loadSkills = useMemo(() => () => {
     if (!sessionId) return;
@@ -463,15 +478,26 @@ function useComposerCatalog(
   // A driver that started its process after the composer mounted lists its models only then.
   const reloadModels = useCallback(async (): Promise<CodexModelOption[]> => {
     if (!sessionId || !listsModels) return [];
+    cancelModels();
+    const reader = new AbortController();
+    pending.current = reader;
+    const current = ++generation.current;
+    setModels([]);
+    setModelNotice(undefined);
     try {
-      const list = await codexCatalogClient.sessionModels(sessionId, provider);
+      const list = await codexCatalogClient.sessionModels(sessionId, provider, reader.signal);
+      if (current !== generation.current) return [];
       setModels(list);
       return list;
-    } catch {
+    } catch (error) {
+      if (generation.current === current && provider === 'codex')
+        setModelNotice(error instanceof Error ? error.message : 'Codex 目录读取失败，请重试。');
       return [];
+    } finally {
+      if (pending.current === reader) pending.current = undefined;
     }
-  }, [sessionId, provider, listsModels]);
-  return { models, skills, loadSkills, reloadModels };
+  }, [sessionId, provider, listsModels, cancelModels]);
+  return { models, modelNotice, skills, loadSkills, reloadModels, cancelModels };
 }
 
 /** Floating input card with the approvals and questions that block the Worker stacked above it. */
@@ -519,6 +545,12 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const searchSeq = useRef(0);
   const capabilities = toolbar?.capabilities ?? CODEX_CAPABILITIES;
   const catalog = useComposerCatalog(toolbar?.sessionId, toolbar?.provider, capabilities, toolbar?.sessionStatus);
+  // A tool reload can remove just the picker while this composer stays mounted.
+  const showModelPicker = props.alive && !!toolbar && capabilities.models;
+  useLayoutEffect(() => {
+    setModelPickerOpen(false);
+    if (!showModelPicker || props.running) catalog.cancelModels();
+  }, [toolbar?.sessionId, toolbar?.provider, props.running, showModelPicker, catalog.cancelModels]);
   const choice = useMemo(
     () => resolveModelChoice(catalog.models, toolbar?.modelId ?? null, toolbar?.effort ?? null),
     [catalog.models, toolbar?.modelId, toolbar?.effort],
@@ -766,10 +798,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const openModelPicker = useCallback(() => {
     if (props.running) {
       toolbar?.onNotify?.('本轮结束后可以切换模型');
-      return;
-    }
-    if (catalog.models.length > 0) {
-      setModelPickerOpen(true);
       return;
     }
     void catalog.reloadModels().then((list) => {
@@ -1405,10 +1433,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   {formatTokenCount(props.usage.total)} tokens
                 </span>
               )}
-            {toolbar && capabilities.models && (
+            {showModelPicker && (
                 <ComposerModelPicker
                   align="end"
                   models={catalog.models}
+                  notice={catalog.modelNotice}
                   model={choice.model}
                   fallbackLabel={toolbar.modelId}
                   effort={capabilities.efforts ? choice.effort : null}
@@ -1416,6 +1445,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   open={modelPickerOpen}
                   onOpenChange={(open) => {
                     if (open) void catalog.reloadModels();
+                    else catalog.cancelModels();
                     setModelPickerOpen(open);
                   }}
                   onModelChange={toolbar.onModelChange}

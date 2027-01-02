@@ -6,6 +6,7 @@ import type {
   LocalToolChecks,
   LocalToolSummary,
   LocalToolsMeta,
+  ModelCatalogScope,
   VibeMeetApi,
 } from '../types';
 
@@ -95,6 +96,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     const result = await bridge.checks(opts);
     if (result.ok) applyChecks(result.checks, result.revision);
     else throw new Error(result.error);
+    return result;
   };
 
   const loadEnvironment = async (refresh = false) => {
@@ -199,7 +201,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     },
 
     /** Room onboarding needs no update feeds, runtime checks or unrelated CLI probes. */
-    async checkClis(ids: readonly string[]): Promise<ActionResult> {
+    async checkClis(ids: readonly string[], pickerScope?: ModelCatalogScope): Promise<ActionResult & { deniedAgy?: string }> {
       watch();
       const bridge = api();
       if (!bridge?.checks) return fail('当前环境无法检测本机工具。');
@@ -209,7 +211,13 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
         if (!result.ok) return fail(result.error);
         applyTools(result.tools, request);
         set({ error: null });
-        await requestChecks({ ids: [...ids], force: true });
+        // Opening a picker shares in-flight checks and their TTL. Never run
+        // manual (network) status checks or invalidate a good catalog here.
+        const response = await requestChecks(pickerScope ? { ids: [...ids], kinds: ['auth'], pickerScope } : { ids: [...ids], force: true });
+        if (response?.agySignedOut) {
+          const check = response.checks.find(c => c.id === 'antigravity');
+          return { ok: true, deniedAgy: JSON.stringify([check?.programId, check?.auth?.checkedAt]) };
+        }
         return { ok: true };
       } catch (cause) {
         return fail(messageOf(cause));

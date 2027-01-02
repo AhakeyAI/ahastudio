@@ -170,7 +170,7 @@ test('Codex room confirmation binds the effective home, managed settings and act
   let store, requirements = null, endpoint = 'https://chatgpt.com';
   const query = async (method,params) => {
     methods.push(method);
-    if (method==='config/read') return {config:{cli_auth_credentials_store:store,model_provider:'openai'}};
+    if (method==='config/read') return {config:{...officialConfig,cli_auth_credentials_store:store,model_provider:'openai'}};
     if (method==='configRequirements/read') return {requirements};
     if (method==='accountSession/list') {
       assert.deepEqual(params,{refreshWorkspaceMetadata:false});
@@ -438,4 +438,65 @@ test('Codex room reserves every confirmed turn across warm calls and a resumed d
   };
   await replay(pilot,'warm');
   await replay((await open([...keys],id)).pilot,'resume');
+});
+
+const backend='https://chatgpt.com/backend-api';
+const officialConfig={
+  cli_auth_credentials_store:'file',model_provider:null,profile:null,openai_base_url:null,
+  chatgpt_base_url:backend+'/',model_providers:{},
+};
+
+test('Mac Codex effective config and managed endpoint must both be official, including later builds',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'room-mac-config-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  writeFileSync(join(root,'auth.json'),'{}');
+  const file=codexLoginStamp({CODEX_HOME:root},{});
+  const verify=async(config={},requirements=null,version='0.180.0-alpha.5.1',origin='https://chatgpt.com',response={requirements})=>{
+    const auth=new CodexRoomAuth(()=>{});
+    const current=()=>auth.context('test',file,version).id;
+    const id=current();
+    const calls=[];
+    const query=async method=>{
+      calls.push(method);
+      if(method==='config/read')return {config:{...officialConfig,...config}};
+      if(method==='configRequirements/read')return response;
+      if(method==='accountSession/list')return {activeSessionId:'s',sessions:[
+        {sessionId:'s',isActive:true,userId:'test',selectedWorkspaceAccountId:'w'}]};
+      if(method==='account/read')return {requiresOpenaiAuth:true,account:{type:'chatgpt'},userId:'test',
+        workspaceRouting:{chatgptAccountId:'w',backendOrigin:origin}};
+      throw Error('unexpected request');
+    };
+    for(const phase of ['directory','listed','dispatch'])await auth.confirm(id,root,current,query,file.home,phase);
+    const local=['config/read','configRequirements/read','accountSession/list'];
+    assert.deepEqual(calls,[...local,'account/read',...local,'account/read',...local]);
+    assert.ok(auth.historyOwner(id));
+  };
+  await verify();
+  await verify({},null,undefined,undefined,null);
+  await assert.rejects(verify({},null,undefined,undefined,{}),/无法核实/);
+  for(const url of [undefined,null,'',backend,backend+'/']){
+    await verify({chatgpt_base_url:url});
+    await verify({}, {chatgptBaseUrl:url});
+  }
+  for(const url of [false,0,{},[],backend+'//',backend+'?x',backend+'#suffix',backend+' ',backend+'/other',
+      'http://chatgpt.com/backend-api','https://chatgpt.com.other.invalid/backend-api','https://chatgpt.com@other.invalid/backend-api']){
+    await assert.rejects(verify({chatgpt_base_url:url}),/无法核实/);
+    await assert.rejects(verify({}, {chatgptBaseUrl:url}),/无法核实/);
+  }
+  for(const version of ['0.180.0-alpha.5.2','0.181.0']){
+    await verify({},null,version);
+    await verify({chatgpt_base_url:backend},null,version);
+    await verify({chatgpt_base_url:null},{chatgptBaseUrl:backend},version);
+    await assert.rejects(verify({chatgpt_base_url:null},null,version),/无法核实/);
+    for(const field of ['model_provider','profile','model_providers','openai_base_url'])
+      await assert.rejects(verify({[field]:undefined},null,version),/无法核实/);
+    await assert.rejects(verify({cli_auth_credentials_store:null},null,version),/无法核实/);
+    await assert.rejects(verify({},null,version,'https://else.invalid'),/无法核实/);
+  }
+  for(const config of [{model_provider:'other'},{profile:'other'},{cli_auth_credentials_store:'keyring'},
+    {openai_base_url:backend},{model_providers:{openai:{}}}])await assert.rejects(verify(config),/无法核实/);
+  for(const required of [{modelProviders:{openai:{}}},{allowedModelProviders:[]},{modelProvider:'other'},
+    {allowedLoginMethods:[]},{cliAuthCredentialsStore:'auto'}])await assert.rejects(verify({},required),/无法核实/);
+  await verify({chatgpt_base_url:null,model_provider:'openai'},null,'unknown');
+  t.diagnostic('0.180.0-alpha.5.1 + synthetic .5.2 / 0.181.0, both endpoints, provider, storage and routing verified');
 });

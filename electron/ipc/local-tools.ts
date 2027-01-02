@@ -3,19 +3,21 @@
 // decided here (the person picks a program in a native dialog opened by this module).
 import { BrowserWindow, clipboard, dialog, shell, webContents } from 'electron';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import { LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalCliId, type LocalToolId } from '../local-tools/catalog.js';
-import { CLI_ADAPTERS, TERMINAL_ACTIONS, maskEmail, terminalArgs, type TerminalAction } from '../local-tools/cli-adapters.js';
+import { CLI_ADAPTERS, TERMINAL_ACTIONS, maskEmail, summaryLabel, terminalArgs, type TerminalAction } from '../local-tools/cli-adapters.js';
 import { ToolChecksService, programKey, type CheckKind, type ToolChecks, type ToolChecksOptions } from '../local-tools/cli-checks.js';
 import { CliUpdatesService } from '../local-tools/cli-updates.js';
 import { CLI_GUIDES, RUNTIME_GUIDES, guidePlatform, guideUrl, type GuideCommand } from '../local-tools/cli-guides.js';
+import { safeCliEnvOverlay } from '../local-tools/cli-env.js';
 import { cleanToolEnv } from '../local-tools/clean-env.js';
 import { LINUX_TERMINALS, openCleanTerminal, type TerminalOpened, type TerminalRequest } from '../local-tools/clean-terminal.js';
 import { summarizeEnvironment, type EnvironmentItem } from '../local-tools/environment.js';
 import { isLaunchableFile } from '../local-tools/resolver.js';
 import { localTools as defaultService, toolUses, type LocalToolStatus, type LocalToolsService, type ToolUses } from '../local-tools/service.js';
 import type { CodexAccount, CodexRateLimits } from '../orchestration/codex-catalog.js';
+import { catalogScope, type CatalogScope } from './ipc-schemas.js';
 import { handleSecure } from './validators.js';
 
 export interface LocalToolSummary extends LocalToolStatus {
@@ -49,6 +51,7 @@ export interface CodexAccountSummary {
 }
 
 export interface LocalToolsIpcOptions {
+  accountChanged?: (id: LocalCliId) => void;
   isPersonSender: (webContentsId: number) => boolean;
   /** Desktop drivers by id, with whether each may orchestrate. */
   drivers: () => readonly { id: string; capabilities: { orchestration: boolean } }[];
@@ -56,6 +59,10 @@ export interface LocalToolsIpcOptions {
   service?: LocalToolsService;
   checks?: ToolChecksService;
   codexAuth?: ToolChecksOptions['codexAuth'];
+  agySignedOut?: (scope: CatalogScope) => Promise<boolean>;
+  reuseCodexStatus?: () => boolean;
+  codexIdentity?: (programId: string) => string;
+  providerEnv?: ToolChecksOptions['providerEnv'];
   updates?: CliUpdatesService;
   /** The default shell the terminal opens. */
   shellPath?: () => string | null;
@@ -134,7 +141,7 @@ function describeCodexError(error: unknown, what: string): string {
 export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(): void; checks: ToolChecksService } {
   const service = options.service ?? defaultService;
   const ownsChecks = !options.checks;
-  const checks = options.checks ?? new ToolChecksService({ tools: service, codexAuth: options.codexAuth });
+  const checks = options.checks ?? new ToolChecksService({ tools: service, codexAuth: options.codexAuth, providerEnv: options.providerEnv });
   const platform = options.platform ?? process.platform;
   const updates = options.updates ?? new CliUpdatesService({ platform });
   const home = options.home ?? homedir;
@@ -231,8 +238,10 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
   });
 
   let codexGeneration = 0;
-  let codexInflight: { key: string; read: Promise<CodexAccountSummary> } | null = null;
-  const invalidateAccount = () => {
+  let codexInflight: { key: string; login: number; identity?: string; read: Promise<CodexAccountSummary> } | null = null;
+  const invalidateAccount = (id: LocalCliId = 'codex') => {
+    options.accountChanged?.(id);
+    if (id !== 'codex') return;
     codexGeneration++;
     codexInflight = null;
   };
@@ -243,14 +252,29 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       kinds: z.array(checkKind).min(1).max(2).optional(),
       force: z.boolean().optional(),
       manual: z.boolean().optional(),
+      pickerScope: catalogScope.optional(),
     }).strict(),
     authorize, authorizeError,
     handler: (input) => {
       const ids = (input.ids?.length ? input.ids : LOCAL_TOOL_IDS) as LocalToolId[];
       const manual = input.manual === true && ids.length === 1 && input.kinds?.length === 1 && input.kinds[0] === 'auth';
-      if (manual && ids[0] === 'codex') invalidateAccount();
-      checks.request(ids, (input.kinds ?? ['version', 'auth']) as CheckKind[], { force: input.force, manual });
-      return { ok: true, checks: checks.snapshot(), revision: checks.revision() };
+      if (manual || input.force) for (const id of ids) {
+        // A general rescan never runs agy's manual login command. Its actual program,
+        // version and environment transitions have independent invalidation paths.
+        if (isLocalCliId(id) && (manual || (id !== 'codex' && id !== 'antigravity'))) invalidateAccount(id);
+      }
+      const kinds = (input.kinds ?? ['version', 'auth']) as CheckKind[];
+      if (input.force && !input.ids && !input.kinds && options.reuseCodexStatus?.()) {
+        // A generic scan can share the normal login TTL only with current file-backed proof.
+        // An explicit login check, expired TTL or changed identity still advances the generation.
+        checks.request(ids.filter(id => id !== 'codex'), kinds, { force: true });
+        checks.request(['codex'], ['version'], { force: true });
+        checks.request(['codex'], ['auth']);
+      } else checks.request(ids, kinds, { force: input.force, manual });
+      const snapshot = () => ({ ok: true, checks: checks.snapshot(), revision: checks.revision() });
+      if (!input.pickerScope || !options.agySignedOut) return snapshot();
+      return options.agySignedOut(input.pickerScope).then(agySignedOut => ({ ...snapshot(), agySignedOut }),
+        () => snapshot());
     },
   });
 
@@ -302,7 +326,7 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       if ((action === 'logout' || action === 'switch-account') && input.confirmed !== true) {
         return { ok: false, error: '退出登录和切换账号需要先确认。' };
       }
-      const env = cleanToolEnv(process.env, service.augmentedPath());
+      const env = cleanToolEnv(process.env, service.augmentedPath(), {}, false);
       const base = { env, home: home(), scriptDir: options.terminalScriptDir ?? `${home()}/.ahastudio-terminal` };
       if (input.id === 'shell') {
         if (action !== 'open') return { ok: false, error: '不支持的终端操作' };
@@ -317,12 +341,25 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       // A missing chosen program is never replaced by another copy on PATH.
       if (!status.path) return { ok: false, error: status.problemText ?? `没有找到 ${LOCAL_TOOLS[id].label}。` };
       const hint = action === 'open' ? CLI_ADAPTERS[id].loginHint : null;
-      const opened = openTerminal({ ...base, program: status.path, args, note: hint ? `${hint} ${NOTES.open}` : NOTES[action] });
-      if (id === 'codex') invalidateAccount();
+      const dependencyPath = status.nodeInterpreter || id === 'dsh' ? service.augmentedPath(status) : undefined;
+      const dshSettings = id === 'dsh' ? service.dshSettings() : undefined;
+      // Carry only the effective account directory, never export the CLI environment or credentials.
+      const codexHome = platform === 'darwin' && id === 'codex' && action !== 'open'
+        ? safeCliEnvOverlay(options.codexAuth?.env()).CODEX_HOME ?? process.env.CODEX_HOME ?? resolve(process.env.HOME || base.home, '.codex')
+        : undefined;
+      const opened = openTerminal({
+        ...base, dependencyPath, dshSettings, codexHome,
+        env: dependencyPath || codexHome !== undefined
+          ? cleanToolEnv(process.env, dependencyPath ?? service.augmentedPath(), codexHome !== undefined ? { CODEX_HOME: codexHome } : dshSettings, false)
+          : env,
+        program: status.path, args, note: hint ? `${hint} ${NOTES.open}` : NOTES[action],
+      });
+      invalidateAccount(id);
+      if (action === 'login' || action === 'switch-account' || action === 'logout') checks.forgetLogin(id);
       const openedKey = programKey(status);
       broadcast('local-tools:terminal', { id, action, state: opened.closed ? 'opened' : 'manual' });
       void opened.closed?.then(() => {
-        if (id === 'codex') invalidateAccount();
+        invalidateAccount(id);
         broadcast('local-tools:terminal', { id, action, state: 'closed' });
         // A terminal closing never grants permission to run an online status command.
         if (programKey(service.get(id)) !== openedKey) return;
@@ -375,6 +412,8 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       const key = programKey(status);
       if (!status.launch || !key) return { ok: false, error: '没有可以启动的 Codex，无法读取账号信息。' };
       const generation = codexGeneration;
+      const login = checks.codexRoomAuth().generation;
+      const identity = options.codexIdentity?.(key);
       const readAccount = async (): Promise<CodexAccountSummary> => {
         const catalog = options.codexAccount?.();
         if (!catalog) throw new Error('当前环境无法读取 Codex 账号信息。');
@@ -383,7 +422,7 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
           const acc = account.status === 'fulfilled' ? account.value : null;
           return {
             account: acc && acc.type !== 'none'
-              ? { type: acc.type, email: acc.email ? maskEmail(acc.email) : null, planType: acc.planType, workspaceName: acc.workspaceName }
+              ? { type: acc.type, email: acc.email ? maskEmail(acc.email) : null, planType: summaryLabel(acc.planType), workspaceName: acc.workspaceName }
               : null,
             accountError: account.status === 'rejected' ? describeCodexError(account.reason, '账号信息') : null,
             limits: limits.status === 'fulfilled' ? limits.value : null,
@@ -398,13 +437,17 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
         }
       };
       // Two windows may share a read only while they refer to the same program and login.
-      if (codexInflight?.key !== key) codexInflight = { key, read: readAccount() };
+      if (codexInflight?.key !== key || codexInflight.login !== login || codexInflight.identity !== identity) {
+        codexInflight = { key, login, identity, read: readAccount() };
+      }
       const pending = codexInflight;
       try {
         const summary = await pending.read;
-        if (generation !== codexGeneration || key !== programKey(service.get('codex'))) {
+        if (generation !== codexGeneration || login !== checks.codexRoomAuth().generation ||
+            key !== programKey(service.get('codex')) || identity !== options.codexIdentity?.(key)) {
           return { ok: false, error: 'Codex 程序或登录状态已变更，请重新读取。' };
         }
+        checks.setCodexSummary(summary.account?.email ?? null, summary.account?.planType ?? null);
         return { ok: true, summary };
       } finally {
         if (codexInflight === pending) codexInflight = null;

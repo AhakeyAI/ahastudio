@@ -162,3 +162,111 @@ test('wire ID takes precedence over another model’s alias, including CLI-speci
   assert.equal(resolve('reported_level').error,null);
   assert.match(resolve('high').error,/不支持/);
 });
+
+test('V2.29.1 fast owner delivery differs from TTL hit and rejects withdrawn identity', async()=>{
+  let calls=0;
+  const catalog=new RoomCatalog(()=>({...origin,authUnknown:true}), async()=>({models:[model('only-'+ ++calls)]}));
+  const read=(owner,wait=false)=>catalog.read('codex',root,false,wait,!wait,{owner});
+  assert.ok((await read('a')).pending);
+  await new Promise(resolve=>setImmediate(resolve));
+  const current=await read('a',true);
+  assert.match(current.notice,/本次返回/);
+  assert.doesNotMatch(current.notice,/登录状态未知|缓存/);
+  assert.match((await read('a',true)).notice,/上次缓存/);
+  assert.match((await read('b')).notice,/上次缓存/);
+  assert.equal(calls,1);
+  catalog.invalidate('codex');
+  assert.equal((await read('a',true)).models.length,0);
+  assert.equal(calls,1);
+});
+
+test('V2.29.1 Antigravity withdrawal shows only the failure, no cached rows or cache suffix',async()=>{
+  let failed=false;
+  const cat=new RoomCatalog(()=>({...origin,authUnknown:true}),null,Date.now,async()=>{
+    if(failed)throw Error('尚未登录，请在程序中自行登录后刷新。');
+    return {models:[model('gemini-real')]};
+  });
+  const run=()=>cat.read('antigravity',root,true);
+  const success=await run();
+  assert.equal(success.models.length,1);
+  assert.doesNotMatch(success.notice,/登录状态未知/);
+  failed=true;
+  const failure=await run();
+  assert.ok(failure.loginRequired);
+  assert.match(failure.notice,/尚未登录/);
+  assert.doesNotMatch(failure.notice,/缓存|登录状态未知/);
+  assert.deepEqual(failure.models,[]);
+  assert.ok(cat.dispatchIssue(await root(),'antigravity','gemini-real',null));
+});
+
+test('R04 agy sign-out belongs to the scope, program and login, unlike transient failure',async()=>{
+  let identity={...origin,authVersion:1}, calls=0;
+  const cat=new RoomCatalog(()=>identity,null,Date.now,async()=>{
+    calls++;
+    if(calls===1)throw Error('timeout');
+    if(calls===2)throw Error('尚未登录，请在程序中自行登录后刷新。');
+    return {models:[model('gemini-current')]};
+  });
+  const query=(cwd=root)=>cat.read('antigravity',cwd,true);
+  assert.match((await query()).notice,/超时/);
+  assert.equal(cat.agySignedOut(await root()),false);
+  assert.ok((await query()).loginRequired);
+  assert.equal(cat.agySignedOut(await root()),true);
+  assert.equal(cat.agySignedOut(await second()),false);
+  for(const [refresh,discover] of [[false,false],[false,true],[true,false]]){
+    const denied=await cat.read('antigravity',root,refresh,false,discover);
+    assert.ok(denied.loginRequired);
+    assert.deepEqual(denied.models,[]);
+  }
+  assert.equal(calls,2);
+  assert.equal((await query(second)).models.length,1);
+  identity={...identity,programId:'b'};
+  assert.equal(cat.agySignedOut(await root()),false);
+  identity={...origin,authVersion:2};
+  assert.equal(cat.agySignedOut(await root()),false);
+  assert.equal((await query()).models.length,1);
+  assert.equal(calls,4);
+});
+
+test('R04 agy revocation spans successive results, not projects or later authorization',async()=>{
+  let current={...origin,version:'1.6.7',authVersion:1,inputStamp:'env-1'};
+  let failure=false,hold;
+  const withdrawn=[];
+  const cat=new RoomCatalog(()=>current,null,Date.now,async()=>{
+    if(hold)await hold;
+    if(failure)throw Error('尚未登录，请在程序中自行登录后刷新。');
+    return {models:[model('gemini-current')]};
+  },key=>{if(key)withdrawn.push(key);});
+  const read=(resolve=root)=>cat.read('antigravity',resolve,true);
+  const a=await read(),other=await read(second),b=await read();
+  assert.ok(a.withdrawalKey&&a.scopeKey);
+  assert.notEqual(a.scopeKey,b.scopeKey);
+  assert.equal(a.withdrawalKey,b.withdrawalKey);
+  assert.notEqual(a.withdrawalKey,other.withdrawalKey);
+  failure=true;
+  assert.ok((await read()).loginRequired);
+  assert.deepEqual(withdrawn,[a.withdrawalKey]);
+  const passive=await cat.read('antigravity',second);
+  assert.equal(passive.scopeKey,other.scopeKey);
+  assert.equal(passive.models.length,1);
+  failure=false;
+  for(const patch of [{authVersion:2},{programId:'b'},{version:'1.6.8'},{inputStamp:'env-2'}]){
+    const prior=await read(second);
+    let release;
+    hold=new Promise(resolve=>{release=resolve;});
+    const pending=read(second);
+    await new Promise(resolve=>setImmediate(resolve));
+    current={...current,...patch};
+    hold=undefined;
+    const next=await read(second);
+    assert.notEqual(prior.withdrawalKey,next.withdrawalKey);
+    assert.ok(!withdrawn.includes(next.withdrawalKey));
+    failure=true;
+    release();
+    assert.deepEqual((await pending).models,[]);
+    assert.deepEqual(withdrawn,[a.withdrawalKey]);
+    assert.equal((await cat.read('antigravity',second)).scopeKey,next.scopeKey);
+    failure=false;
+  }
+  await cat.dispose();
+});
